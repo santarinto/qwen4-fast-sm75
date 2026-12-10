@@ -14,12 +14,13 @@ The original upstream README, including its feature descriptions, benchmark tabl
 
 ## Current work
 
-- Research architectural dependencies and possible sm_75 implementations before changing the engine.
+- The [sm_75 research report](docs/REPORT-sm75.md) is complete; implementation has not started.
 - Preserve the project's speculative parity, accuracy, and memory verification requirements when implementation begins.
 - Evaluate multi-GPU options separately after establishing a viable Turing path.
 
 ## Documentation
 
+- [Turing sm_75 port research and staged plan](docs/REPORT-sm75.md)
 - [Archived upstream README](docs/UPSTREAM_README.md)
 - [Upstream benchmark methodology and results](docs/BENCHMARKS.md)
 - [Historical upstream engineering report](BENCHMARK_REPORT.md)
