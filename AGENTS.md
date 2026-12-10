@@ -82,3 +82,8 @@ cd web && npm ci && npm run build
 - Исполнитель сдаёт в qa с чек-листом; done ставит приёмка; cancelled требует reasonCode.
 - Каждый возврат отмечать rework; при возвратах, est ≥ 5 или лишних ходах писать ретро: проблемы, успехи, изменения.
 - Источник: локальный промт обучения MCP `t`, версия 5.
+
+## 5. Public communication language
+
+- Pull request titles and descriptions, commit messages, and comments on pull requests must be written only in English because this repository is public.
+- Communication with Ilya and tracker tasks and logs remain in Russian.
