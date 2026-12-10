@@ -6,6 +6,10 @@ NVCC_BIN="${NVCC:-nvcc}"
 CUOBJDUMP_BIN="${CUOBJDUMP:-cuobjdump}"
 OUTPUT_DIR="${1:?Usage: check_sm75_build.sh <output-directory> [extra nvcc arguments...]}"
 shift
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "ERROR: python3 is required for the sm_75 PTX/SASS checks." >&2
+  exit 127
+fi
 mkdir -p "${OUTPUT_DIR}"
 "${NVCC_BIN}" -O3 -std=c++17 --use_fast_math -Icsrc "$@" -arch=sm_75 \
   --cubin -Xptxas=-warn-spills tests/sm75_isa_probe.cu -o "${OUTPUT_DIR}/probe-sm75.cubin"
