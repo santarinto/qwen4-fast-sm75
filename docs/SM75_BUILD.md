@@ -10,7 +10,14 @@ Reproduce the CPU-only checks with CUDA 12.8.1 and a supported host compiler:
 bash tools/check_sm75_build.sh build-isa
 nvcc -O3 -std=c++17 --use_fast_math -Icsrc -arch=sm_75 --cubin \
   -Xptxas=-warn-spills csrc/engine_iq.cu -o build-isa/engine-sm75.cubin
-cuobjdump --dump-resource-usage build-isa/engine-sm75.cubin
+cuobjdump --dump-resource-usage build-isa/engine-sm75.cubin > build-isa/engine-sm75.resources
+python3 - <<'PY_RESOURCE'
+import re
+from pathlib import Path
+text = Path('build-isa/engine-sm75.resources').read_text()
+values = re.findall(r'(?:STACK|LOCAL):\s*(\d+)', text)
+assert values and all(int(n) == 0 for n in values)
+PY_RESOURCE
 cuobjdump --dump-sass build-isa/engine-sm75.cubin
 ```
 
@@ -28,4 +35,4 @@ nvcc -O3 -std=c++17 --use_fast_math -Icsrc \
 cuobjdump --list-elf qwen4_fast_iq
 ```
 
-The [local compilation receipt](../benchmarks/sm75/s0_compile_receipt.txt) records successful cubins and host linking for sm_75/80/86/89: 686 kernel entries per architecture, all with STACK/LOCAL=0 (sm_75 includes explicit unsupported trap entries). Ampere PTX matches main after normalizing only the internal filename hash. The four probes also have STACK/LOCAL=0. The host needed an isolated GCC 14 toolchain with glibc 2.40 headers and explicit system GCC runtime library search paths because its system GCC 16/new glibc are incompatible with CUDA 12.8; no system files were modified. Numerical tile/lane tests, BF16 edge cases, Gate A/B, sampling, occupancy and memory checks remain for the orchestrator's stand ([report §7](REPORT-sm75.md#7-что-проверить-при-доступе-к-железу), Q4SM-13). No performance or runtime correctness claim follows from S0. Metal/Blackwell build exclusion is a separate PR (Q4SM-14).
+The [local compilation receipt](../benchmarks/sm75/s0_compile_receipt.txt) records successful cubins and host linking for sm_75/80/86/89: 686 kernel entries per architecture, all with STACK/LOCAL=0 (sm_75 includes explicit unsupported trap entries). Ampere PTX matches main after normalizing only the internal filename hash. The four probes also have STACK/LOCAL=0. The host needed an isolated GCC 14 toolchain with glibc 2.40 headers and explicit system GCC runtime library search paths because its system GCC 16/new glibc are incompatible with CUDA 12.8; no system files were modified. Numerical tile/lane tests, BF16 edge cases, Gate A/B, sampling, occupancy and memory checks remain for the orchestrator's stand ([report §7](REPORT-sm75.md#7-что-проверить-при-доступе-к-железу), Q4SM-13). No performance or runtime correctness claim follows from S0. Fork validation in this PR covers sm_75/80/86/89. Historical upstream Blackwell resource logs are retained as references; this PR neither builds sm_120a nor claims that gate passed. Metal/Blackwell release exclusion is handled in the separate Q4SM-14 PR.
