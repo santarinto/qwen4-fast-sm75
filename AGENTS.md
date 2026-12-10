@@ -71,3 +71,14 @@ cd web && npm ci && npm run build
 6. **Windows / MSVC Portability & CI Discipline:**
    - Watch for MSVC CUDA quirks in `csrc/engine.cu` and `csrc/engine_iq.cu` (e.g., nested-lambda `constexpr` captures and POSIX-only headers `#ifdef _WIN32`).
    - `.github/workflows/ci.yml` gates pushes/PRs with shell (`bash -n`), PowerShell AST parsing, Python compile/unit tests, and `macos-15` Metal builds; `.github/workflows/build-release.yml` builds Linux (`sm_80..120a`), Windows (`sm_80..120a`), and macOS (`arm64`) release archives with `SHA256SUMS.txt` and `release-manifest.json`.
+
+## 4. Работа с трекером MCP `t`
+
+- Перед неизвестным запросом t читать help; квитанцию записи считать состоянием.
+- До кода выставлять est и risk, затем переводить задачу в in_progress.
+- Оценки: 1, 2, 3, 5, 8, 13; задачи на 13+ дробить.
+- В log фиксировать замеры, причины решений и проверенные результаты.
+- При est ≥ 2 проходить review с executed и реальным ревью субагентом.
+- Исполнитель сдаёт в qa с чек-листом; done ставит приёмка; cancelled требует reasonCode.
+- Каждый возврат отмечать rework; при возвратах, est ≥ 5 или лишних ходах писать ретро: проблемы, успехи, изменения.
+- Источник: локальный промт обучения MCP `t`, версия 5.
