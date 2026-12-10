@@ -1,0 +1,49 @@
+Q4SM-6 S0 CPU-only compilation record
+UTC: 2026-12-10T22:53:27.803571+00:00
+Baseline: b5f0ce803aa832248120c79c216bdbe989ec5172
+CUDA 12.8.1 / nvcc 12.8.93 / GCC 14.2.1 / glibc 2.40 headers
+Host is Arch Linux; system GCC16/new glibc are incompatible with CUDA12.8.
+Compiler and older host headers were isolated outside the repository; system files unchanged.
+Build flags: -O3 -std=c++17 --use_fast_math -Icsrc -Xptxas=-warn-spills
+Full host link: gencode=75,80,86,89; -lcublas; PASS; binary not executed.
+Initial link needed an explicit system libgcc_s/libstdc++ search directory for isolated GCC14.
+Final link reused nvcc-generated host and device-link objects with g++; no device recompilation or execution.
+Probe compile: tests/sm75_isa_probe.cu --cubin and --ptx -arch=sm_75; PASS.
+No GPU kernels, model loads, inference or server operations were run.
+
+sm_75: 686 kernel entries, STACK=0 and LOCAL=0 for all; max REG=244; cuobjdump PASS.
+sm75 entries include trap-only unsupported BF16/WY kernels. Full PTX: only m8n8k16.s8 and m16n8k8.f16 MMA; no native BF16 MMA.
+sm_80: 686 kernel entries, STACK=0 and LOCAL=0 for all; max REG=247; cuobjdump PASS.
+sm_80: PTX identical to baseline after ONLY internal filename hash normalization; normalized SHA256=9690914eb9e556bd13bde8478d70fc91b25367211442c9854bdd5ee16d90d911
+sm_86: 686 kernel entries, STACK=0 and LOCAL=0 for all; max REG=229; cuobjdump PASS.
+sm_86: PTX identical to baseline after ONLY internal filename hash normalization; normalized SHA256=1b28344a4d7b60def8d82412b4af3a21fe341bd013826e9bb827ff6c337e24bc
+sm_89: 686 kernel entries, STACK=0 and LOCAL=0 for all; max REG=229; cuobjdump PASS.
+sm_89: PTX identical to baseline after ONLY internal filename hash normalization; normalized SHA256=8c341a90610888f7b5c1473f560bf10cf9702e5ac4460779cd6b53311fa23823
+
+Raw PTX differs only in the eight-hex-digit _INTERNAL_<hash>_ symbol component caused by the different source root. No instructions/constants/order were normalized.
+Fatbin ELF listing:
+ELF file    1: qwen4_fast_iq.1.sm_75.cubin
+ELF file    2: qwen4_fast_iq.2.sm_80.cubin
+ELF file    3: qwen4_fast_iq.3.sm_86.cubin
+ELF file    4: qwen4_fast_iq.4.sm_89.cubin
+ELF file    5: qwen4_fast_iq.5.sm_75.cubin
+ELF file    6: qwen4_fast_iq.6.sm_80.cubin
+ELF file    7: qwen4_fast_iq.7.sm_86.cubin
+ELF file    8: qwen4_fast_iq.8.sm_89.cubin
+
+Probe resource usage:
+Resource usage:
+ Common:
+  GLOBAL:0
+ Function probe_sm75_bf16_storage:
+  REG:14 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:376 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function probe_sm75_fp16:
+  REG:14 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:368 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function probe_sm75_int8_k32:
+  REG:14 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:368 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function probe_sm75_int8_k16:
+  REG:11 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:368 TEXTURE:0 SURFACE:0 SAMPLER:0
+
+Baseline sm75 compile: FAIL in ptxas, sm80-only MMA shapes/types; adapted build above PASS.
+Native BF16-TC and WY on sm75: NOT IMPLEMENTED; device trap-only bodies, host init rejects sm75 before resources/weights/cuBLAS/graph capture.
+Remaining acceptance: S1 FP32 fallback + safe dispatch/warmup/graphs, stand-side tile numbers/BF16 edge cases, Gate A/B and runtime memory/occupancy checks.

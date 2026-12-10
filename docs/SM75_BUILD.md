@@ -1,0 +1,31 @@
+# S0: compile-only Turing support (Q4SM-6)
+
+S0 adds ISA adapters in `csrc/kernels_iq_sm75.cuh`. The existing Ampere instructions stay in the shared helpers' `#else` branches. On sm_75, INT8 M16/K16 uses two M8/K16 operations; K32 uses four. FP16 M16/K16 uses two M16/K8 operations with FP32 accumulators. BF16 storage and conversions retain their format and range.
+
+**Inference on sm_75 is disabled at host initialization before streams, cuBLAS, weights or graph capture.** Native BF16 MMA, BF16-TC GEMV and WY have trap-only device bodies for this target. These are explicit unsupported paths, not numerical fallbacks. S1 must implement FP32 BF16 compute and safe loader/warmup/prefill/capture dispatch before removing the host guard. Do not treat successful compilation as a validated Turing backend.
+
+Reproduce the CPU-only checks with CUDA 12.8.1 and a supported host compiler:
+
+```bash
+bash tools/check_sm75_build.sh build-isa
+nvcc -O3 -std=c++17 --use_fast_math -Icsrc -arch=sm_75 --cubin \
+  -Xptxas=-warn-spills csrc/engine_iq.cu -o build-isa/engine-sm75.cubin
+cuobjdump --dump-resource-usage build-isa/engine-sm75.cubin
+cuobjdump --dump-sass build-isa/engine-sm75.cubin
+```
+
+The script accepts extra nvcc arguments after the output directory, and `NVCC`/`CUOBJDUMP` overrides. It compiles four probes, checks the emitted INT8/FP16 PTX shapes and SASS, and requires zero stack/local memory for the probes. The separate compile-only workflow compiles IQ for sm_75/80/86/89 and saves disassembly/resource artifacts. It does not publish sm_75 release binaries or run any executable/kernel.
+
+A complete host executable can be linked without running it:
+
+```bash
+nvcc -O3 -std=c++17 --use_fast_math -Icsrc \
+  -gencode arch=compute_75,code=sm_75 \
+  -gencode arch=compute_80,code=sm_80 \
+  -gencode arch=compute_86,code=sm_86 \
+  -gencode arch=compute_89,code=sm_89 \
+  csrc/engine_iq.cu -lcublas -o qwen4_fast_iq
+cuobjdump --list-elf qwen4_fast_iq
+```
+
+The [local compilation receipt](../benchmarks/sm75/s0_compile_receipt.txt) records successful cubins and host linking for sm_75/80/86/89: 686 kernel entries per architecture, all with STACK/LOCAL=0 (sm_75 includes explicit unsupported trap entries). Ampere PTX matches main after normalizing only the internal filename hash. The four probes also have STACK/LOCAL=0. The host needed an isolated GCC 14 toolchain with glibc 2.40 headers and explicit system GCC runtime library search paths because its system GCC 16/new glibc are incompatible with CUDA 12.8; no system files were modified. Numerical tile/lane tests, BF16 edge cases, Gate A/B, sampling, occupancy and memory checks remain for the orchestrator's stand ([report §7](REPORT-sm75.md#7-что-проверить-при-доступе-к-железу), Q4SM-13). No performance or runtime correctness claim follows from S0. Metal/Blackwell build exclusion is a separate PR (Q4SM-14).
