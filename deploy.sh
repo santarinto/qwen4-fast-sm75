@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast, resumable one-command deploy for qwen4_fast (Linux CUDA + macOS Apple Silicon Metal).
+# Fast, resumable one-command deploy for qwen4_fast (Linux CUDA IQ).
 # Flow:
 #   1. Instant hardware/RAM/VRAM & shared-cache preflight (zero double-downloads across clones).
 #   2. Up-front interactive choices (~8s): client/harness, project folder, CLI install, phone QR.
@@ -13,8 +13,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}"
 
-REPO_OWNER="${QWEN4_REPO_OWNER:-chenwainuo}"
-REPO_NAME="${QWEN4_REPO_NAME:-qwen4_fast}"
+REPO_OWNER="${QWEN4_REPO_OWNER:-santarinto}"
+REPO_NAME="${QWEN4_REPO_NAME:-qwen4-fast-sm75}"
 STATE_FILE="${HOME}/.qwen4_fast/state.json"
 HF_REPO="${QWEN4_HF_REPO:-chenwainuo/Qwen4-35B-A3B-qwen4_fast}"
 MODELS_DIR="${QWEN4_MODELS_DIR:-}"
@@ -45,8 +45,7 @@ while [[ $# -gt 0 ]]; do
     --models-dir)        MODELS_DIR="$2"; shift 2 ;;
     --repo)              HF_REPO="$2"; shift 2 ;;
     --track)             TRACK="$2"; shift 2 ;;
-    --fp4)               PREC_FLAG="--fp4"; shift ;;
-    --fp6)               PREC_FLAG="--fp6"; shift ;;
+    --fp4|--fp6)         echo "ERROR: Blackwell presets are disabled in this IQ-only fork." >&2; exit 1 ;;
     --skip-run)          SKIP_RUN=1; shift ;;
     --bench)             RUN_BENCH=1; shift ;;
     --serve)             SERVE=1; shift ;;
@@ -65,12 +64,11 @@ Usage: bash deploy.sh [options]
   --project <name>        Create/open project folder (sibling ../<name> or absolute path)
   --phone / --lan         Enable Tailscale/LAN phone access with Bearer token + terminal QR code
   --models-dir <dir>      Override shared weight cache (default: auto-reuse or ~/.qwen4_fast/models)
-  --track <t>             auto|nvfp4|ud_iq4_xs|iq3_xxs
-  --fp6 | --fp4           Blackwell precision preset (default: --fp6)
+  --track <t>             auto|ud_iq4_xs|iq3_xxs
   --bench                 Run full 0-diff parity + step profile benchmark
   --skip-run              Install binary & weights only
   --force-upgrade         Force re-download & atomic upgrade of the latest prebuilt engine binary
-  --build-from-source     Compile C++/CUDA/Metal locally instead of using prebuilt GitHub Release
+  --build-from-source     Compile C++/CUDA IQ locally instead of using prebuilt GitHub Release
   --host / --port         Server bind host & port (default: 127.0.0.1:8080)
 EOF
       exit 0 ;;
@@ -339,82 +337,66 @@ install_prebuilt_archive() {
 }
 
 # ----------------------------------------------------------------------------
-# Platform Detection (Apple Silicon Metal vs NVIDIA CUDA)
+# Platform Detection (CUDA IQ only)
 # ----------------------------------------------------------------------------
-IS_MAC_ARM=0
-if [[ "$(uname -s)" == "Darwin" ]] && { [[ "$(uname -m)" == "arm64" ]] || [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" == "1" ]]; }; then
-  IS_MAC_ARM=1
-  CHIP_NAME=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "Apple Silicon")
-  MEM_BYTES=$(sysctl -n hw.memsize 2>/dev/null || echo 17179869184)
-  MEM_GB=$(( MEM_BYTES / 1073741824 ))
-  echo "  Device : ${CHIP_NAME} (${MEM_GB} GiB Unified Memory · Metal 3.1)"
-  if (( MEM_GB < 16 )); then
-    echo "ERROR: Qwen4-35B-A3B requires at least 16 GiB Unified Memory (detected ${MEM_GB} GiB)." >&2
-    exit 1
-  fi
-  TRACK="iq3_xxs"
-  SERVE_TRACK="metal"
-  if (( MEM_GB >= 32 )); then
-    KV_MODE="bf16"; MAX_SEQ=65536
-  elif (( MEM_GB >= 24 )); then
-    KV_MODE="int8"; MAX_SEQ=65536
-  else
-    KV_MODE="int8"; MAX_SEQ=16384
-  fi
-else
-  export PATH="/usr/local/cuda/bin:${PATH}"
-  if ! command -v nvidia-smi >/dev/null 2>&1; then
-    echo "ERROR: nvidia-smi not found. An NVIDIA CUDA GPU (8 GB+ VRAM) or Apple Silicon Mac (16 GB+) is required." >&2
-    exit 1
-  fi
-  # Respect CUDA_VISIBLE_DEVICES; otherwise pick the highest-VRAM NVIDIA GPU
-  GPU_INFO=$(python3 - <<'PY'
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  echo "ERROR: Metal is disabled in this fork; use Linux or Windows CUDA IQ." >&2
+  exit 1
+fi
+case "${TRACK}" in
+  auto|ud_iq4_xs|iq3_xxs) ;;
+  *) echo "ERROR: This fork supports only auto, ud_iq4_xs and iq3_xxs tracks." >&2; exit 1 ;;
+esac
+export PATH="/usr/local/cuda/bin:${PATH}"
+if ! command -v nvidia-smi >/dev/null 2>&1; then
+  echo "ERROR: nvidia-smi not found. An NVIDIA CUDA GPU (8 GB+ VRAM) is required." >&2
+  exit 1
+fi
+# Respect CUDA_VISIBLE_DEVICES; otherwise pick the highest-VRAM NVIDIA GPU
+GPU_INFO=$(python3 - <<'PY'
 import os, subprocess
 lines = subprocess.check_output(
-    ["nvidia-smi", "--query-gpu=index,name,memory.total,compute_cap", "--format=csv,noheader,nounits"],
-    text=True
+  ["nvidia-smi", "--query-gpu=index,name,memory.total,compute_cap", "--format=csv,noheader,nounits"],
+  text=True
 ).strip().splitlines()
 gpus = []
 for ln in lines:
-    p = [x.strip() for x in ln.split(",")]
-    if len(p) >= 4:
-        gpus.append((p[0], p[1], int(float(p[2])), p[3]))
+  p = [x.strip() for x in ln.split(",")]
+  if len(p) >= 4:
+      gpus.append((p[0], p[1], int(float(p[2])), p[3]))
 cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
 pick = None
 if cvd and cvd not in ("all", "-1"):
-    fid = cvd.split(",")[0].strip()
-    pick = next((g for g in gpus if g[0] == fid), None)
+  fid = cvd.split(",")[0].strip()
+  pick = next((g for g in gpus if g[0] == fid), None)
 if pick is None:
-    pick = max(gpus, key=lambda g: (g[2], float(g[3])))
+  pick = max(gpus, key=lambda g: (g[2], float(g[3])))
 print(f"{pick[0]}|{pick[1]}|{pick[2]}|{pick[3]}")
 PY
-  )
-  IFS='|' read -r GPU_IDX GPU_NAME VRAM_MB CC_RAW <<< "${GPU_INFO}"
-  CC_MAJOR=${CC_RAW%%.*}
-  CC_MINOR=${CC_RAW#*.}
-  SM_NUM="${CC_MAJOR}${CC_MINOR}"
-  if [[ -z "${CUDA_VISIBLE_DEVICES:-}" && "${GPU_IDX}" != "0" ]]; then
-    export CUDA_VISIBLE_DEVICES="${GPU_IDX}"
-  fi
-  echo "  Device : ${GPU_NAME} (${VRAM_MB} MiB VRAM · sm_${SM_NUM})"
-  if (( VRAM_MB < 7000 )); then
-    echo "ERROR: Qwen4-35B-A3B requires at least 8 GB NVIDIA VRAM (detected ${VRAM_MB} MiB on ${GPU_NAME})." >&2
-    exit 1
-  fi
-  if (( VRAM_MB < 11000 )); then
-    echo "  8 GB GPU tier detected (${VRAM_MB} MiB): hot-VRAM/cold-UVA IQ3_XXS with 32K INT8 KV (32 GB+ system RAM recommended)."
-  fi
-  if [[ "$TRACK" == "auto" ]]; then
-    if (( CC_MAJOR >= 12 && VRAM_MB >= 28000 )); then
-      TRACK="nvfp4"
-    elif (( VRAM_MB >= 22000 )); then
-      TRACK="ud_iq4_xs"
-    else
-      TRACK="iq3_xxs"
-    fi
-  fi
-  SERVE_TRACK="${TRACK}"
+)
+IFS='|' read -r GPU_IDX GPU_NAME VRAM_MB CC_RAW <<< "${GPU_INFO}"
+CC_MAJOR=${CC_RAW%%.*}
+CC_MINOR=${CC_RAW#*.}
+SM_NUM="${CC_MAJOR}${CC_MINOR}"
+if [[ -z "${CUDA_VISIBLE_DEVICES:-}" && "${GPU_IDX}" != "0" ]]; then
+  export CUDA_VISIBLE_DEVICES="${GPU_IDX}"
 fi
+echo "  Device : ${GPU_NAME} (${VRAM_MB} MiB VRAM · sm_${SM_NUM})"
+if (( VRAM_MB < 7000 )); then
+  echo "ERROR: Qwen4-35B-A3B requires at least 8 GB NVIDIA VRAM (detected ${VRAM_MB} MiB on ${GPU_NAME})." >&2
+  exit 1
+fi
+if (( VRAM_MB < 11000 )); then
+  echo "  8 GB GPU tier detected (${VRAM_MB} MiB): hot-VRAM/cold-UVA IQ3_XXS with 32K INT8 KV (32 GB+ system RAM recommended)."
+fi
+if [[ "$TRACK" == "auto" ]]; then
+  if (( VRAM_MB >= 22000 )); then
+    TRACK="ud_iq4_xs"
+  else
+    TRACK="iq3_xxs"
+  fi
+fi
+SERVE_TRACK="${TRACK}"
 
 # Resolve shared models directory immediately (auto-reuses existing ./models or ~/.qwen4_fast/models!)
 RESOLVE_ARGS=(--track "${TRACK}" --resolve-only)
@@ -450,151 +432,79 @@ setup_python_env
 
 INSTALLED_TAG="$(read_state_binary_tag)"
 
-if (( IS_MAC_ARM == 1 )); then
-  TARGET_BIN="qwen4_fast_metal"
-  ASSET_NAME="qwen4_fast-macos-arm64.tar.gz"
-  NEED_BIN=0
-  IS_UPGRADE=0
-  LATEST_TAG=""
+TARGET_BIN="qwen4_fast_iq"
+ASSET_NAME="qwen4_fast-linux-x86_64.tar.gz"
+HAS_PREBUILT_ARCH=0
+[[ "$(uname -m)" == "x86_64" ]] && HAS_PREBUILT_ARCH=1
 
-  if (( BUILD_FROM_SOURCE == 1 )); then
-    NEED_BIN=1
-  elif [[ ! -x "./${TARGET_BIN}" ]]; then
-    NEED_BIN=1
+NEED_BIN=0
+IS_UPGRADE=0
+LATEST_TAG=""
+
+if (( BUILD_FROM_SOURCE == 1 )); then
+  NEED_BIN=1
+elif [[ ! -x "./${TARGET_BIN}" ]]; then
+  NEED_BIN=1
+  if (( HAS_PREBUILT_ARCH == 1 )); then
     LATEST_TAG="$(resolve_latest_release_tag)"
-  else
-    LATEST_TAG="$(resolve_latest_release_tag)"
-    if (( FORCE_UPGRADE == 1 )); then
-      NEED_BIN=1
-      IS_UPGRADE=1
-      echo "  Forcing binary upgrade for ./${TARGET_BIN} (${INSTALLED_TAG:-untracked} -> ${LATEST_TAG:-latest})..."
-    elif [[ -z "${LATEST_TAG}" ]]; then
-      echo "  ✓ Reusing existing ./${TARGET_BIN}${INSTALLED_TAG:+ (${INSTALLED_TAG})} (offline / release check skipped)"
-    elif [[ "${INSTALLED_TAG}" == "${LATEST_TAG}" ]]; then
-      echo "  ✓ Up to date: ./${TARGET_BIN} (${INSTALLED_TAG})"
-    else
-      NEED_BIN=1
-      IS_UPGRADE=1
-      echo "  New release available for ./${TARGET_BIN}: ${INSTALLED_TAG:-untracked} -> ${LATEST_TAG}"
-    fi
   fi
-
-  if (( NEED_BIN == 1 )); then
-    GOT_BIN=0
-    if (( BUILD_FROM_SOURCE == 0 )); then
-      echo "  Fetching prebuilt macOS arm64 Metal 3.1 binary (${LATEST_TAG:-latest})..."
-      if install_prebuilt_archive "${LATEST_TAG}" "${ASSET_NAME}" "${TARGET_BIN}" "qwen4_fast_metal"; then
-        GOT_BIN=1
-        if (( IS_UPGRADE == 1 )); then
-          echo "  ✓ Upgraded ./${TARGET_BIN} -> ${LATEST_TAG:-latest} (previous binary backed up as ./${TARGET_BIN}.prev)"
-        else
-          echo "  ✓ Ready: ./${TARGET_BIN} (${LATEST_TAG:-latest}, prebuilt)"
-        fi
-      elif (( IS_UPGRADE == 1 && FORCE_UPGRADE == 0 )); then
-        echo "  ⚠ Could not download ${LATEST_TAG:-latest}; keeping existing ./${TARGET_BIN}." >&2
-        GOT_BIN=1
-      elif (( IS_UPGRADE == 1 && FORCE_UPGRADE == 1 )); then
-        echo "ERROR: --force-upgrade requested, but failed to download ${ASSET_NAME}." >&2
-        exit 1
-      fi
-    fi
-    if (( GOT_BIN == 0 )); then
-      if xcode-select -p >/dev/null 2>&1; then
-        echo "  Compiling native arm64 Metal 3.1 engine (qwen4_fast_metal)..."
-        backup_existing_binary "qwen4_fast_metal"
-        make -f Makefile.metal
-        write_state_binary_tag "local-source"
-      else
-        echo "ERROR: Prebuilt binary unavailable and Xcode Command Line Tools not installed." >&2
-        echo "  Run: xcode-select --install" >&2
-        exit 1
-      fi
-    fi
+elif (( HAS_PREBUILT_ARCH == 1 )); then
+  LATEST_TAG="$(resolve_latest_release_tag)"
+  if (( FORCE_UPGRADE == 1 )); then
+    NEED_BIN=1
+    IS_UPGRADE=1
+    echo "  Forcing binary upgrade for ./${TARGET_BIN} (${INSTALLED_TAG:-untracked} -> ${LATEST_TAG:-latest})..."
+  elif [[ -z "${LATEST_TAG}" ]]; then
+    echo "  ✓ Reusing existing ./${TARGET_BIN}${INSTALLED_TAG:+ (${INSTALLED_TAG})} (offline / release check skipped)"
+  elif [[ "${INSTALLED_TAG}" == "${LATEST_TAG}" ]]; then
+    echo "  ✓ Up to date: ./${TARGET_BIN} (${INSTALLED_TAG})"
+  else
+    NEED_BIN=1
+    IS_UPGRADE=1
+    echo "  New release available for ./${TARGET_BIN}: ${INSTALLED_TAG:-untracked} -> ${LATEST_TAG}"
   fi
 else
-  TARGET_BIN="qwen4_fast_iq"
-  [[ "${TRACK}" == "nvfp4" ]] && TARGET_BIN="qwen4_fast"
-  ASSET_NAME="qwen4_fast-linux-x86_64.tar.gz"
-  HAS_PREBUILT_ARCH=0
-  [[ "$(uname -m)" == "x86_64" ]] && HAS_PREBUILT_ARCH=1
+  echo "  ✓ Reusing existing ./${TARGET_BIN}${INSTALLED_TAG:+ (${INSTALLED_TAG})}"
+fi
 
-  NEED_BIN=0
-  IS_UPGRADE=0
-  LATEST_TAG=""
-
-  if (( BUILD_FROM_SOURCE == 1 )); then
-    NEED_BIN=1
-  elif [[ ! -x "./${TARGET_BIN}" ]]; then
-    NEED_BIN=1
-    if (( HAS_PREBUILT_ARCH == 1 )); then
-      LATEST_TAG="$(resolve_latest_release_tag)"
-    fi
-  elif (( HAS_PREBUILT_ARCH == 1 )); then
-    LATEST_TAG="$(resolve_latest_release_tag)"
-    if (( FORCE_UPGRADE == 1 )); then
-      NEED_BIN=1
-      IS_UPGRADE=1
-      echo "  Forcing binary upgrade for ./${TARGET_BIN} (${INSTALLED_TAG:-untracked} -> ${LATEST_TAG:-latest})..."
-    elif [[ -z "${LATEST_TAG}" ]]; then
-      echo "  ✓ Reusing existing ./${TARGET_BIN}${INSTALLED_TAG:+ (${INSTALLED_TAG})} (offline / release check skipped)"
-    elif [[ "${INSTALLED_TAG}" == "${LATEST_TAG}" ]]; then
-      echo "  ✓ Up to date: ./${TARGET_BIN} (${INSTALLED_TAG})"
-    else
-      NEED_BIN=1
-      IS_UPGRADE=1
-      echo "  New release available for ./${TARGET_BIN}: ${INSTALLED_TAG:-untracked} -> ${LATEST_TAG}"
-    fi
-  else
-    echo "  ✓ Reusing existing ./${TARGET_BIN}${INSTALLED_TAG:+ (${INSTALLED_TAG})}"
-  fi
-
-  if (( NEED_BIN == 1 )); then
-    GOT_BIN=0
-    if (( BUILD_FROM_SOURCE == 0 && HAS_PREBUILT_ARCH == 1 )); then
-      echo "  Fetching prebuilt Linux CUDA fatbin (${TARGET_BIN}, ${LATEST_TAG:-latest})..."
-      if install_prebuilt_archive "${LATEST_TAG}" "${ASSET_NAME}" "${TARGET_BIN}" "qwen4_fast_iq" "qwen4_fast"; then
-        GOT_BIN=1
-        if (( IS_UPGRADE == 1 )); then
-          echo "  ✓ Upgraded ./${TARGET_BIN} -> ${LATEST_TAG:-latest} (previous binary backed up as ./${TARGET_BIN}.prev)"
-        else
-          echo "  ✓ Ready: ./${TARGET_BIN} (${LATEST_TAG:-latest}, prebuilt multi-arch CUDA)"
-        fi
-      elif (( IS_UPGRADE == 1 && FORCE_UPGRADE == 0 )); then
-        echo "  ⚠ Could not download ${LATEST_TAG:-latest}; keeping existing ./${TARGET_BIN}." >&2
-        GOT_BIN=1
-      elif (( IS_UPGRADE == 1 && FORCE_UPGRADE == 1 )); then
-        echo "ERROR: --force-upgrade requested, but failed to download ${ASSET_NAME}." >&2
-        exit 1
-      fi
-    fi
-    if (( GOT_BIN == 0 )); then
-      if ! command -v nvcc >/dev/null 2>&1; then
-        echo "ERROR: Prebuilt binary unavailable for $(uname -m) and nvcc not found. Install CUDA Toolkit 12.8+." >&2
-        exit 1
-      fi
-      if [[ "${TRACK}" == "nvfp4" ]]; then
-        echo "  Compiling qwen4_fast for Blackwell sm_120a..."
-        backup_existing_binary "qwen4_fast"
-        nvcc -O3 -std=c++17 -Icsrc -gencode=arch=compute_120a,code=sm_120a --use_fast_math \
-          -Xcompiler -fopenmp -lineinfo csrc/engine.cu -o qwen4_fast.new -lcudart -lcublasLt
-        mv -f qwen4_fast.new qwen4_fast
+if (( NEED_BIN == 1 )); then
+  GOT_BIN=0
+  if (( BUILD_FROM_SOURCE == 0 && HAS_PREBUILT_ARCH == 1 )); then
+    echo "  Fetching prebuilt Linux CUDA fatbin (${TARGET_BIN}, ${LATEST_TAG:-latest})..."
+    if install_prebuilt_archive "${LATEST_TAG}" "${ASSET_NAME}" "${TARGET_BIN}" "qwen4_fast_iq"; then
+      GOT_BIN=1
+      if (( IS_UPGRADE == 1 )); then
+        echo "  ✓ Upgraded ./${TARGET_BIN} -> ${LATEST_TAG:-latest} (previous binary backed up as ./${TARGET_BIN}.prev)"
       else
-        echo "  Compiling qwen4_fast_iq for sm_${SM_NUM}..."
-        backup_existing_binary "qwen4_fast_iq"
-        nvcc -O3 -std=c++17 -Icsrc --use_fast_math \
-          -gencode "arch=compute_${SM_NUM},code=sm_${SM_NUM}" \
-          csrc/engine_iq.cu -lcublas -o qwen4_fast_iq.new
-        mv -f qwen4_fast_iq.new qwen4_fast_iq
+        echo "  ✓ Ready: ./${TARGET_BIN} (${LATEST_TAG:-latest}, prebuilt multi-arch CUDA)"
       fi
-      write_state_binary_tag "local-source"
+    elif (( IS_UPGRADE == 1 && FORCE_UPGRADE == 0 )); then
+      echo "  ⚠ Could not download ${LATEST_TAG:-latest}; keeping existing ./${TARGET_BIN}." >&2
+      GOT_BIN=1
+    elif (( IS_UPGRADE == 1 && FORCE_UPGRADE == 1 )); then
+      echo "ERROR: --force-upgrade requested, but failed to download ${ASSET_NAME}." >&2
+      exit 1
     fi
   fi
-
-  # Ensure libcublas.so.12 / libcudart.so.12 are resolvable even without system CUDA Toolkit
-  if [[ -x "./${TARGET_BIN}" ]] && command -v ldd >/dev/null 2>&1 && ldd "./${TARGET_BIN}" 2>/dev/null | grep -q "libcublas.*not found"; then
-    echo "  Installing lightweight CUDA runtime wheels (nvidia-cublas-cu12) into Python runtime..."
-    "${PY_BIN}" -m pip install -q --prefer-binary nvidia-cublas-cu12 nvidia-cuda-runtime-cu12 2>/dev/null || true
+  if (( GOT_BIN == 0 )); then
+    if ! command -v nvcc >/dev/null 2>&1; then
+      echo "ERROR: Prebuilt binary unavailable for $(uname -m) and nvcc not found. Install CUDA Toolkit 12.8+." >&2
+      exit 1
+    fi
+    echo "  Compiling qwen4_fast_iq for sm_${SM_NUM}..."
+    backup_existing_binary "qwen4_fast_iq"
+    nvcc -O3 -std=c++17 -Icsrc --use_fast_math \
+      -gencode "arch=compute_${SM_NUM},code=sm_${SM_NUM}" \
+      csrc/engine_iq.cu -lcublas -o qwen4_fast_iq.new
+    mv -f qwen4_fast_iq.new qwen4_fast_iq
+    write_state_binary_tag "local-source"
   fi
+fi
+
+# Ensure libcublas.so.12 / libcudart.so.12 are resolvable even without system CUDA Toolkit
+if [[ -x "./${TARGET_BIN}" ]] && command -v ldd >/dev/null 2>&1 && ldd "./${TARGET_BIN}" 2>/dev/null | grep -q "libcublas.*not found"; then
+  echo "  Installing lightweight CUDA runtime wheels (nvidia-cublas-cu12) into Python runtime..."
+  "${PY_BIN}" -m pip install -q --prefer-binary nvidia-cublas-cu12 nvidia-cuda-runtime-cu12 2>/dev/null || true
 fi
 
 # ----------------------------------------------------------------------------
@@ -603,11 +513,7 @@ fi
 echo ""
 echo "[2/3] Checking & downloading pre-packed ${TRACK} weights..."
 DL_ARGS=(--repo "${HF_REPO}" --track "${TRACK}" --models-dir "${MODELS_DIR}")
-(( IS_MAC_ARM == 1 )) && DL_ARGS+=(--apple-silicon)
 "${PY_BIN}" tools/download_weights.py "${DL_ARGS[@]}"
-if (( IS_MAC_ARM == 1 )) && command -v tmutil >/dev/null 2>&1; then
-  tmutil addexclusion "${MODELS_DIR}" 2>/dev/null || true
-fi
 
 # Install convenient Day-2 `qwen4` CLI command
 "${PY_BIN}" tools/scaffold.py --install-shim >/dev/null 2>&1 || true
@@ -632,65 +538,43 @@ fi
 if (( SKIP_RUN == 0 || RUN_BENCH == 1 )); then
   echo ""
   echo "[3/3] Running verification benchmark (streaming live output)..."
-  if (( IS_MAC_ARM == 1 )); then
-    "${PY_BIN}" tools/bench_iq_3090_4070.py \
-      --bin ./qwen4_fast_metal \
-      --model "${MODELS_DIR}/iq3_xxs/qwen4_iq.q4iq" \
-      --ple-gguf "${MODELS_DIR}/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf" \
-      --dflash "${MODELS_DIR}/iq3_xxs/dflash2_q4.q4iq" \
-      --expert-profile profiles/expert_profile_q4ep.bin \
-      --tokenizer "${MODELS_DIR}/tokenizer-compat" \
-      --mode both --max-seq "${MAX_SEQ}" --kv "${KV_MODE}" --profile-step
-  elif [[ "${TRACK}" == "nvfp4" ]]; then
-    ./qwen4_fast \
-      --model "${MODELS_DIR}/nvfp4/qwen4_gpu.q4b" \
-      --dflash "${MODELS_DIR}/nvfp4/dflash2.q4b" \
-      --ple-dir "${MODELS_DIR}/nvfp4/ple_fp8" \
-      "${PREC_FLAG}" --profile
-    "${PY_BIN}" tools/eval_engine.py 256 --quick "${PREC_FLAG}" \
-      --bin ./qwen4_fast \
-      --tokenizer "${MODELS_DIR}/tokenizer-compat" \
-      --model "${MODELS_DIR}/nvfp4/qwen4_gpu.q4b" \
-      --dflash "${MODELS_DIR}/nvfp4/dflash2.q4b" \
-      --ple-dir "${MODELS_DIR}/nvfp4/ple_fp8"
-  else
-    EXTRA_ARGS=()
-    if [[ "${TRACK}" == "ud_iq4_xs" ]]; then
-      MODEL_FILE="${MODELS_DIR}/ud_iq4_xs/qwen4_ud_iq4xs.q4iq"
-      if (( VRAM_MB >= 32000 )); then
-        KV_MODE="bf16"
-      else
-        KV_MODE="int8"
-      fi
+  EXTRA_ARGS=()
+  if [[ "${TRACK}" == "ud_iq4_xs" ]]; then
+    MODEL_FILE="${MODELS_DIR}/ud_iq4_xs/qwen4_ud_iq4xs.q4iq"
+    if (( VRAM_MB >= 32000 )); then
+      KV_MODE="bf16"
     else
-      MODEL_FILE="${MODELS_DIR}/iq3_xxs/qwen4_iq.q4iq"
-      if (( VRAM_MB >= 22000 )); then
-        KV_MODE="bf16"
-        BENCH_SEQ=65536
-      elif (( VRAM_MB >= 15000 )); then
-        KV_MODE="int8"
-        BENCH_SEQ=65536
-      elif (( VRAM_MB >= 11000 )); then
-        KV_MODE="int8"
-        BENCH_SEQ=65536
-        EXTRA_ARGS=(--expert-profile profiles/expert_profile_q4ep.bin)
-        echo "  12 GB tier detected: enabling hot-VRAM expert profile (11.63 GiB VRAM)."
-      else
-        KV_MODE="int8"
-        BENCH_SEQ=32768
-        EXTRA_ARGS=(--expert-profile profiles/expert_profile_q4ep.bin)
-        echo "  8 GB tier detected: enabling hot-VRAM/cold-UVA expert profile + 32K INT8 KV."
-      fi
+      KV_MODE="int8"
     fi
-    "${PY_BIN}" tools/bench_iq_3090_4070.py \
-      --bin ./qwen4_fast_iq \
-      --model "${MODEL_FILE}" \
-      --ple-gguf "${MODELS_DIR}/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf" \
-      --dflash "${MODELS_DIR}/iq3_xxs/dflash2_q4.q4iq" \
-      --tokenizer "${MODELS_DIR}/tokenizer-compat" \
-      --mode both --max-seq "${BENCH_SEQ:-65536}" --kv "${KV_MODE}" --profile-step \
-      "${EXTRA_ARGS[@]}"
+  else
+    MODEL_FILE="${MODELS_DIR}/iq3_xxs/qwen4_iq.q4iq"
+    if (( VRAM_MB >= 22000 )); then
+      KV_MODE="bf16"
+      BENCH_SEQ=65536
+    elif (( VRAM_MB >= 15000 )); then
+      KV_MODE="int8"
+      BENCH_SEQ=65536
+    elif (( VRAM_MB >= 11000 )); then
+      KV_MODE="int8"
+      BENCH_SEQ=65536
+      EXTRA_ARGS=(--expert-profile profiles/expert_profile_q4ep.bin)
+      echo "  12 GB tier detected: enabling hot-VRAM expert profile (11.63 GiB VRAM)."
+    else
+      KV_MODE="int8"
+      BENCH_SEQ=32768
+      EXTRA_ARGS=(--expert-profile profiles/expert_profile_q4ep.bin)
+      echo "  8 GB tier detected: enabling hot-VRAM/cold-UVA expert profile + 32K INT8 KV."
+    fi
   fi
+  "${PY_BIN}" tools/bench_iq_3090_4070.py \
+    --bin ./qwen4_fast_iq \
+    --model "${MODEL_FILE}" \
+    --ple-gguf "${MODELS_DIR}/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf" \
+    --dflash "${MODELS_DIR}/iq3_xxs/dflash2_q4.q4iq" \
+    --tokenizer "${MODELS_DIR}/tokenizer-compat" \
+    --mode both --max-seq "${BENCH_SEQ:-65536}" --kv "${KV_MODE}" --profile-step \
+    "${EXTRA_ARGS[@]}"
+
 fi
 
 echo ""

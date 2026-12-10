@@ -4,6 +4,15 @@ This file gives coding agents (OpenCode, Claude Code, Codex, Antigravity, etc.) 
 
 ---
 
+## 0. Fork workflow (mandatory)
+
+- Never commit directly to `main`. Each task gets its own branch from freshly fetched `origin/main`, for example `q4sm-<number>-<short-name>`.
+- Commit and push that branch, then open its PR through `gh` **only in this fork**: `gh pr create --repo santarinto/qwen4-fast-sm75 --base main --head <branch>`.
+- **NEVER open a PR in `chenwainuo/qwen4_fast`.** Keep upstream sources for reference and future merges.
+- Agents do not merge PRs. Ilya merges after review.
+- Every PR description includes the task code, the changes, and how they were verified. Never publish secrets, LAN addresses, or personal paths.
+- This fork builds/tests the CUDA IQ engine only. Metal and Blackwell sources remain as references; their builds and tests are disabled in our workflows and installers. Preserve the existing sm_80/sm_86/sm_89 paths when adding sm_75.
+
 ## 1. Repository Architecture Map
 
 `qwen4_fast` contains **three independent native C++17 inference engines** plus a lightweight zero-PyTorch Python CLI/server layer and a React/Vite benchmark site:
@@ -25,7 +34,7 @@ This file gives coding agents (OpenCode, Claude Code, Codex, Antigravity, etc.) 
 ## 2. Build Commands
 
 ```bash
-# 1. Blackwell sm_120a engine (CUDA 12.8+):
+# 1. Upstream reference only: Blackwell sm_120a (disabled in this fork):
 nvcc -O3 -std=c++17 --use_fast_math -Icsrc \
   -gencode=arch=compute_120a,code=sm_120a \
   -Xcompiler -fopenmp csrc/engine.cu -o qwen4_fast -lcudart -lcublasLt
@@ -39,7 +48,7 @@ nvcc -O3 -std=c++17 --use_fast_math -Icsrc \
   -gencode arch=compute_120,code=sm_120 \
   csrc/engine_iq.cu -lcublas -o qwen4_fast_iq
 
-# 3. Apple Silicon Metal 3.1 engine (macOS arm64):
+# 3. Upstream reference only: Metal (disabled in this fork):
 make -f Makefile.metal
 
 # 4. Installer & Python CI checks (mirrors .github/workflows/ci.yml):
@@ -70,7 +79,7 @@ cd web && npm ci && npm run build
    - Keep `tools/serve.py` bound to `127.0.0.1` by default, and always enforce Bearer / `x-api-key` auth on off-localhost (`0.0.0.0`) requests.
 6. **Windows / MSVC Portability & CI Discipline:**
    - Watch for MSVC CUDA quirks in `csrc/engine.cu` and `csrc/engine_iq.cu` (e.g., nested-lambda `constexpr` captures and POSIX-only headers `#ifdef _WIN32`).
-   - `.github/workflows/ci.yml` gates pushes/PRs with shell (`bash -n`), PowerShell AST parsing, Python compile/unit tests, and `macos-15` Metal builds; `.github/workflows/build-release.yml` builds Linux (`sm_80..120a`), Windows (`sm_80..120a`), and macOS (`arm64`) release archives with `SHA256SUMS.txt` and `release-manifest.json`.
+   - `.github/workflows/ci.yml` gates pushes/PRs with shell (`bash -n`), PowerShell AST parsing, and Python compile/unit tests. `.github/workflows/build-release.yml` builds only Linux/Windows IQ archives (`sm_80/86/89/90`) with `SHA256SUMS.txt` and `release-manifest.json`; Metal and Blackwell builds/tests are disabled. The reference build commands above describe retained upstream sources.
 
 ## 4. Работа с трекером MCP `t`
 

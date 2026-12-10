@@ -1,4 +1,4 @@
-name: Build & Publish Release Binaries (Linux, Windows & macOS)
+name: Build & Publish Release Binaries (Linux & Windows IQ)
 
 on:
   push:
@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Compile multi-arch qwen4_fast_iq (sm_80 + sm_86 + sm_89 + sm_90 + sm_120) and Blackwell qwen4_fast (sm_120a)
+      - name: Compile multi-arch qwen4_fast_iq (sm_80 + sm_86 + sm_89 + sm_90)
         run: |
           export PATH="/usr/local/cuda/bin:${PATH}"
           test -f csrc/sampling.cuh
@@ -27,14 +27,9 @@ jobs:
             -gencode arch=compute_86,code=sm_86 \
             -gencode arch=compute_89,code=sm_89 \
             -gencode arch=compute_90,code=sm_90 \
-            -gencode arch=compute_120,code=sm_120 \
             csrc/engine_iq.cu -lcublas -o qwen4_fast_iq
-          nvcc -O3 -std=c++17 --use_fast_math -Icsrc \
-            -gencode=arch=compute_120a,code=sm_120a \
-            -Xcompiler -fopenmp \
-            csrc/engine.cu -o qwen4_fast -lcudart -lcublasLt
-          ls -lh qwen4_fast_iq qwen4_fast
-          tar -czf qwen4_fast-linux-x86_64.tar.gz qwen4_fast_iq qwen4_fast
+          ls -lh qwen4_fast_iq
+          tar -czf qwen4_fast-linux-x86_64.tar.gz qwen4_fast_iq
 
       - uses: actions/upload-artifact@v4
         with:
@@ -53,7 +48,7 @@ jobs:
           method: 'network'
           sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev"]'
 
-      - name: Compile multi-arch Windows fatbins (sm_80 + sm_86 + sm_89 + sm_90 + sm_120 + sm_120a)
+      - name: Compile multi-arch Windows IQ fatbin (sm_80 + sm_86 + sm_89 + sm_90)
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
@@ -64,17 +59,13 @@ jobs:
             -gencode arch=compute_86,code=sm_86 ^
             -gencode arch=compute_89,code=sm_89 ^
             -gencode arch=compute_90,code=sm_90 ^
-            -gencode arch=compute_120,code=sm_120 ^
             csrc\engine_iq.cu -lcublas -o qwen4_fast_iq.exe
-          nvcc -O3 -std=c++17 --use_fast_math -Icsrc ^
-            -gencode=arch=compute_120a,code=sm_120a ^
-            csrc\engine.cu -o qwen4_fast.exe -lcudart -lcublasLt
 
       - name: Package self-contained Windows zip (no CUDA Toolkit required by user)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist_win | Out-Null
-          Copy-Item qwen4_fast_iq.exe, qwen4_fast.exe dist_win\
+          Copy-Item qwen4_fast_iq.exe dist_win\
           $cudaBin = Join-Path $env:CUDA_PATH "bin"
           foreach ($dll in @("cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll")) {
             $p = Join-Path $cudaBin $dll
@@ -87,25 +78,9 @@ jobs:
           name: windows-x86_64
           path: qwen4_fast-windows-x86_64.zip
 
-  build-macos:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Compile native arm64 Metal 3.1 binary (qwen4_fast_metal)
-        run: |
-          make -f Makefile.metal
-          ls -lh qwen4_fast_metal
-          tar -czf qwen4_fast-macos-arm64.tar.gz qwen4_fast_metal
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos-arm64
-          path: qwen4_fast-macos-arm64.tar.gz
-
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-linux, build-windows, build-macos]
+    needs: [build-linux, build-windows]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -124,7 +99,6 @@ jobs:
           mkdir -p release_assets
           cp artifacts/linux-x86_64/qwen4_fast-linux-x86_64.tar.gz release_assets/
           cp artifacts/windows-x86_64/qwen4_fast-windows-x86_64.zip release_assets/
-          cp artifacts/macos-arm64/qwen4_fast-macos-arm64.tar.gz release_assets/
           cp install.sh deploy.ps1 release_assets/
 
           (
@@ -133,7 +107,6 @@ jobs:
               deploy.ps1 \
               install.sh \
               qwen4_fast-linux-x86_64.tar.gz \
-              qwen4_fast-macos-arm64.tar.gz \
               qwen4_fast-windows-x86_64.zip \
               > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
@@ -154,7 +127,6 @@ jobs:
 
           asset_names = [
               "qwen4_fast-linux-x86_64.tar.gz",
-              "qwen4_fast-macos-arm64.tar.gz",
               "qwen4_fast-windows-x86_64.zip",
               "install.sh",
               "deploy.ps1",
@@ -200,7 +172,6 @@ jobs:
           files: |
             release_assets/qwen4_fast-linux-x86_64.tar.gz
             release_assets/qwen4_fast-windows-x86_64.zip
-            release_assets/qwen4_fast-macos-arm64.tar.gz
             release_assets/install.sh
             release_assets/deploy.ps1
             release_assets/SHA256SUMS.txt

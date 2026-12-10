@@ -3,7 +3,7 @@
 .SYNOPSIS
   One-line Windows setup & launcher for qwen4_fast (RTX 3060 / 3080 Ti / 3090 / 40xx / 50xx / A100 / H100).
   Run in PowerShell:
-    irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | iex
+    irm https://raw.githubusercontent.com/santarinto/qwen4-fast-sm75/main/deploy.ps1 | iex
 
 .DESCRIPTION
   Fast, resumable, zero-double-download Windows onboarding:
@@ -190,8 +190,8 @@ function Backup-AndSwapFile([string]$SrcFile, [string]$DestFile) {
     Move-Item -Path $SrcFile -Destination $DestFile -Force
 }
 
-$RepoOwner    = if ($env:QWEN4_REPO_OWNER) { $env:QWEN4_REPO_OWNER } else { "chenwainuo" }
-$RepoName     = if ($env:QWEN4_REPO_NAME)  { $env:QWEN4_REPO_NAME }  else { "qwen4_fast" }
+$RepoOwner    = if ($env:QWEN4_REPO_OWNER) { $env:QWEN4_REPO_OWNER } else { "santarinto" }
+$RepoName     = if ($env:QWEN4_REPO_NAME)  { $env:QWEN4_REPO_NAME }  else { "qwen4-fast-sm75" }
 $HfRepo       = if ($env:QWEN4_HF_REPO)    { $env:QWEN4_HF_REPO }    else { "chenwainuo/Qwen4-35B-A3B-qwen4_fast" }
 $InstallDir   = if ($env:QWEN4_DIR)        { $env:QWEN4_DIR }        else { Join-Path $HOME "qwen4_fast" }
 $Port         = if ($env:QWEN4_PORT)       { $env:QWEN4_PORT }       else { "8080" }
@@ -238,11 +238,7 @@ if ($VramMb -lt 11000) {
     Write-Host "  8 GB GPU tier detected ($VramMb MiB): hot-VRAM/cold-UVA IQ3_XXS + 32K INT8 KV (32 GB+ system RAM recommended)." -ForegroundColor Yellow
 }
 
-if ($CcMajor -ge 12 -and $VramMb -ge 28000) {
-    $Track = "nvfp4"
-    $BinName = "qwen4_fast.exe"
-    $ExtraServeArgs = "--track nvfp4 --fp6"
-} elseif ($VramMb -ge 22000) {
+if ($VramMb -ge 22000) {
     $Track = "ud_iq4_xs"
     $BinName = "qwen4_fast_iq.exe"
     $ExtraServeArgs = "--track ud_iq4_xs"
@@ -428,15 +424,9 @@ if ($NeedDownload) {
                 throw "Local build requires full git repo: git clone https://github.com/$RepoOwner/$RepoName.git; cd $RepoName; powershell -ExecutionPolicy Bypass -File .\deploy.ps1"
             }
             Write-Host "  Compiling $BinName locally for sm_$SmNum..."
-            if ($Track -eq "nvfp4") {
-                & nvcc -O3 -std=c++17 -Icsrc "-gencode=arch=compute_120a,code=sm_120a" --use_fast_math csrc\engine.cu -o qwen4_fast.exe.new -lcudart -lcublasLt
-                Assert-Ok "Compiling qwen4_fast.exe"
-                Backup-AndSwapFile -SrcFile (Join-Path $InstallDir "qwen4_fast.exe.new") -DestFile $BinPath
-            } else {
-                & nvcc -O3 -std=c++17 -Icsrc --use_fast_math "-gencode=arch=compute_$SmNum,code=sm_$SmNum" csrc\engine_iq.cu -lcublas -o qwen4_fast_iq.exe.new
-                Assert-Ok "Compiling qwen4_fast_iq.exe"
-                Backup-AndSwapFile -SrcFile (Join-Path $InstallDir "qwen4_fast_iq.exe.new") -DestFile $BinPath
-            }
+            & nvcc -O3 -std=c++17 -Icsrc --use_fast_math "-gencode=arch=compute_$SmNum,code=sm_$SmNum" csrc\engine_iq.cu -lcublas -o qwen4_fast_iq.exe.new
+            Assert-Ok "Compiling qwen4_fast_iq.exe"
+            Backup-AndSwapFile -SrcFile (Join-Path $InstallDir "qwen4_fast_iq.exe.new") -DestFile $BinPath
             Write-StateBinaryTag -StatePath $StateFile -Tag "local-source"
         }
     }
