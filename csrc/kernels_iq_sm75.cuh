@@ -6,7 +6,7 @@
 
 namespace q4iq {
 namespace sm75 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+#if defined(__CUDACC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 750)
 
 __device__ __forceinline__ void mma_m8n8k16_s8(
     int& d0, int& d1, uint32_t a, uint32_t b

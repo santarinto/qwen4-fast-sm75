@@ -14,7 +14,7 @@ cuobjdump --dump-resource-usage build-isa/engine-sm75.cubin
 cuobjdump --dump-sass build-isa/engine-sm75.cubin
 ```
 
-The script accepts extra nvcc arguments after the output directory, and `NVCC`/`CUOBJDUMP` overrides. It compiles four probes, checks the emitted INT8/FP16 PTX shapes and SASS, and requires zero stack/local memory for the probes. The separate compile-only workflow compiles IQ for sm_75/80/86/89 and saves disassembly/resource artifacts. It does not publish sm_75 release binaries or run any executable/kernel.
+The script accepts extra nvcc arguments after the output directory, and `NVCC`/`CUOBJDUMP` overrides. It compiles four probes to cubin, PTX and a host object (including the CUDA host parsing pass), checks the emitted INT8/FP16 PTX shapes and SASS, and requires zero stack/local memory for the probes. The separate compile-only workflow compiles IQ for sm_75/80/86/89 and saves disassembly/resource artifacts. It does not publish sm_75 release binaries or run any executable/kernel.
 
 A complete host executable can be linked without running it:
 
