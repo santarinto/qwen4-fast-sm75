@@ -303,19 +303,6 @@ export default function Benchmarks({
           <span className="mono">106,299</span> vocab) with all default per-arch speed switches ON.
         </p>
 
-        <figure className="chart-figure">
-          <a href="/charts/qwen4_fast_a2a_strata.png?v=w234" target="_blank" rel="noreferrer">
-            <img
-              src="/charts/qwen4_fast_a2a_strata.png?v=w234"
-              alt="5-Card Apples-to-Apples vs Official Strata v0.2.29 across RTX 3070 8 GB, RTX 4070 12 GB, RTX 3090, RTX 4090, and RTX 5090"
-              width={1440}
-              height={785}
-              loading="lazy"
-              decoding="async"
-            />
-          </a>
-        </figure>
-
         <TableWrap label="5-Card Apples-to-Apples vs Strata v0.2.29">
           <table className="table">
             <thead>
@@ -465,18 +452,6 @@ export default function Benchmarks({
             Raw receipts ↗
           </ExtLink>
         </p>
-        <figure className="chart-figure">
-          <a href="/charts/chart_engine_comparison.png?v=w234" target="_blank" rel="noreferrer">
-            <img
-              src="/charts/chart_engine_comparison.png?v=w234"
-              alt="Same-card 400 W RTX 5090 comparison: Basalt v0.7.2 NVFP4 vs qwen4_fast Wave 23.4 --fp4 and --fp6"
-              width={1440}
-              height={780}
-              loading="lazy"
-              decoding="async"
-            />
-          </a>
-        </figure>
 
         <TableWrap label="Same-Card 400 W RTX 5090 Basalt v0.7.2 vs qwen4_fast Wave 23.4">
           <table className="table table-compact">
@@ -699,19 +674,6 @@ export default function Benchmarks({
           <ExtLink href={`${data.repoUrl}/blob/main/${KLD_RECEIPT}`}>Raw JSON receipt ↗</ExtLink>
         </p>
 
-        <figure className="chart-figure">
-          <a href="/charts/chart_vram_accuracy.png?v=w234" target="_blank" rel="noreferrer">
-            <img
-              src="/charts/chart_vram_accuracy.png?v=w234"
-              alt="Head-to-Head Accuracy vs Strata v0.2.29 and Standalone qwen4_fast Dual-Track KLD vs BF16"
-              width={1440}
-              height={845}
-              loading="lazy"
-              decoding="async"
-            />
-          </a>
-        </figure>
-
         <div className="kld-grid">
           <div className="kld-col">
             <p className="track-label mono">
@@ -794,18 +756,6 @@ export default function Benchmarks({
           Every number measured directly on physical hardware (single-stream greedy <span className="mono">temp=0</span>,
           100% <span className="mono">0</span>-diff parity). Click any device&apos;s log link for raw receipts.
         </p>
-        <figure className="chart-figure">
-          <a href="/charts/qwen4_fast_gpu_bars.png?v=w234" target="_blank" rel="noreferrer">
-            <img
-              src="/charts/qwen4_fast_gpu_bars.png?v=w234"
-              alt="Qwen4-35B-A3B Home GPU and Apple Silicon Decode Speed vs Stock llama.cpp"
-              width={1440}
-              height={1090}
-              loading="lazy"
-              decoding="async"
-            />
-          </a>
-        </figure>
 
         <TableWrap label="Hardware Decode and Prefill Speeds">
           <table className="table table-hw">
@@ -870,18 +820,6 @@ export default function Benchmarks({
           30 of Qwen4-35B-A3B&apos;s 40 layers are fixed-state FP32 Gated DeltaNet; only 10 attention layers use KV
           cache (<span className="mono">BF16 / FP8 / INT8 / INT4</span>) with native QSA Top-2048 sparse attention.
         </p>
-        <figure className="chart-figure">
-          <a href="/charts/chart_longctx_scaling.png?v=w234" target="_blank" rel="noreferrer">
-            <img
-              src="/charts/chart_longctx_scaling.png?v=w234"
-              alt="Single-card long-context decode scaling from 2K to 1M tokens on RTX 5090 and RTX 3090"
-              width={1440}
-              height={720}
-              loading="lazy"
-              decoding="async"
-            />
-          </a>
-        </figure>
 
         <TableWrap label="RTX 5090 Wave 23.4 Prefill Scaling (400 W Cap)">
           <table className="table table-compact" style={{ marginTop: '1rem' }}>

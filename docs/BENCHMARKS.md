@@ -1,5 +1,7 @@
 # `qwen4_fast` Benchmarks & Quality Receipts
 
+> Historical upstream results: NVIDIA measurements use Ampere or newer architectures; Apple Silicon measurements use Metal. These are not measurements of this fork and have not been validated on Turing sm_75. See the [fork status](../README.md).
+
 Every number in this document was directly measured on physical hardware (single-stream, zero synthetic extrapolation) with raw logs and per-problem JSONs committed in [`benchmarks/`](../benchmarks/).
 
 > **Interactive Dashboard:** [qwen4-fast.vercel.app/#benchmarks](https://qwen4-fast.vercel.app/#benchmarks)  
@@ -22,10 +24,6 @@ Every number in this document was directly measured on physical hardware (single
 ---
 
 ## 2. 5-Card Apples-to-Apples vs `Strata v0.2.29` & Blackwell `Basalt v0.7.2` (`v0.3.1`)
-
-<p align="center">
-  <img src="../assets/qwen4_fast_a2a_strata.png" alt="5-Card Apples-to-Apples vs Official Strata v0.2.29 (v0.3.1)" width="100%" />
-</p>
 
 All 5 consumer GPU tiers (`8 GB`, `12 GB`, `24 GB Ampere`, `24 GB Ada`, `32 GB Blackwell`) were benchmarked on the exact same physical machine, GPU, quantization tier (`GSQ-RCO-IQ3_XXS` on 8/12 GB; `UD-IQ4_XS` on 24/32 GB), context window (`32K` on 8 GB, `64K` on 12–32 GB), and INT8 KV cache against official **`Strata v0.2.29`** (engine `0.1.77`).
 
@@ -77,10 +75,6 @@ Both engines tokenized `standard-v1` identically (`48 / 4,064 / 16,358` perf tok
 
 ### 2.4 Same-Card Blackwell Comparison: `Basalt v0.7.2` (`NVFP4`) vs `qwen4_fast` Wave 23.4 (`sm_120a` `--fp4` & `--fp6`)
 
-<p align="center">
-  <img src="../assets/chart_engine_comparison.png" alt="Basalt v0.7.2 NVFP4 vs qwen4_fast Wave 23.4 --fp4 and --fp6 on Same 400 W RTX 5090" width="100%" />
-</p>
-
 Measured back-to-back on the exact same **RTX 5090 32 GB (`400 W` host power cap vs `575 W` stock TDP, AMD EPYC 9554, `nvcc` CUDA 13.0 / `V13.0.88`, `64K` context)**. Raw receipts: [`benchmarks/a2a_rtx5090_400w_w23_vs_basalt/SUMMARY.md`](../benchmarks/a2a_rtx5090_400w_w23_vs_basalt/SUMMARY.md). *(Archived pre-Wave 23 575 W baseline receipts remain in [`benchmarks/a2a_rtx5090_nvfp4_vs_basalt/`](../benchmarks/a2a_rtx5090_nvfp4_vs_basalt/).)*
 - **`Basalt v0.7.2`:** `resident-experts kv=int8 ple-io=ram ctx=65536 spec=8` (`10.7 GiB` PLE, `19.1 GiB` CUDA weights).
 - **`qwen4_fast` Wave 23.4:** `sm_120a` `--mode hybrid --kv fp8 --max-seq 65536` with default zero-loss `W4A8` MoE prefill (`--fp4`, `--fp6`) and opt-in `--fp4 --pf-moe-w4a4` turbo (`20.48 GB` FP8 PLE in UVA RAM, `23.04 + 1.05 GB` trunk + DFlash2 GPU weights).
@@ -118,10 +112,6 @@ Measured back-to-back on the exact same **RTX 5090 32 GB (`400 W` host power cap
 ---
 
 ## 3. Complete 17-Device Speed & Head-to-Head `llama.cpp` Matrix
-
-<p align="center">
-  <img src="../assets/qwen4_fast_gpu_bars.png" alt="Qwen4-35B-A3B Home GPU &amp; Apple Silicon Decode Speed Matrix" width="100%" />
-</p>
 
 ### Home Consumer GPUs (12 Cards · `tok/s`)
 
@@ -161,10 +151,6 @@ Measured back-to-back on the exact same **RTX 5090 32 GB (`400 W` host power cap
 ---
 
 ## 4. Exact Dual-Track KL Divergence vs Uncompressed BF16 (`Qwen/Qwen4-35B-A3B`)
-
-<p align="center">
-  <img src="../assets/chart_vram_accuracy.png" alt="Head-to-Head Accuracy vs Strata v0.2.29 and Standalone qwen4_fast Dual-Track KLD vs BF16" width="100%" />
-</p>
 
 Standalone `qwen4_fast` fidelity measurement (`UD-Q4_K_M`, `--fp6`, `GSQ-RCO-IQ3_XXS`): teacher-forced full-vocabulary (`248,320` tokens) FP32 KL divergence `KL(P_bf16 || P_quant)`, perplexity, and Top-1 / Top-5 argmax agreement against uncompressed `Qwen/Qwen4-35B-A3B` (BF16). `UD-IQ4_XS`, `--fp4`, and Strata engine KLD were not directly measured in this file. Computed via [`tools/eval_kld.py`](../tools/eval_kld.py); raw JSON in [`benchmarks/quality/kld_vs_bf16.json`](../benchmarks/quality/kld_vs_bf16.json).
 
@@ -217,10 +203,6 @@ Evaluated end-to-end against `tools/serve.py` (`/v1/chat/completions`) using [`t
 ---
 
 ## 6. Long-Context Scaling (`2K → 1,000,000` Tokens · 50%-Depth Needle)
-
-<p align="center">
-  <img src="../assets/chart_longctx_scaling.png" alt="Single-Card Long-Context Scaling from 2K to 1,000,000 Tokens on RTX 5090 and RTX 3090" width="100%" />
-</p>
 
 30 of Qwen4-35B-A3B's 40 layers are fixed-state **Gated DeltaNet** (kept in FP32 at every length); only 10 layers maintain KV caches (`2` KV heads each) paired with native **QSA Top-2048 Sparse Attention**.
 

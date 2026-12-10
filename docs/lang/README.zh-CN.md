@@ -43,18 +43,6 @@ irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | ie
 
 ---
 
-<p align="center">
-  <img src="../../assets/qwen4_fast_a2a_strata.gif" alt="5 张消费级显卡同量化同机实测对比 Strata v0.2.29" width="100%" />
-</p>
-
-<p align="center">
-  <img src="../../assets/a2a_rtx3090_humaneval164_1x.gif" alt="RTX 3090 同量化 1.0x 原速实测：164 题 HumanEval 55.00s vs 102.05s（1.86x 加速，151/164 精度完全持平）" width="100%" />
-</p>
-
-<p align="center">
-  <img src="../../assets/qwen4_fast_gpu_bars.gif" alt="Qwen4-35B-A3B 消费级显卡解码速度对比 llama.cpp" width="100%" />
-</p>
-
 ---
 
 ## 实测速度

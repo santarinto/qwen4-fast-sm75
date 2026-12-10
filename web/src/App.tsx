@@ -171,6 +171,17 @@ export default function App() {
       </header>
 
       <main className="container main">
+        <aside className="block" aria-label="Fork status">
+          <p>
+            <strong>qwen4-fast-sm75 — Work in progress.</strong> The Turing port has not started and does not work yet;
+            research is pending.
+          </p>
+          <p>
+            This is a fork of <a href="https://github.com/chenwainuo/qwen4_fast">chenwainuo/qwen4_fast</a> (Apache-2.0).
+            All figures and installation instructions below describe upstream on Ampere or newer NVIDIA GPUs, or
+            Apple Silicon. They have not been verified on Turing. Multi-GPU support is a future goal.
+          </p>
+        </aside>
         {pageTab === 'benchmarks' ? (
           <Benchmarks uniqueGpuCount={uniqueGpuCount} jumpToMetal={jumpToMetal} />
         ) : (

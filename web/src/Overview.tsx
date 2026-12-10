@@ -25,51 +25,7 @@ import {
 /* Static content                                                      */
 /* ------------------------------------------------------------------ */
 
-type DemoKey = 'refactor' | 'humaneval' | 'repobuild' | 'chart' | 'chat';
 type ChatViewKey = 'artifacts' | 'workspace' | 'light';
-
-const DEMO_TABS: { value: DemoKey; label: ReactNode }[] = [
-  {
-    value: 'refactor',
-    label: (
-      <>
-        21.7K Refactor <span className="seg-meta">1.0×</span>
-      </>
-    ),
-  },
-  {
-    value: 'humaneval',
-    label: (
-      <>
-        164-Task Suite <span className="seg-meta">1.0×</span>
-      </>
-    ),
-  },
-  {
-    value: 'repobuild',
-    label: (
-      <>
-        12K Repo Build <span className="seg-meta">1.0×</span>
-      </>
-    ),
-  },
-  {
-    value: 'chart',
-    label: (
-      <>
-        5-Card vs Strata <span className="seg-meta">Chart</span>
-      </>
-    ),
-  },
-  {
-    value: 'chat',
-    label: (
-      <>
-        Local Chat UI <span className="seg-meta">Preview</span>
-      </>
-    ),
-  },
-];
 
 const SHOTS: Record<ChatViewKey, { src: string; alt: string; title: string }> = {
   artifacts: {
@@ -87,62 +43,6 @@ const SHOTS: Record<ChatViewKey, { src: string; alt: string; title: string }> = 
     alt: 'qwen4_fast local chat UI in light mode with C++ syntax highlighting and message branching',
     title: 'CUDA kernels / Build an animated status card',
   },
-};
-
-const DEMO_CAPTIONS: Record<DemoKey, ReactNode> = {
-  refactor: (
-    <>
-      Unedited 1.0× real-time side-by-side on 1× RTX 3090 using byte-identical SHA-256{' '}
-      <span className="mono">UD-IQ4_XS</span> weights (64K INT8 KV, <span className="mono">temp=0</span>): cold{' '}
-      <span className="mono">21,698</span>-token API gateway refactor + 4 bug fixes + circuit breaker + Prometheus
-      export (~10K output tokens). <span className="mono">qwen4_fast</span> finishes in{' '}
-      <span className="mono">24.47 s</span> (<span className="mono">487.9 t/s</span>) vs{' '}
-      <span className="mono">Strata v0.2.29</span> in <span className="mono">33.42 s</span> (
-      <span className="mono">346.0 t/s</span>, <strong>1.37× faster</strong>) — both passing{' '}
-      <span className="mono">5/5</span> syntax, <span className="mono">21/21</span> model tests, and{' '}
-      <span className="mono">5/5</span> hidden bug-fix regression tests.
-    </>
-  ),
-  humaneval: (
-    <>
-      Unedited 1.0× real-time side-by-side across all <span className="mono">164</span> canonical{' '}
-      <span className="mono">HumanEval-164</span> Python coding problems on 1× RTX 3090 (byte-identical{' '}
-      <span className="mono">UD-IQ4_XS</span>, <span className="mono">temp=0</span>):{' '}
-      <span className="mono">qwen4_fast</span> completes the entire suite in{' '}
-      <span className="mono">55.00 s</span> (<span className="mono">853.9 t/s</span>) vs{' '}
-      <span className="mono">Strata v0.2.29</span> in <span className="mono">102.05 s</span> (
-      <span className="mono">452.9 t/s</span>) — <strong>1.86× faster (47.05 s saved)</strong> with an exact{' '}
-      <span className="mono">151/164 (92.07%)</span> unit-test tie.
-    </>
-  ),
-  repobuild: (
-    <>
-      Unedited 1.0× real-time multi-file build on 1× RTX 3090 (byte-identical <span className="mono">UD-IQ4_XS</span>):
-      cold <span className="mono">12,505</span>-token repo spec → <span className="mono">12,288</span>-token persistent
-      SQLite WAL DAG workflow engine across 5 production modules. <span className="mono">qwen4_fast</span> finishes in{' '}
-      <span className="mono">28.17 s</span> (<span className="mono">474.9 t/s</span>) vs{' '}
-      <span className="mono">Strata v0.2.29</span> in <span className="mono">37.96 s</span> (
-      <span className="mono">347.6 t/s</span>, <strong>1.35× faster</strong>), tying <span className="mono">5/5</span>{' '}
-      syntax &amp; <span className="mono">4/5</span> hidden functional tests.
-    </>
-  ),
-  chart: (
-    <>
-      Carbon-High-audited 5-card apples-to-apples comparison vs official <span className="mono">Strata v0.2.29</span>{' '}
-      from 8 GB (<span className="mono">RTX 3070</span>) to 32 GB (<span className="mono">RTX 5090</span>) on
-      identical GGUF Shard 1 weights — wins all 5 cards on both cold 16-prompt greedy (<span className="mono">+3.4%</span>{' '}
-      to <span className="mono">+36.5%</span>) and sampled (<span className="mono">+7.6%</span> to{' '}
-      <span className="mono">+40.6%</span>), plus <span className="mono">standard-v1</span> 16K decode and a{' '}
-      <span className="mono">53/60</span> sanity tie.
-    </>
-  ),
-  chat: (
-    <>
-      Built-in single-file browser workspace served by <span className="mono">tools/serve.py</span> on{' '}
-      <span className="mono">127.0.0.1:8080</span> with live HTML/SVG/Mermaid artifact split preview, message branching,
-      and light/dark modes — or connect Strata Desktop, Unsloth Studio, Cherry Studio, or Open WebUI directly below.
-    </>
-  ),
 };
 
 /* Inline 16px stroke icons — no icon library dependency. */
@@ -472,120 +372,34 @@ function WindowChrome({ title, light, url = true }: { title: string; light?: boo
 }
 
 function Showcase() {
-  const [demo, setDemo] = useState<DemoKey>('refactor');
   const [chatView, setChatView] = useState<ChatViewKey>('artifacts');
-  const reduce = prefersReducedMotion();
   const s = SHOTS[chatView];
 
   return (
     <section className="showcase" aria-labelledby="showcase-heading">
-      <h2 id="showcase-heading" className="sr-only">
-        Product showcase
-      </h2>
-      <Segmented label="Showcase view" className="showcase-tabs" value={demo} onChange={setDemo} options={DEMO_TABS} />
-
-      <div className={`stage stage-${demo}`}>
+      <h2 id="showcase-heading" className="sr-only">Upstream chat interface preview</h2>
+      <div className="stage stage-chat">
         <div className="stage-glow" aria-hidden="true" />
-        {demo === 'refactor' && (
-          <figure className="win">
-            <WindowChrome title="qwen4_fast v0.3.1 (--mode hybrid) vs Strata v0.2.29 (--draft dflash2) · 21.7K Refactor 1.0×" url={false} />
-            <video
-              key="a2a-refactor-v031c"
-              className="win-media"
-              src="/demos/a2a_rtx3090_refactor_21k_1x.mp4?v=031c"
-              poster="/demos/a2a_rtx3090_refactor_21k_poster.png?v=031c"
-              autoPlay={!reduce}
-              muted
-              loop={!reduce}
-              playsInline
-              controls
-              width={1280}
-              height={720}
-            />
-          </figure>
-        )}
-        {demo === 'humaneval' && (
-          <figure className="win">
-            <WindowChrome title="qwen4_fast v0.3.1 vs Strata v0.2.29 · Full 164-Problem HumanEval Suite 1.0×" url={false} />
-            <video
-              key="a2a-humaneval-v031c"
-              className="win-media"
-              src="/demos/a2a_rtx3090_humaneval164_1x.mp4?v=031c"
-              poster="/demos/a2a_rtx3090_humaneval164_poster.png?v=031c"
-              autoPlay={!reduce}
-              muted
-              loop={!reduce}
-              playsInline
-              controls
-              width={1920}
-              height={1080}
-            />
-          </figure>
-        )}
-        {demo === 'repobuild' && (
-          <figure className="win">
-            <WindowChrome title="qwen4_fast v0.3.1 vs Strata v0.2.29 · 12K-Token Multi-File Repo Build 1.0×" url={false} />
-            <video
-              key="a2a-repobuild-v031c"
-              className="win-media"
-              src="/demos/a2a_rtx3090_repobuild_1x.mp4?v=031c"
-              poster="/demos/a2a_rtx3090_repobuild_poster.png?v=031c"
-              autoPlay={!reduce}
-              muted
-              loop={!reduce}
-              playsInline
-              controls
-              width={1280}
-              height={720}
-            />
-          </figure>
-        )}
-        {demo === 'chart' && (
-          <figure className="win">
-            <WindowChrome title="5-Card Apples-to-Apples vs Official Strata v0.2.29 · v0.3.1 Audited" url={false} />
-            <img
-              className="win-chart"
-              src="/charts/qwen4_fast_a2a_strata.png?v=w234"
-              alt="5-Card Apples-to-Apples benchmark vs official Strata v0.2.29 across RTX 3070 8 GB, RTX 4070 12 GB, RTX 3090, RTX 4090, and RTX 5090"
-              width={1440}
-              height={785}
-              decoding="async"
-            />
-          </figure>
-        )}
-        {demo === 'chat' && (
-          <figure className="win">
-            <WindowChrome title={s.title} light={chatView === 'light'} />
-            <img
-              className="win-img"
-              src={s.src}
-              alt={s.alt}
-              width={1440}
-              height={900}
-              decoding="async"
-            />
-          </figure>
-        )}
+        <figure className="win">
+          <WindowChrome title={s.title} light={chatView === 'light'} />
+          <img className="win-img" src={s.src} alt={s.alt} width={1440} height={900} decoding="async" />
+        </figure>
       </div>
-
       <div className="stage-caption">
-        {demo === 'chat' && (
-          <Segmented
-            label="Local Chat UI view"
-            size="sm"
-            className="shot-switch"
-            value={chatView}
-            onChange={setChatView}
-            options={[
-              { value: 'artifacts', label: 'Artifacts' },
-              { value: 'workspace', label: 'Workspace' },
-              { value: 'light', label: 'Light' },
-            ]}
-          />
-        )}
-        <p>{DEMO_CAPTIONS[demo]}</p>
+        <Segmented
+          label="Local Chat UI view"
+          size="sm"
+          className="shot-switch"
+          value={chatView}
+          onChange={setChatView}
+          options={[
+            { value: 'artifacts', label: 'Artifacts' },
+            { value: 'workspace', label: 'Workspace' },
+            { value: 'light', label: 'Light' },
+          ]}
+        />
+        <p>Upstream chat interface preview. Turing sm_75 support is not implemented or validated.</p>
       </div>
-
       <ul className="caps">
         {CAPABILITIES.map((c) => (
           <li className="cap" key={c.title}>

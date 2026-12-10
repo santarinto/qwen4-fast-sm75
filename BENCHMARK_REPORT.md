@@ -1,5 +1,7 @@
 # `qwen4_fast` — RTX 5090 Autoresearch Benchmark & Zero-Quality-Loss Report
 
+> Historical upstream results: NVIDIA measurements use Ampere or newer architectures; Apple Silicon measurements use Metal. These are not measurements of this fork and have not been validated on Turing sm_75. See the [fork status](README.md).
+
 > **Model**: `Qwen4-35B-A3B-NVFP4` (35B total / ~3B active MoE, 40 layers = 30 GDN + 10 QSA + 256-expert NVFP4 MoE + 81× HyperConnections + Layer-1 Engram/PLE zero-copy UVA) + `DFlash2` 5-layer speculative drafter (`K = 8`).
 > **Hardware**: `1× NVIDIA GeForce RTX 5090` (Blackwell `sm_120a`, 170 SMs, 32 GB GDDR7 `1,792 GB/s`, 96 MiB L2, 575 W, CUDA 13.2.86, zero-Python C++17/CUDA engine, `24.45 / 31.36 GiB` VRAM used, `6.91 GiB` free).
 > **Date**: December 6, 2026 (Updated December 9, 2026 with `v0.3.1` 5-Card Apples-to-Apples vs `Strata v0.2.29` & `Basalt v0.7.2` Addendum).
