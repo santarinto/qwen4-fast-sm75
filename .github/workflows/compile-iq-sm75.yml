@@ -3,11 +3,6 @@ name: IQ compile-only ISA checks
 on:
   pull_request:
     branches: [main]
-    paths:
-      - 'csrc/**'
-      - 'tests/sm75_isa_probe.cu'
-      - 'tools/check_sm75_build.sh'
-      - '.github/workflows/compile-iq-sm75.yml'
   workflow_dispatch:
 
 permissions:
