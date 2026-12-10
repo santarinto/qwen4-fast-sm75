@@ -218,17 +218,22 @@ foreach ($ln in $gpuLines) {
     $t = $ln.Trim()
     if (-not $t) { continue }
     $p = $t -split ","
+    if ($p.Count -lt 4 -or $p[3].Trim() -notin @("8.0", "8.6", "8.9", "9.0")) {
+        throw "GPU configuration is not supported by this fork's installer (all detected GPUs must be sm_80/86/89/90). Existing installation is unchanged."
+    }
     $v = [int][double]$p[2].Trim()
     if (-not $best -or $v -gt $best.VramMb) {
         $best = @{ Index = $p[0].Trim(); Name = $p[1].Trim(); VramMb = $v; CcRaw = $p[3].Trim() }
     }
 }
+if (-not $best) { throw "No GPU architecture could be determined. Existing installation is unchanged." }
 $GpuName = $best.Name
 $VramMb  = $best.VramMb
 $CcRaw   = $best.CcRaw
 $CcMajor = [int]($CcRaw -split "\.")[0]
 $CcMinor = [int]($CcRaw -split "\.")[1]
 $SmNum   = "$CcMajor$CcMinor"
+
 
 Write-Host "  Device : $GpuName ($VramMb MiB VRAM, sm_$SmNum)" -ForegroundColor Cyan
 if ($VramMb -lt 7000) {

@@ -54,6 +54,9 @@ jobs:
         run: |
           python3 -m py_compile tools/*.py
 
+      - name: Test prebuilt GPU compatibility without GPU or network access
+        run: python3 tools/test_prebuilt_compat.py
+
       - name: Unit-test tools/download_weights.py & tools/serve.py helpers
         run: |
           python3 - <<'PY'

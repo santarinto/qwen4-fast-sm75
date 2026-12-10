@@ -45,6 +45,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 MODEL_ID = "qwen4-35b-a3b"
+IQ_RELEASE_CC = frozenset({"8.0", "8.6", "8.9", "9.0"})
 RELEASE_REPO = "santarinto/qwen4-fast-sm75"
 STATE_DIR = Path.home() / ".qwen4_fast"
 STATE_FILE = STATE_DIR / "state.json"
@@ -1514,6 +1515,7 @@ def _resolve_iq_track(track: str, gpu: Dict[str, Any], models_dir: Optional[Path
         return track
     large_gpu = gpu.get("vram_total_mb", 0) >= 22000
     if models_dir is not None:
+        models_dir = models_dir.expanduser()
         iq4 = (models_dir / "ud_iq4_xs" / "qwen4_ud_iq4xs.q4iq").exists()
         iq3 = (models_dir / "iq3_xxs" / "qwen4_iq.q4iq").exists()
         if large_gpu and iq4:
@@ -1575,6 +1577,8 @@ def _detect_doctor_gpu() -> Dict[str, Any]:
                 pick = next((g for g in gpus if g["index"] == fid), None)
             if pick is None:
                 pick = max(gpus, key=lambda g: (g["vram_total_mb"], g["cc_major"]))
+            # A mask or saved launch configuration may select another GPU: require all to match.
+            pick["iq_prebuilt_compatible"] = all(g["cc_raw"] in IQ_RELEASE_CC for g in gpus)
             pick["kind"] = "cuda"
             return pick
     except Exception:
@@ -1861,6 +1865,12 @@ def cmd_update(repo_root: Path, argv: List[str]) -> None:
     ap.add_argument("--check", action="store_true", help="Only check current vs latest GitHub Release version and exit")
     ap.add_argument("--force", action="store_true", help="Re-download and install even if recorded release tag matches")
     args = ap.parse_args(argv)
+
+    gpu = _detect_doctor_gpu()
+    cc = str(gpu.get("cc_raw") or "")
+    if gpu.get("kind") != "cuda" or cc not in IQ_RELEASE_CC or not gpu.get("iq_prebuilt_compatible"):
+        sys.exit("ERROR: No compatible IQ prebuilt for this GPU configuration "
+                 "(all detected GPUs must be sm_80/86/89/90). Existing engine and daemon are unchanged.")
 
     asset_name = _platform_release_asset_name()
     api_url = os.environ.get("QWEN4_RELEASE_API_URL") or f"https://api.github.com/repos/{RELEASE_REPO}/releases/latest"

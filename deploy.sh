@@ -354,7 +354,7 @@ if ! command -v nvidia-smi >/dev/null 2>&1; then
 fi
 # Respect CUDA_VISIBLE_DEVICES; otherwise pick the highest-VRAM NVIDIA GPU
 GPU_INFO=$(python3 - <<'PY'
-import os, subprocess
+import os, subprocess, sys
 lines = subprocess.check_output(
   ["nvidia-smi", "--query-gpu=index,name,memory.total,compute_cap", "--format=csv,noheader,nounits"],
   text=True
@@ -364,6 +364,10 @@ for ln in lines:
   p = [x.strip() for x in ln.split(",")]
   if len(p) >= 4:
       gpus.append((p[0], p[1], int(float(p[2])), p[3]))
+# Fail closed for mixed hardware: selection and CUDA masks may identify different GPUs.
+if not gpus or any(g[3] not in {"8.0", "8.6", "8.9", "9.0"} for g in gpus):
+  sys.exit("ERROR: GPU configuration is not supported by this fork's installer "
+           "(all detected GPUs must be sm_80/86/89/90). Existing installation is unchanged.")
 cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
 pick = None
 if cvd and cvd not in ("all", "-1"):

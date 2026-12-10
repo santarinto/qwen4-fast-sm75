@@ -39,13 +39,12 @@ nvcc -O3 -std=c++17 --use_fast_math -Icsrc \
   -gencode=arch=compute_120a,code=sm_120a \
   -Xcompiler -fopenmp csrc/engine.cu -o qwen4_fast -lcudart -lcublasLt
 
-# 2. Multi-arch GGUF/IQ engine (sm_80..120 fatbin, or target your local sm_XX):
+# 2. Fork release IQ engine (sm_80/86/89/90 fatbin):
 nvcc -O3 -std=c++17 --use_fast_math -Icsrc \
   -gencode arch=compute_80,code=sm_80 \
   -gencode arch=compute_86,code=sm_86 \
   -gencode arch=compute_89,code=sm_89 \
   -gencode arch=compute_90,code=sm_90 \
-  -gencode arch=compute_120,code=sm_120 \
   csrc/engine_iq.cu -lcublas -o qwen4_fast_iq
 
 # 3. Upstream reference only: Metal (disabled in this fork):
@@ -69,7 +68,7 @@ cd web && npm ci && npm run build
    - Never trade away model quality silently. Any quantization, kernel math, or attention change must be checked against `tools/eval_accuracy.py` (HumanEval-164 / GSM8K-200) or `tools/eval_kld.py` (Dual-Track KLD vs BF16).
    - Never report estimated, extrapolated, or stale `tok/s` / accuracy numbers in docs or commit messages — cite only directly measured runs with saved logs in `benchmarks/`.
 3. **Zero Register Spills & Memory Ceilings:**
-   - On CUDA hot kernels (`engine.cu`, `engine_iq.cu`), inspect `cuobjdump --dump-resource-usage` and keep `STACK: 0` (zero local-memory spills) on `sm_86`, `sm_89`, and `sm_120a`.
+   - On active CUDA IQ hot kernels (`engine_iq.cu`), inspect `cuobjdump --dump-resource-usage` and keep `STACK: 0` (zero local-memory spills) on the fork targets `sm_80/86/89/90`, plus `sm_75` when validating its port. Blackwell and Metal builds are excluded from fork verification; retained upstream reference commands do not introduce a Blackwell verification gate.
    - On `qwen4_fast_metal` (16 GB Macs), never allocate wired `MTLBuffer`s past `recommendedMaxWorkingSetSize` headroom (Wave 13 safe ceiling `~9.76 GiB`); always verify zero macOS swap thrashing.
 4. **Decoupling & Zero Heavy Runtime Dependencies:**
    - Keep `csrc/engine.cu` (Blackwell) and `csrc/engine_iq.cu` (multi-arch) cleanly isolated unless explicitly updating shared headers like `csrc/sampling.cuh`.
