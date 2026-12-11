@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""CPU-only regression tests for S1 validation and accuracy mode selection."""
+import contextlib
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import eval_accuracy
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+class PromptNamesTests(unittest.TestCase):
+    def reject(self, names, quick=False):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prompts = root / 'prompts.json'
+            prompts.write_text(json.dumps([{'name': n, 'ids': [198]} for n in names]))
+            output = root / 'result.json'
+            command = [sys.executable, str(ROOT / 'tools/verify_sm75_s1.py'),
+                       '--engine', str(root / 'must-not-start'), '--model', str(root / 'missing-model'),
+                       '--ple-gguf', str(root / 'missing-ple'), '--prompts', str(prompts),
+                       '--sha', '0' * 40, '--output', str(output)]
+            if quick:
+                command.append('--quick')
+            result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn('Prompt names must be unique', result.stderr)
+            self.assertFalse(output.exists())
+
+    def test_duplicate_supplied_names(self):
+        self.reject(['same', 'same'])
+
+    def test_generated_boundary_name_collision(self):
+        self.reject(['boundary_2050'])
+
+    def test_generated_second_boundary_name_collision(self):
+        self.reject(['boundary_2052'])
+
+    def test_quick_still_rejects_duplicate_names(self):
+        self.reject(['same', 'same'], quick=True)
+
+
+class Tokenizer:
+    def apply_chat_template(self, *args, **kwargs):
+        return 'prompt'
+
+    def encode(self, *args, **kwargs):
+        return [1, 2]
+
+    def decode(self, ids, **kwargs):
+        return '#### 42' if ids == [42] else ''
+
+
+class AccuracyModeTests(unittest.TestCase):
+    @staticmethod
+    def batch(prompts, mode, max_new, stops, flags):
+        return {0: {mode: [42]}}, {0: {mode: {'tps': 1.0, 'avg_accept': 0.0}}}, 1.0
+
+    def gsm(self, mode=None):
+        args = {} if mode is None else {'mode': mode}
+        with patch.object(eval_accuracy, 'load_gsm8k', return_value=[{'question': '6*7?', 'answer': '#### 42'}]), \
+             patch.object(eval_accuracy, 'run_engine_batch', side_effect=self.batch) as batch, \
+             contextlib.redirect_stdout(io.StringIO()):
+            result = eval_accuracy.run_gsm8k_suite(Tokenizer(), [248046], [('CUSTOM', [])],
+                                                  4, None, limit=1, **args)
+        expected = mode or 'dflash2'
+        self.assertEqual(batch.call_args.args[1], expected)
+        self.assertEqual(result['CUSTOM']['mode'], expected)
+        self.assertEqual(result['CUSTOM']['correct'], 1)
+
+    def test_gsm8k_nospec_outputs_are_scored(self):
+        self.gsm('nospec')
+
+    def test_gsm8k_default_remains_dflash2(self):
+        self.gsm()
+
+    def test_humaneval_nospec_outputs_are_scored(self):
+        rows = [{'prompt': 'def answer():\n', 'test': '', 'entry_point': 'answer', 'task_id': 'test/0'}]
+        with patch.object(eval_accuracy, 'load_humaneval', return_value=rows), \
+             patch.object(eval_accuracy, 'run_engine_batch', side_effect=self.batch) as batch, \
+             patch.object(eval_accuracy, 'check_humaneval_solution',
+                          side_effect=lambda p, text, t, e: (text == '#### 42', '')) as checker, \
+             contextlib.redirect_stdout(io.StringIO()):
+            result = eval_accuracy.run_humaneval_suite(Tokenizer(), [248046], [('CUSTOM', [])],
+                                                      4, None, limit=1, mode='nospec')
+        self.assertEqual(batch.call_args.args[1], 'nospec')
+        self.assertEqual(checker.call_args.args[1], '#### 42')
+        self.assertEqual(result['CUSTOM']['passed'], 1)
+        self.assertEqual(result['CUSTOM']['mode'], 'nospec')
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -3346,6 +3346,7 @@ __global__ void __launch_bounds__(256) k_f32_to_f16_vec_iq(
 }
 
 void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_path) {
+    PoolGuard _pg(cpu_pool, hybrid_offload);
     const int CHUNK = is_sm75 ? 1 : 8;
     uint32_t total_toks = 0;
     for (const auto& pr : prompts) total_toks += (uint32_t)pr.size();

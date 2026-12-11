@@ -137,6 +137,9 @@ def main():
         for length in (2050, 2052):
             prompts.append({"name": f"boundary_{length}",
                             "ids": [198] * (length - len(suffix)) + suffix})
+    names = [p["name"] for p in prompts]
+    if len(names) != len(set(names)):
+        ap.error("Prompt names must be unique, including generated boundary_2050 and boundary_2052")
     command = [args.engine, "--model", args.model, "--ple-gguf", args.ple_gguf,
                "--mode", "nospec", "--no-wy", "--kv", "bf16", "--max-seq", "4096",
                "--temp", "0", "--seed", "42", "--stop-ids", "-1", "--serve-stdin"]

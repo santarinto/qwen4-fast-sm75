@@ -247,7 +247,7 @@ def norm_num(s):
         return s.strip()
 
 
-def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164):
+def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164, mode="dflash2"):
     rows = load_humaneval()[:limit]
     prompt_ids = []
     for r in rows:
@@ -263,20 +263,20 @@ def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164):
     ref_ids_map = None
     for cfg_name, flags in configs:
         print(f"\n[HumanEval-{len(rows)}] Running {cfg_name} ({' '.join(flags)}) ...", flush=True)
-        outputs, stats, wall = run_engine_batch(prompt_ids, "dflash2", max_new, stop_ids, flags)
+        outputs, stats, wall = run_engine_batch(prompt_ids, mode, max_new, stop_ids, flags)
         passed = 0
         tok_exact_vs_ref = 0
         tps_vals, acc_vals = [], []
         details = []
         for idx, r in enumerate(rows):
-            gen_ids = outputs.get(idx, {}).get("dflash2", [])
+            gen_ids = outputs.get(idx, {}).get(mode, [])
             # Strip trailing stop token before decoding
             clean_ids = [t for t in gen_ids if t not in stop_ids]
             text = tok.decode(clean_ids, skip_special_tokens=True)
             ok, err = check_humaneval_solution(r["prompt"], text, r["test"], r["entry_point"])
             if ok:
                 passed += 1
-            st = stats.get(idx, {}).get("dflash2", {})
+            st = stats.get(idx, {}).get(mode, {})
             if st.get("tps", 0) > 0:
                 tps_vals.append(st["tps"])
             if st.get("avg_accept", 0) > 0:
@@ -292,7 +292,7 @@ def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164):
                 "avg_accept": st.get("avg_accept", 0.0),
             })
         if ref_ids_map is None:
-            ref_ids_map = {idx: outputs.get(idx, {}).get("dflash2", []) for idx in range(len(rows))}
+            ref_ids_map = {idx: outputs.get(idx, {}).get(mode, []) for idx in range(len(rows))}
             tok_exact_vs_ref = len(rows)
 
         pass1 = 100.0 * passed / len(rows)
@@ -300,6 +300,7 @@ def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164):
         avg_acc = sum(acc_vals) / max(1, len(acc_vals))
         summary[cfg_name] = {
             "flags": flags,
+            "mode": mode,
             "passed": passed,
             "total": len(rows),
             "pass@1": round(pass1, 2),
@@ -329,7 +330,7 @@ def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164):
     return summary
 
 
-def run_gsm8k_suite(tok, stop_ids, configs, max_new, out_prefix, limit=200):
+def run_gsm8k_suite(tok, stop_ids, configs, max_new, out_prefix, limit=200, mode="dflash2"):
     rows = load_gsm8k(limit)
     prompt_ids = []
     gold_nums = []
@@ -347,13 +348,13 @@ def run_gsm8k_suite(tok, stop_ids, configs, max_new, out_prefix, limit=200):
     ref_ids_map = None
     for cfg_name, flags in configs:
         print(f"\n[GSM8K-{len(rows)}] Running {cfg_name} ({' '.join(flags)}) ...", flush=True)
-        outputs, stats, wall = run_engine_batch(prompt_ids, "dflash2", max_new, stop_ids, flags)
+        outputs, stats, wall = run_engine_batch(prompt_ids, mode, max_new, stop_ids, flags)
         correct = 0
         tok_exact_vs_ref = 0
         tps_vals, acc_vals = [], []
         details = []
         for idx, r in enumerate(rows):
-            gen_ids = outputs.get(idx, {}).get("dflash2", [])
+            gen_ids = outputs.get(idx, {}).get(mode, [])
             clean_ids = [t for t in gen_ids if t not in stop_ids]
             text = tok.decode(clean_ids, skip_special_tokens=True)
             pred = norm_num(extract_gsm8k_number(text))
@@ -361,7 +362,7 @@ def run_gsm8k_suite(tok, stop_ids, configs, max_new, out_prefix, limit=200):
             ok = (pred is not None and pred == gold)
             if ok:
                 correct += 1
-            st = stats.get(idx, {}).get("dflash2", {})
+            st = stats.get(idx, {}).get(mode, {})
             if st.get("tps", 0) > 0:
                 tps_vals.append(st["tps"])
             if st.get("avg_accept", 0) > 0:
@@ -378,7 +379,7 @@ def run_gsm8k_suite(tok, stop_ids, configs, max_new, out_prefix, limit=200):
                 "avg_accept": st.get("avg_accept", 0.0),
             })
         if ref_ids_map is None:
-            ref_ids_map = {idx: outputs.get(idx, {}).get("dflash2", []) for idx in range(len(rows))}
+            ref_ids_map = {idx: outputs.get(idx, {}).get(mode, []) for idx in range(len(rows))}
             tok_exact_vs_ref = len(rows)
 
         acc = 100.0 * correct / len(rows)
@@ -386,6 +387,7 @@ def run_gsm8k_suite(tok, stop_ids, configs, max_new, out_prefix, limit=200):
         avg_acc = sum(acc_vals) / max(1, len(acc_vals))
         summary[cfg_name] = {
             "flags": flags,
+            "mode": mode,
             "correct": correct,
             "total": len(rows),
             "accuracy": round(acc, 2),
@@ -419,8 +421,10 @@ def main():
     global ENGINE_BIN, MODEL_DIR
     ap = argparse.ArgumentParser()
     ap.add_argument("--suite", choices=["humaneval", "gsm8k", "all"], default="all")
+    ap.add_argument("--mode", choices=["nospec", "dflash2"], default="dflash2",
+                    help="Inference mode; use nospec for the sm_75 S1 path")
     ap.add_argument("--configs", default="REF,FLAGSHIP,FAST4",
-                    help="Comma-separated configs: REF,FLAGSHIP,FAST4,HC_BF16,SH_BF16,JM_FP8")
+                    help="Comma-separated configs: REF,FLAGSHIP,FAST4,HC_BF16,SH_BF16,JM_FP8,CUSTOM (extra flags only)")
     ap.add_argument("--max-new-he", type=int, default=512)
     ap.add_argument("--max-new-gsm", type=int, default=512)
     ap.add_argument("--he-limit", type=int, default=164)
@@ -434,6 +438,7 @@ def main():
     MODEL_DIR = args.tokenizer
 
     CONFIG_MAP = {
+        "CUSTOM": [],
         "UD_IQ4_3090": ["--model", "/root/models/qwen4_ud_iq4xs.q4iq",
                         "--ple-gguf", "/root/hf_models/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf",
                         "--dflash", "/root/models/dflash2_q4.q4iq",
@@ -475,9 +480,9 @@ def main():
     print(f"Tokenizer loaded. Stop IDs: {stop_ids}", flush=True)
 
     if args.suite in ("humaneval", "all"):
-        run_humaneval_suite(tok, stop_ids, configs, args.max_new_he, args.out_prefix, args.he_limit)
+        run_humaneval_suite(tok, stop_ids, configs, args.max_new_he, args.out_prefix, args.he_limit, args.mode)
     if args.suite in ("gsm8k", "all"):
-        run_gsm8k_suite(tok, stop_ids, configs, args.max_new_gsm, args.out_prefix, args.gsm_limit)
+        run_gsm8k_suite(tok, stop_ids, configs, args.max_new_gsm, args.out_prefix, args.gsm_limit, args.mode)
 
 
 if __name__ == "__main__":
