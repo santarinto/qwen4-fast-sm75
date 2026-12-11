@@ -1,4 +1,4 @@
-// Compile/disassemble only. Do not launch before stand-side numerical validation.
+// Standalone ISA probes. The S2 numerical harness launches them with one warp.
 #include <cuda_bf16.h>
 #include "kernels_iq_sm75.cuh"
 
