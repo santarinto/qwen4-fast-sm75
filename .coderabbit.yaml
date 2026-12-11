@@ -10,6 +10,7 @@ reviews:
   review_info: true
   fail_commit_status: true
   poem: false
+  in_progress_fortune: false
   sequence_diagrams: false
   estimate_code_review_effort: false
   related_issues: false
