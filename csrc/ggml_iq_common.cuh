@@ -690,6 +690,8 @@ __device__ __forceinline__ void dot256_sub8_iq1_m(
         delta[l] = (qhl & 0x08) ? (-1.0f - IQ1M_DELTA) : (-1.0f + IQ1M_DELTA);
     }
 
+    // CUDA 12.8 ptxas on sm_80 uses fewer registers with scalar scales.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
     const uint2 sc = load_iq_pair(b->scales);
     iq1m_scale_t scale;
     scale.u16 = ((sc.x >> 12) & 0xF) | ((sc.x >> 24) & 0xF0)
@@ -697,6 +699,13 @@ __device__ __forceinline__ void dot256_sub8_iq1_m(
     const float db = __half2float(scale.f16);
     const uint32_t pair = sub8 < 4 ? sc.x : sc.y;
     const int tmp = pair >> (16 * ((sub8 >> 1) & 1) + 6 * (sub8 & 1));
+#else
+    const uint16_t* sc = reinterpret_cast<const uint16_t*>(b->scales);
+    iq1m_scale_t scale;
+    scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) | ((sc[2] >> 4) & 0x0F00u) | (sc[3] & 0xF000u);
+    const float db = __half2float(scale.f16);
+    const int tmp = sc[sub8 >> 1] >> (6 * (sub8 & 1));
+#endif
     const float sc0 = db * (float)(2 * ((tmp >> 0) & 0x07) + 1);
     const float sc1 = db * (float)(2 * ((tmp >> 3) & 0x07) + 1);
 
