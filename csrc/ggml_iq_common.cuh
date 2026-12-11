@@ -9,6 +9,8 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cstdint>
+#include <cstddef>
+#include <cstring>
 #include "model_format_iq.hpp"
 #include "ggml_iq_tables.cuh"
 
@@ -139,6 +141,20 @@ __device__ __forceinline__ int get_int_b2(const void* x, int i32) {
 
 __device__ __forceinline__ int get_int_b4(const void* x, int i32) {
     return reinterpret_cast<const int*>(x)[i32];
+}
+
+// Both fields retain eight-byte alignment across packed rows when the tensor
+// starts aligned. Check the actual address too: views need not start on it.
+static_assert(offsetof(block_iq4_xs, qs) % 8 == 0 && sizeof(block_iq4_xs) % 8 == 0);
+static_assert(offsetof(block_iq1_m, scales) % 8 == 0 && sizeof(block_iq1_m) % 8 == 0);
+__device__ __forceinline__ uint2 load_iq_pair(const uint8_t* p) {
+    uint2 v;
+    if ((reinterpret_cast<uintptr_t>(p) & 7u) == 0) {
+        return __ldg(reinterpret_cast<const uint2*>(p));
+    } else {
+        memcpy(&v, p, sizeof(v));
+    }
+    return v;
 }
 
 __device__ __forceinline__ uint32_t unpack_ksigns(uint8_t v) {
@@ -305,7 +321,7 @@ __device__ __forceinline__ void dot256_sub8_iq4_nl(
 }
 
 // 4. IQ4_XS (1 super-block of 256 = 8 groups of 32)
-template<int B_TOK>
+template<int B_TOK, bool Wide>
 __device__ __forceinline__ void dot256_sub8_iq4_xs(
     const void* __restrict__ row_ptr, int kbx, int sub8,
     const block_q8_1* __restrict__ x_q8, int x_stride_blk,
@@ -316,9 +332,21 @@ __device__ __forceinline__ void dot256_sub8_iq4_xs(
                  | (((b->scales_h >> (2 * sub8)) & 0x03) << 4);
     const float dw = __half2float(b->d) * (float)(ls - 32);
     int2 v[4];
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        v[j] = get_int_from_table_16(get_int_b4(b->qs, sub8 * 4 + j));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    if constexpr (Wide) {
+        #pragma unroll
+        for (int pair = 0; pair < 2; ++pair) {
+            const uint2 qs = load_iq_pair(b->qs + 16 * sub8 + 8 * pair);
+            v[2 * pair] = get_int_from_table_16(qs.x);
+            v[2 * pair + 1] = get_int_from_table_16(qs.y);
+        }
+    } else
+#endif
+    {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            v[j] = get_int_from_table_16(get_int_b4(b->qs, sub8 * 4 + j));
+        }
     }
     #pragma unroll
     for (int t = 0; t < B_TOK; ++t) {
@@ -651,7 +679,7 @@ __device__ __forceinline__ void dot256_sub8_iq2_xxs(
 }
 
 // 13. IQ1_M (1 super-block of 256 = 8 groups of 32)
-template<int B_TOK>
+template<int B_TOK, bool Wide>
 __device__ __forceinline__ void dot256_sub8_iq1_m(
     const void* __restrict__ row_ptr, int kbx, int sub8,
     const block_q8_1* __restrict__ x_q8, int x_stride_blk,
@@ -672,11 +700,24 @@ __device__ __forceinline__ void dot256_sub8_iq1_m(
         delta[l] = (qhl & 0x08) ? (-1.0f - IQ1M_DELTA) : (-1.0f + IQ1M_DELTA);
     }
 
-    const uint16_t* sc = reinterpret_cast<const uint16_t*>(b->scales);
     iq1m_scale_t scale;
-    scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) | ((sc[2] >> 4) & 0x0F00u) | (sc[3] & 0xF000u);
+    int tmp;
+    // CUDA 12.8 ptxas on sm_80 uses fewer registers with scalar scales.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    if constexpr (Wide) {
+        const uint2 sc = load_iq_pair(b->scales);
+        scale.u16 = ((sc.x >> 12) & 0xF) | ((sc.x >> 24) & 0xF0)
+                  | ((sc.y >> 4) & 0xF00) | ((sc.y >> 16) & 0xF000);
+        const uint32_t pair = sub8 < 4 ? sc.x : sc.y;
+        tmp = pair >> (16 * ((sub8 >> 1) & 1) + 6 * (sub8 & 1));
+    } else
+#endif
+    {
+        const uint16_t* sc = reinterpret_cast<const uint16_t*>(b->scales);
+        scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) | ((sc[2] >> 4) & 0x0F00u) | (sc[3] & 0xF000u);
+        tmp = sc[sub8 >> 1] >> (6 * (sub8 & 1));
+    }
     const float db = __half2float(scale.f16);
-    const int tmp = sc[sub8 >> 1] >> (6 * (sub8 & 1));
     const float sc0 = db * (float)(2 * ((tmp >> 0) & 0x07) + 1);
     const float sc1 = db * (float)(2 * ((tmp >> 3) & 0x07) + 1);
 
@@ -712,7 +753,8 @@ __device__ __forceinline__ void dot256_sub8_iq1_m(
 // Runtime-dispatched single-row 256-elem dot helper (all 13 quant types!)
 // Also supports compile-time template dispatch for zero branch overhead in hot loops.
 // ============================================================================
-template<int GTYPE, int B_TOK>
+// Batched MoE kernels keep scalar loads to limit decoded weights live at once.
+template<int GTYPE, int B_TOK, bool Wide = false>
 __device__ __forceinline__ void dot256_sub8_typed(
     const void* __restrict__ row_ptr, int kbx, int sub8,
     const block_q8_1* __restrict__ x_q8, int x_stride_blk,
@@ -721,7 +763,7 @@ __device__ __forceinline__ void dot256_sub8_typed(
     if constexpr      (GTYPE == GGML_TYPE_Q8_0)    dot256_sub8_q8_0<B_TOK>(row_ptr, kbx, sub8, x_q8, x_stride_blk, acc);
     else if constexpr (GTYPE == GGML_TYPE_Q4_0)    dot256_sub8_q4_0<B_TOK>(row_ptr, kbx, sub8, x_q8, x_stride_blk, acc);
     else if constexpr (GTYPE == GGML_TYPE_IQ4_NL)  dot256_sub8_iq4_nl<B_TOK>(row_ptr, kbx, sub8, x_q8, x_stride_blk, acc);
-    else if constexpr (GTYPE == GGML_TYPE_IQ4_XS)  dot256_sub8_iq4_xs<B_TOK>(row_ptr, kbx, sub8, x_q8, x_stride_blk, acc);
+    else if constexpr (GTYPE == GGML_TYPE_IQ4_XS)  dot256_sub8_iq4_xs<B_TOK, Wide>(row_ptr, kbx, sub8, x_q8, x_stride_blk, acc);
     else if constexpr (GTYPE == GGML_TYPE_Q4_K)    dot256_sub8_q4_K<B_TOK>(row_ptr, kbx, sub8, x_q8, x_stride_blk, acc);
     else if constexpr (GTYPE == GGML_TYPE_Q5_K)    dot256_sub8_q5_K<B_TOK>(row_ptr, kbx, sub8, x_q8, x_stride_blk, acc);
     else if constexpr (GTYPE == GGML_TYPE_Q6_K)    dot256_sub8_q6_K<B_TOK>(row_ptr, kbx, sub8, x_q8, x_stride_blk, acc);
@@ -730,7 +772,7 @@ __device__ __forceinline__ void dot256_sub8_typed(
     else if constexpr (GTYPE == GGML_TYPE_IQ2_S)   dot256_sub8_iq2_s<B_TOK>(row_ptr, kbx, sub8, x_q8, x_stride_blk, acc);
     else if constexpr (GTYPE == GGML_TYPE_IQ2_XS)  dot256_sub8_iq2_xs<B_TOK>(row_ptr, kbx, sub8, x_q8, x_stride_blk, acc);
     else if constexpr (GTYPE == GGML_TYPE_IQ2_XXS) dot256_sub8_iq2_xxs<B_TOK>(row_ptr, kbx, sub8, x_q8, x_stride_blk, acc);
-    else if constexpr (GTYPE == GGML_TYPE_IQ1_M)   dot256_sub8_iq1_m<B_TOK>(row_ptr, kbx, sub8, x_q8, x_stride_blk, acc);
+    else if constexpr (GTYPE == GGML_TYPE_IQ1_M)   dot256_sub8_iq1_m<B_TOK, Wide>(row_ptr, kbx, sub8, x_q8, x_stride_blk, acc);
 }
 
 // ============================================================================
