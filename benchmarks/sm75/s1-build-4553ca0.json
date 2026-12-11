@@ -1,0 +1,57 @@
+{
+  "schema": 1,
+  "stage": "S1",
+  "source_sha": "4553ca0f9b922a90d63b73760b4cf8d81c7df7d6",
+  "compiler": "CUDA 12.8 V12.8.93",
+  "cublas_library": "12.8.5.5",
+  "flags": [
+    "-O3",
+    "-std=c++17",
+    "--use_fast_math",
+    "-arch=sm_75",
+    "-Xptxas=-warn-spills"
+  ],
+  "executable_sha256": "2ecd857f00f39ee030c6a9f899721aaa8a035cf576d196e6bd05701bb7a0629a",
+  "executable_resources": {
+    "functions": 686,
+    "nonzero_stack": 0,
+    "nonzero_local": 0
+  },
+  "sass": {
+    "IMMA": true,
+    "HMMA": true
+  },
+  "isa_probes": "pass (cubin/PTX/host pass, STACK/LOCAL=0)",
+  "cards_at_collection": [
+    {
+      "name": "Quadro RTX 6000",
+      "compute_capability": "7.5",
+      "total_mib": 23040,
+      "used_mib": 22025,
+      "driver": "620.73.04"
+    },
+    {
+      "name": "Quadro RTX 6000",
+      "compute_capability": "7.5",
+      "total_mib": 23040,
+      "used_mib": 22009,
+      "driver": "620.73.04"
+    }
+  ],
+  "memlock_soft_bytes": 8388608,
+  "gpu_inference": "not run: both cards occupied by another workload",
+  "first_token": null,
+  "decode_tok_s": null,
+  "limitations": [
+    "CPU build and ISA validation only",
+    "S1 runtime acceptance pending",
+    "Gate A and Gate B not validated"
+  ],
+  "utc": "2026-12-11T00:54:44.553633+00:00",
+  "gpu_verification_exit_code": 77,
+  "model_files_sha256_verified": {
+    "qwen4_iq.q4iq": "6e264dfdf96fd8486e46be767340aece189225e4cbec0c2c1e214ecc32d44215",
+    "Qwen4-35B-A3B-ngram-IQ4_NL.gguf": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+    "tokenizer.json": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+  }
+}
