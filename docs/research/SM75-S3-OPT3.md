@@ -30,9 +30,11 @@ nvcc -O3 -std=c++17 --use_fast_math -Icsrc -arch=sm_75 -Xptxas=-v \
 python3 tools/check_ptxas_spills.py build/s3/ptxas.log
 bash tools/verify_sm75_s3_prefill.sh build/s3/engine "$MODEL" "$PLE_GGUF" | tee build/s3/prefill.txt
 bash tools/bench_sm75_dp4a_vs_s8tc.sh build/s3/matmul
-ncu --kernel-name-base demangled --kernel-name 'regex:k_(ggml_mm|s8tc_packed)' \
-  --metrics gpu__time_duration.sum,sm__warps_active.avg.pct_of_peak_sustained_active \
-  --launch-count 20 build/s3/matmul/bench
+for family in k_ggml_mmvq_ k_ggml_mmq_s8tc_ k_s8tc_packed_; do
+  ncu --kernel-name-base demangled --kernel-name "regex:${family}" \
+    --metrics gpu__time_duration.sum,sm__warps_active.avg.pct_of_peak_sustained_active \
+    --launch-count 20 build/s3/matmul/bench
+done
 ```
 
 The prefill verifier compares all FP16 logits and eight greedy output IDs per prompt at lengths 1, 7, 8, 16, 63, 64, 65 and 129, reports unsanitized prefill tok/s, and repeats batched generation under memcheck. It needs temporary disk space for both logits dumps (about 335 MiB).
