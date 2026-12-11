@@ -2021,8 +2021,9 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
     int tail_len    = valid_len - tail_start;
     int n_grp_items = (topk_grp != nullptr) ? min(valid_len >> 2, 512) : 0;
     int n_items     = (topk_grp != nullptr) ? (n_grp_items * 4 + tail_len) : valid_len;
-    int chunk = (n_items + n_splits - 1) / n_splits;
-    int i0 = sp * chunk, i1 = min(n_items, i0 + chunk);
+    const int64_t chunk = ((int64_t)n_items + n_splits - 1) / n_splits;
+    const int64_t i0 = (int64_t)sp * chunk;
+    const int64_t i1 = (i0 + chunk < (int64_t)n_items) ? (i0 + chunk) : (int64_t)n_items;
 
     __shared__ half  sQ[8][264];
     __shared__ half  sK[16][264];
@@ -2054,14 +2055,15 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
     int d_base = wid * 64;
     const int* grp_ptr = (topk_grp != nullptr) ? (topk_grp + (size_t)b * 512) : nullptr;
 
-    for (int ii = i0; ii < i1; ii += 16) {
+    for (int64_t ii = i0; ii < i1; ii += 16) {
         if (tid < 16) {
-            int idx = ii + tid, pos = -1;
+            const int64_t idx = ii + tid;
+            int pos = -1;
             if (idx < i1) {
                 if (grp_ptr != nullptr) {
-                    if (idx < n_grp_items * 4) { int g = grp_ptr[idx >> 2]; if (g >= 0) pos = (g << 2) + (idx & 3); }
-                    else pos = tail_start + (idx - n_grp_items * 4);
-                } else pos = idx;
+                    if (idx < (int64_t)n_grp_items * 4) { int g = grp_ptr[idx >> 2]; if (g >= 0) pos = (int)(((int64_t)g << 2) + (idx & 3)); }
+                    else pos = tail_start + (int)(idx - (int64_t)n_grp_items * 4);
+                } else pos = (int)idx;
             }
             if (pos >= 0 && pos < valid_len) {
                 if (do_tree && pos >= base_pos) {

@@ -2446,7 +2446,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
                 if (d == 0) idx_spec_k_sc[b] = sc;
             } else {
                 idx_k_grp_cache[(size_t)g * 128 + d] = (int8_t)q;
-                if (d == 0) idx_k_grp_sc_cache[g] = sc;
+                if (d == 0) idx_k_grp_sc_cache[(size_t)g] = sc;
             }
         }
     }
@@ -2673,9 +2673,9 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_iq(
     int n_grp_items = (topk_grp != nullptr) ? min(valid_len >> 2, 512) : 0;
     int n_items     = (topk_grp != nullptr) ? (n_grp_items * 4 + tail_len) : valid_len;
 
-    int chunk = (n_items + n_splits - 1) / n_splits;
-    int i0 = sp * chunk;
-    int i1 = min(n_items, i0 + chunk);
+    const int64_t chunk = ((int64_t)n_items + n_splits - 1) / n_splits;
+    const int64_t i0 = (int64_t)sp * chunk;
+    const int64_t i1 = (i0 + chunk < (int64_t)n_items) ? (i0 + chunk) : (int64_t)n_items;
 
     // Load Q[b, qh, lane*8 .. +7] ONCE into 8 registers via single 16-byte uint4 load!
     uint4 qv4 = reinterpret_cast<const uint4*>(Q + ((size_t)b * 16 + qh) * 256)[lane];
@@ -2698,20 +2698,20 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_iq(
     const int* grp_ptr = (topk_grp != nullptr) ? (topk_grp + (size_t)b * 512) : nullptr;
     int blk32 = lane >> 2; // all 8 dims of lane share the EXACT same block-32 scale!
 
-    for (int ii = i0; ii < i1; ii += 8) {
+    for (int64_t ii = i0; ii < i1; ii += 8) {
         // Phase 1: All 8 warps cooperatively load 8 KV tokens (1 KV token per warp, vectorized!)
-        int idx = ii + wid;
+        const int64_t idx = ii + wid;
         int pos = -1;
         if (idx < i1) {
             if (grp_ptr != nullptr) {
-                if (idx < n_grp_items * 4) {
+                if (idx < (int64_t)n_grp_items * 4) {
                     int g = grp_ptr[idx >> 2];
-                    if (g >= 0) pos = (g << 2) + (idx & 3);
+                    if (g >= 0) pos = (int)(((int64_t)g << 2) + (idx & 3));
                 } else {
-                    pos = tail_start + (idx - n_grp_items * 4);
+                    pos = tail_start + (int)(idx - (int64_t)n_grp_items * 4);
                 }
             } else {
-                pos = idx;
+                pos = (int)idx;
             }
         }
         bool ok = (pos >= 0 && pos < valid_len);
@@ -2829,9 +2829,9 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_stage1_iq(
     int n_grp_items = (topk_grp != nullptr) ? min(valid_len >> 2, 512) : 0;
     int n_items = (topk_grp != nullptr) ? (n_grp_items * 4 + tail_len) : valid_len;
 
-    int chunk = (n_items + n_splits - 1) / n_splits;
-    int i0 = sp * chunk;
-    int i1 = min(n_items, i0 + chunk);
+    const int64_t chunk = ((int64_t)n_items + n_splits - 1) / n_splits;
+    const int64_t i0 = (int64_t)sp * chunk;
+    const int64_t i1 = (i0 + chunk < (int64_t)n_items) ? (i0 + chunk) : (int64_t)n_items;
 
     float qv = __bfloat162float(Q[((size_t)b * 16 + qh) * 256 + d]) * 0.0625f;
     float acc_o = 0.0f, m_run = -1e30f, l_run = 0.0f;
@@ -2840,18 +2840,18 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_stage1_iq(
     const int* grp_ptr = (topk_grp != nullptr) ? (topk_grp + (size_t)b * 512) : nullptr;
     int blk32 = d >> 5;
 
-    for (int i = i0; i < i1; ++i) {
+    for (int64_t i = i0; i < i1; ++i) {
         int pos;
         if (grp_ptr != nullptr) {
-            if (i < n_grp_items * 4) {
+            if (i < (int64_t)n_grp_items * 4) {
                 int g = grp_ptr[i >> 2];
                 if (g < 0) continue;
-                pos = (g << 2) + (i & 3);
+                pos = (int)(((int64_t)g << 2) + (i & 3));
             } else {
-                pos = tail_start + (i - n_grp_items * 4);
+                pos = tail_start + (int)(i - (int64_t)n_grp_items * 4);
             }
         } else {
-            pos = i;
+            pos = (int)i;
         }
         if (pos < 0 || pos >= valid_len) continue;
         size_t kv_base = (size_t)pos * 2 + kh;
