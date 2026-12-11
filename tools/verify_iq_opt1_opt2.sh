@@ -25,7 +25,9 @@ for gpu in 0 1; do
   for rev in base candidate; do
     compute-sanitizer --tool memcheck --padding 32 --error-exitcode 3 \
       "$out/$rev-iq_mmvq_load" "$out/$rev-$gpu-load.bin"
-    test "$(wc -c < "$out/$rev-$gpu-load.bin")" -eq 720
+    # Two formats x two alignments x four bytes per output, summed across the cases.
+    load_bytes=$((2 * 2 * 4 * (3 * 5 * 3 + 2 * 20 * 3 + 20 * 8 + 5 * 3 + 8 * 2048)))
+    test "$(wc -c < "$out/$rev-$gpu-load.bin")" -eq "$load_bytes"
     for b in 5 6 7 8 63 64 65; do
       compute-sanitizer --tool memcheck --padding 32 --error-exitcode 3 \
         "$out/$rev-iq2_xs_prefill" "$b" "$out/$rev-$gpu-$b.bin"

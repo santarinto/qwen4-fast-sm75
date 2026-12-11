@@ -55,7 +55,13 @@ bash tools/verify_iq_opt1_opt2.sh results-12.8.1   # CUDA 12.8.1
 bash tools/verify_iq_opt1_opt2.sh results-13.5.1   # CUDA 13.5.1
 ```
 
-Pass: both devices report CC 7.5; every process exits zero, memcheck reports zero errors, and every output matches byte for byte. MMVQ exercises aligned/displaced views, partial row/token tiles and 1/2/5 superblocks. IQ2_XS compares the full 64-expert Q8_1 output including scales and also checks the first expert against one-token launches.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:3bed5d1cc1c3f8beead0ef44486d8279b113026403952b7cf2e0743e78e7a34f -->
+
+Pass: both devices report CC 7.5; every process exits zero, memcheck reports zero errors, and every output matches byte for byte. The load probe compares IQ4_XS and IQ1_M at both pointer alignments through warp MMVQ, both subwarp widths, shared-X MMVQ, split-K and single-token expert down. It checks that all expected outputs are written and finite before comparing bytes. IQ2_XS compares the full 64-expert Q8_1 output including scales and also checks the first expert against one-token launches.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 For performance, use an idle card and repeat the following with each build. Choose a Turing-compatible Nsight Compute. Compare identical launches: seeding and serial oracle work are outside the profiled kernel. This prefill path is not exercised by a serial S1 prompt.
 
