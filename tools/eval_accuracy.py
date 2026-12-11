@@ -16,12 +16,17 @@ import json
 import multiprocessing
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.request
 from pathlib import Path
+
+from eval_provenance import ROOT, collect_provenance, engine_gpu, sha256_file
+
+S1_BASELINE = ROOT / "benchmarks/sm75/s1-review-0c0bf6a.json"
 
 MODEL_DIR = "/root/models/qwen4_nvfp4"
 ENGINE_BIN = "/root/qwen4_engine/qwen4_fast"
@@ -110,7 +115,7 @@ def load_gsm8k(limit=200):
     return rows
 
 
-def run_engine_batch(prompt_id_lists, mode, max_new, stop_ids, extra_flags, bin_path=None):
+def run_engine_batch(prompt_id_lists, mode, max_new, stop_ids, extra_flags, bin_path=None, provenance=None):
     if bin_path is None:
         bin_path = ENGINE_BIN
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as tf:
@@ -138,6 +143,8 @@ def run_engine_batch(prompt_id_lists, mode, max_new, stop_ids, extra_flags, bin_
         if os.path.exists(prompts_path):
             os.unlink(prompts_path)
 
+    if provenance is not None:
+        provenance["engine_gpu"] = engine_gpu(p.stdout)
     outputs = {}
     stats = {}
     cur_idx = 0
@@ -247,7 +254,7 @@ def norm_num(s):
         return s.strip()
 
 
-def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164, mode="dflash2"):
+def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164, mode="dflash2", *, provenance=None):
     rows = load_humaneval()[:limit]
     prompt_ids = []
     for r in rows:
@@ -263,7 +270,9 @@ def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164, 
     ref_ids_map = None
     for cfg_name, flags in configs:
         print(f"\n[HumanEval-{len(rows)}] Running {cfg_name} ({' '.join(flags)}) ...", flush=True)
-        outputs, stats, wall = run_engine_batch(prompt_ids, mode, max_new, stop_ids, flags)
+        run_provenance = dict(provenance if provenance is not None else collect_provenance(ENGINE_BIN))
+        outputs, stats, wall = run_engine_batch(
+            prompt_ids, mode, max_new, stop_ids, flags, provenance=run_provenance)
         passed = 0
         tok_exact_vs_ref = 0
         tps_vals, acc_vals = [], []
@@ -299,6 +308,7 @@ def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164, 
         avg_tps = sum(tps_vals) / max(1, len(tps_vals))
         avg_acc = sum(acc_vals) / max(1, len(acc_vals))
         summary[cfg_name] = {
+            "provenance": run_provenance,
             "flags": flags,
             "mode": mode,
             "passed": passed,
@@ -330,8 +340,74 @@ def run_humaneval_suite(tok, stop_ids, configs, max_new, out_prefix, limit=164, 
     return summary
 
 
-def run_gsm8k_suite(tok, stop_ids, configs, max_new, out_prefix, limit=200, mode="dflash2"):
-    rows = load_gsm8k(limit)
+def compare_s1_gsm8k(result, receipt, mismatches=()):
+    """Compare aligned, complete outputs; expose changes hidden by equal totals."""
+    baseline = receipt["phases"]["gsm8k200"]
+    comparison = {
+        "baseline_commit": receipt["source_sha"],
+        "baseline_correct": baseline["correct"],
+        "baseline_total": baseline["total"],
+        "status": "inconclusive",
+    }
+    details = result["details"]
+    reference = baseline["details"]
+    reasons = list(mismatches)
+    if (result["total"] != baseline["total"] or len(details) != len(reference)
+            or any(row["n_tokens"] <= 0 or (row["idx"], row["gold"]) != (old["idx"], old["gold"])
+                   for row, old in zip(details, reference))):
+        reasons.append("Incomplete output or a different GSM8K subset")
+    if reasons:
+        return {**comparison, "reasons": reasons}
+    delta = result["correct"] - baseline["correct"]
+    return {
+        **comparison,
+        "status": "regression" if delta < 0 else "meets_baseline",
+        "delta_correct": delta,
+        "newly_incorrect": [r["idx"] for r, old in zip(details, reference)
+                            if old["correct"] and not r["correct"]],
+        "newly_correct": [r["idx"] for r, old in zip(details, reference)
+                          if not old["correct"] and r["correct"]],
+        "changed_predictions": [r["idx"] for r, old in zip(details, reference)
+                                if r["pred"] != old["pred"]],
+    }
+
+
+def s1_input_mismatches(receipt, flags, mode, max_new, stop_ids, dataset_sha256, tokenizer):
+    baseline = receipt["phases"]["gsm8k200"]
+    reasons = []
+    if (mode, max_new, sorted(stop_ids)) != (baseline["mode"], baseline["max_new"], sorted(baseline["stop_ids"])):
+        reasons.append("Mode, generation cap or stop IDs differ from S1")
+    if dataset_sha256 != baseline["dataset_provenance"]["raw_test_sha256"]:
+        reasons.append("Original pinned GSM8K test JSONL was not supplied or did not match")
+    files = {"--model", "--ple-gguf"}
+    expected = {"--max-seq": "4096", "--kv": "bf16", "--temp": "0", "--seed": "42"}
+    options = dict(zip(flags[::2], flags[1::2]))
+    if (len(flags) != 2 * len(options) or options.keys() != files | expected.keys()
+            or any(options.get(k) != v for k, v in expected.items())):
+        reasons.append("Engine flags differ from the S1 protocol")
+    for path, digest, label in (
+        (options.get("--model"), receipt["model_sha256"], "Model"),
+        (options.get("--ple-gguf"), receipt["ple_sha256"], "PLE"),
+        (Path(tokenizer) / "tokenizer.json", baseline["tokenizer_sha256"], "Tokenizer"),
+        (Path(tokenizer) / "chat_template.jinja", baseline["chat_template_sha256"], "Chat template"),
+    ):
+        try:
+            actual = sha256_file(path) if path and Path(path).is_file() else None
+        except OSError:
+            actual = None
+        if actual != digest:
+            reasons.append(f"{label} hash differs from S1 or file is unavailable")
+    return reasons
+
+
+def run_gsm8k_suite(tok, stop_ids, configs, max_new, out_prefix, limit=200, mode="dflash2", *,
+                    provenance=None, test_jsonl=None):
+    dataset_hash = sha256_file(test_jsonl) if test_jsonl else None
+    rows = ([json.loads(line) for line in Path(test_jsonl).read_text().splitlines() if line.strip()][:limit]
+            if test_jsonl else load_gsm8k(limit))
+    receipt = json.loads(S1_BASELINE.read_text())
+    if not rows:
+        raise ValueError("GSM8K subset is empty")
     prompt_ids = []
     gold_nums = []
     for r in rows:
@@ -348,7 +424,9 @@ def run_gsm8k_suite(tok, stop_ids, configs, max_new, out_prefix, limit=200, mode
     ref_ids_map = None
     for cfg_name, flags in configs:
         print(f"\n[GSM8K-{len(rows)}] Running {cfg_name} ({' '.join(flags)}) ...", flush=True)
-        outputs, stats, wall = run_engine_batch(prompt_ids, mode, max_new, stop_ids, flags)
+        run_provenance = dict(provenance if provenance is not None else collect_provenance(ENGINE_BIN))
+        outputs, stats, wall = run_engine_batch(
+            prompt_ids, mode, max_new, stop_ids, flags, provenance=run_provenance)
         correct = 0
         tok_exact_vs_ref = 0
         tps_vals, acc_vals = [], []
@@ -386,6 +464,7 @@ def run_gsm8k_suite(tok, stop_ids, configs, max_new, out_prefix, limit=200, mode
         avg_tps = sum(tps_vals) / max(1, len(tps_vals))
         avg_acc = sum(acc_vals) / max(1, len(acc_vals))
         summary[cfg_name] = {
+            "provenance": run_provenance,
             "flags": flags,
             "mode": mode,
             "correct": correct,
@@ -397,6 +476,11 @@ def run_gsm8k_suite(tok, stop_ids, configs, max_new, out_prefix, limit=200, mode
             "wall_s": round(wall, 1),
             "details": details,
         }
+        summary[cfg_name]["dataset_raw_sha256"] = dataset_hash
+        comparison = compare_s1_gsm8k(summary[cfg_name], receipt, s1_input_mismatches(
+            receipt, flags, mode, max_new, stop_ids, dataset_hash, MODEL_DIR))
+        summary[cfg_name]["s1_comparison"] = comparison
+        print(f"  S1 comparison: {comparison}", flush=True)
         print(
             f"  => {cfg_name}: accuracy = {correct}/{len(rows)} ({acc:.2f}%) | "
             f"exact_vs_ref = {tok_exact_vs_ref}/{len(rows)} | "
@@ -429,6 +513,7 @@ def main():
     ap.add_argument("--max-new-gsm", type=int, default=512)
     ap.add_argument("--he-limit", type=int, default=164)
     ap.add_argument("--gsm-limit", type=int, default=200)
+    ap.add_argument("--gsm-test-jsonl", type=Path, help="Original GSM8K test JSONL for S1 hash verification")
     ap.add_argument("--bin", default=ENGINE_BIN)
     ap.add_argument("--tokenizer", default=MODEL_DIR)
     ap.add_argument("--extra-flags", default="")
@@ -472,17 +557,20 @@ def main():
         "FP4_TURBO": ["--fp4"],
         "JM_FP8":    ["--jmeans-lmhead", "--jmeans-fp8"],
     }
-    extra_cli = args.extra_flags.split() if args.extra_flags.strip() else []
+    extra_cli = shlex.split(args.extra_flags)
     configs = [(c.strip(), CONFIG_MAP[c.strip()] + extra_cli) for c in args.configs.split(",") if c.strip()]
 
+    provenance = collect_provenance(args.bin)
     tok = load_tokenizer(args.tokenizer)
     stop_ids = get_stop_ids(tok)
     print(f"Tokenizer loaded. Stop IDs: {stop_ids}", flush=True)
 
     if args.suite in ("humaneval", "all"):
-        run_humaneval_suite(tok, stop_ids, configs, args.max_new_he, args.out_prefix, args.he_limit, args.mode)
+        run_humaneval_suite(tok, stop_ids, configs, args.max_new_he, args.out_prefix, args.he_limit, args.mode,
+                            provenance=provenance)
     if args.suite in ("gsm8k", "all"):
-        run_gsm8k_suite(tok, stop_ids, configs, args.max_new_gsm, args.out_prefix, args.gsm_limit, args.mode)
+        run_gsm8k_suite(tok, stop_ids, configs, args.max_new_gsm, args.out_prefix, args.gsm_limit, args.mode,
+                        provenance=provenance, test_jsonl=args.gsm_test_jsonl)
 
 
 if __name__ == "__main__":

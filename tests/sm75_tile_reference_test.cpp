@@ -1,4 +1,4 @@
-#include "sm75_tile_reference.hpp"
+#include "sm75_quant_reference.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -60,5 +60,23 @@ int main() {
             ++seen.at(output_index(lane, reg));
     assert(std::all_of(seen.begin(), seen.end(), [](int count) { return count == 1; }));
     assert(output_index(29, 2) == 15 * columns + 2);
+    uint8_t iq3[110]{};
+    iq3[1] = 0x38; // 0.5
+    iq3[2] = 1;    // grid entry 1 = {3, 1, 1, 1}
+    iq3[74] = 1;   // negate first element only
+    iq3[106] = 0xf2;
+    assert(iq3s_value(iq3, 0) == -7.5);
+    assert(iq3s_value(iq3, 1) == 2.5);
+    assert(iq3s_value(iq3, 32) == 15.5);
+    iq3[66] = 1;   // ninth code bit selects entry 257
+    assert(iq3s_value(iq3, 3) == 12.5);
+
+    uint8_t q4[18] = {0, 0x38, 0xf0};
+    assert(q4_value(q4, 0, true) == -63.5 && q4_value(q4, 16, true) == 56.5);
+    assert(q4_value(q4, 0, false) == -4 && q4_value(q4, 16, false) == 3.5);
+    // Only two nonzero activations; their sum is nonzero, so dropping the
+    // packed Q4_0 correction would give -7.5 instead of -11.5.
+    assert(quant_dot(32, [&](int k) { return q4_value(q4, k, false); },
+                     [](int k) { return k == 0 ? 2 : k == 16 ? -1 : 0; }) == -11.5);
     std::puts("sm_75 CPU tile reference tests passed");
 }

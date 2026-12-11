@@ -59,7 +59,7 @@ class Tokenizer:
 
 class AccuracyModeTests(unittest.TestCase):
     @staticmethod
-    def batch(prompts, mode, max_new, stops, flags):
+    def batch(prompts, mode, max_new, stops, flags, *, provenance):
         return {0: {mode: [42]}}, {0: {mode: {'tps': 1.0, 'avg_accept': 0.0}}}, 1.0
 
     def gsm(self, mode=None):
@@ -68,7 +68,7 @@ class AccuracyModeTests(unittest.TestCase):
              patch.object(eval_accuracy, 'run_engine_batch', side_effect=self.batch) as batch, \
              contextlib.redirect_stdout(io.StringIO()):
             result = eval_accuracy.run_gsm8k_suite(Tokenizer(), [248046], [('CUSTOM', [])],
-                                                  4, None, limit=1, **args)
+                                                  4, None, limit=1, provenance={}, **args)
         expected = mode or 'dflash2'
         self.assertEqual(batch.call_args.args[1], expected)
         self.assertEqual(result['CUSTOM']['mode'], expected)
@@ -88,7 +88,7 @@ class AccuracyModeTests(unittest.TestCase):
                           side_effect=lambda p, text, t, e: (text == '#### 42', '')) as checker, \
              contextlib.redirect_stdout(io.StringIO()):
             result = eval_accuracy.run_humaneval_suite(Tokenizer(), [248046], [('CUSTOM', [])],
-                                                      4, None, limit=1, mode='nospec')
+                                                      4, None, limit=1, mode='nospec', provenance={})
         self.assertEqual(batch.call_args.args[1], 'nospec')
         self.assertEqual(checker.call_args.args[1], '#### 42')
         self.assertEqual(result['CUSTOM']['passed'], 1)

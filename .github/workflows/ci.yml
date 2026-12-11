@@ -59,6 +59,12 @@ jobs:
           g++ -std=c++17 -O2 -Wall -Wextra -Werror tests/sm75_tile_reference_test.cpp -o "$RUNNER_TEMP/sm75-tile-reference-test"
           "$RUNNER_TEMP/sm75-tile-reference-test"
 
+      - name: Test evaluator reporting on synthetic CPU fixtures
+        run: |
+          python3 -m pip install numpy
+          python3 tools/test_eval_reporting.py
+          python3 tools/test_sm75_validation.py
+
       - name: Test prebuilt GPU compatibility without GPU or network access
         run: python3 tools/test_prebuilt_compat.py
 
