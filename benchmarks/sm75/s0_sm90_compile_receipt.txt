@@ -1,0 +1,27 @@
+Q4SM-6 S0 sm_90 CPU-only compilation and baseline comparison
+UTC: 2026-12-11T00:17:41.283942+00:00
+PR source revision: 3ad62f9a21fdab663d68a430e88e042a5d2e66da
+Main baseline: ed36fcc03c0fe86cd2425231208d2a75c0f44161
+CUDA 12.8.1 / nvcc 12.8.93 / GCC 14.2.1 / glibc 2.40 headers
+Compiler and compatible host headers isolated outside the repository.
+Build (both revisions): nvcc -O3 -std=c++17 --use_fast_math -Icsrc -arch=sm_90 --cubin -Xptxas=-warn-spills --keep csrc/engine_iq.cu
+Resource inspection (both): cuobjdump --dump-resource-usage engine.cubin
+No GPU launches, models, inference or server operations.
+
+Compilation: PASS for both revisions; 686 kernel entries each; max REG=227.
+All LOCAL=0. Five kernels have nonzero STACK in BOTH revisions:
+  _ZN4q4iq21k_moe_down_s8tc_pf_wlILi16EEEvPKPKhPKiS6_S6_S6_S6_S6_PKfPKNS_10block_q8_1EPfmm: REG=48 STACK=8 SHARED=19968 LOCAL=0
+  _ZN4q4iq21k_moe_down_s8tc_pf_wlILi18EEEvPKPKhPKiS6_S6_S6_S6_S6_PKfPKNS_10block_q8_1EPfmm: REG=48 STACK=16 SHARED=19968 LOCAL=0
+  _ZN4q4iq21k_moe_down_s8tc_pf_wlILi21EEEvPKPKhPKiS6_S6_S6_S6_S6_PKfPKNS_10block_q8_1EPfmm: REG=48 STACK=8 SHARED=19968 LOCAL=0
+  _ZN4q4iq24k_moe_gu_silu_s8tc_pf_wlILi23EEEvPKPKhPKiS6_S6_S6_S6_PKNS_10block_q8_1EPS7_mm: REG=64 STACK=8 SHARED=19968 LOCAL=0
+  _ZN4q4iq23k_ggml_mmvq_32_k2048_sxILi29ELi8ELi4ELb1EEEvPKhPKNS_10block_q8_1EPvimi: REG=56 STACK=8 SHARED=19456 LOCAL=0
+
+Zero-STACK gate: NOT MET on sm_90, already present on main.
+All per-kernel REG/STACK/SHARED/LOCAL resource values match main exactly.
+PTX is byte-identical after ONLY _INTERNAL_<eight hex digits>_ filename hash normalization.
+No instructions, constants, register names or ordering were normalized.
+Normalized PTX SHA256 (both): 055bd406d2a19067b70218b910df415bebd8064f1cef310bf2b2404c49fd89d9
+Result: no sm_90 code-generation/resource regression from S0; existing main spills are not fixed here.
+Gate A (speculative token parity) and Gate B (accuracy/KLD): NOT RUN.
+S0 rejects sm_75 initialization before resources/weights/cuBLAS/graph capture.
+These CPU-only checks do not establish inference correctness or waive runtime acceptance.
