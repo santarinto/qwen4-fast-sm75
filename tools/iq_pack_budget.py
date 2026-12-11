@@ -17,12 +17,15 @@ Mirrors the placement rules the IQ engine applies at load time
 Usage:
   python3 tools/iq_pack_budget.py PACK.q4iq [--vram-gib 22.5]
       [--dflash-mib 165] [--scratch-mib N] [--force-mmq]
-      [--synthetic-experts IQ4_XS] [--synthetic-lm-head Q6_K]
+      [--synthetic-experts IQ4_XS] [--synthetic-dense Q6_K]
+      [--synthetic-lm-head Q6_K]
 
 --synthetic-experts TYPE replaces the routed-expert total with the uniform
 formula (all 40x256 experts at TYPE block size) while keeping the dense
-slabs of the given pack, for recipe what-if analysis. --synthetic-lm-head
-TYPE likewise recomputes only the lm_head slab entry.
+slabs of the given pack, for recipe what-if analysis. --synthetic-dense
+TYPE likewise retypes every quantized dense tensor of the pack (F32/BF16
+norms and embeddings untouched). --synthetic-lm-head TYPE recomputes
+only the lm_head slab entry.
 """
 import argparse
 import struct
@@ -56,6 +59,8 @@ S8TC_TILE_BYTES = {
     "Q8_0": 544, "Q4_0": 288, "IQ4_XS": 288,
     "Q4_K": 320, "Q5_K": 384, "Q6_K": 448,
 }
+QUANT_TYPES = {"Q4_0", "Q8_0", "IQ4_NL", "Q4_K", "Q5_K", "Q6_K", "IQ2_XXS",
+               "IQ2_XS", "IQ3_XXS", "IQ3_S", "IQ2_S", "IQ4_XS", "IQ1_S", "IQ1_M"}
 KV_BYTES_PER_TOKEN = {"bf16": 20480, "int8": 10880, "int4": 5760}
 INDEX_BYTES_PER_GROUP = 1320  # per 4 tokens
 NUM_LAYERS = 40
@@ -96,10 +101,29 @@ def raw_bytes(gtype_name, n):
 
 
 def budget(pack, vram_bytes, force_mmq=False, synthetic_experts=None,
-           synthetic_lm_head=None):
+           synthetic_dense=None, synthetic_lm_head=None):
     """Return the placement breakdown in bytes (mirrors engine init)."""
     entries = pack["entries"]
     file_bytes = sum(e["nbytes"] for e in entries)
+    if synthetic_experts or synthetic_dense or synthetic_lm_head:
+        # Estimate the what-if file size so the embed UVA rule sees the
+        # synthetic recipe, not the base pack on disk.
+        bs, nb = BLOCK_BYTES[synthetic_experts or "IQ4_XS"]
+        est = NUM_LAYERS * NUM_EXPERTS * (3 * 2048 * 512 // bs * nb)
+        for e in entries:
+            if ".moe." in e["name"]:
+                continue
+            tname = TYPE_NAMES.get(e["gtype"], str(e["gtype"]))
+            if e["name"] == "lm_head" and synthetic_lm_head:
+                est += raw_bytes(synthetic_lm_head, LM_HEAD_N * LM_HEAD_K)
+            elif synthetic_dense and tname in QUANT_TYPES:
+                numel = 1
+                for d in e["shape"][:e["ndim"]]:
+                    numel *= d
+                est += raw_bytes(synthetic_dense, numel)
+            else:
+                est += e["nbytes"]
+        file_bytes = est
     embed_in_uva = vram_bytes < (20 * GIB) or file_bytes + (5120 * MIB) > vram_bytes
     dense_raw = dense_packed = 0
     embed_gpu = 0
@@ -122,12 +146,20 @@ def budget(pack, vram_bytes, force_mmq=False, synthetic_experts=None,
                 dense_raw += align256(raw_bytes(g, LM_HEAD_N * LM_HEAD_K))
             continue
         n_rows, k_cols = e["shape"]
-        can_pack = (tname in S8TC_TILE_BYTES and e["ndim"] == 2
+        eff_type = tname
+        eff_nbytes = e["nbytes"]
+        if synthetic_dense and tname in QUANT_TYPES:
+            eff_type = synthetic_dense
+            numel = 1
+            for d in e["shape"][:e["ndim"]]:
+                numel *= d
+            eff_nbytes = raw_bytes(eff_type, numel)
+        can_pack = (eff_type in S8TC_TILE_BYTES and e["ndim"] == 2
                     and k_cols % 32 == 0 and (n_rows >= 16 or force_mmq))
         if can_pack:
-            dense_packed += packed_dense_bytes(tname, n_rows, k_cols)
+            dense_packed += packed_dense_bytes(eff_type, n_rows, k_cols)
         else:
-            dense_raw += align256(e["nbytes"])
+            dense_raw += align256(eff_nbytes)
     for e in entries:
         if ".moe.blobs" in e["name"]:
             blob_sz = e["nbytes"] // NUM_EXPERTS
@@ -180,6 +212,8 @@ def main(argv=None):
                     help="mirror Q4SM_IQ_MATMUL_MODE=s8tc (pack N<16 rows too)")
     ap.add_argument("--synthetic-experts", choices=sorted(BLOCK_BYTES),
                     help="replace experts with a uniform-type what-if")
+    ap.add_argument("--synthetic-dense", choices=sorted(BLOCK_BYTES),
+                    help="retype every quantized dense tensor (what-if)")
     ap.add_argument("--synthetic-lm-head", choices=sorted(BLOCK_BYTES),
                     help="replace lm_head with a what-if type")
     args = ap.parse_args(argv)
@@ -188,6 +222,7 @@ def main(argv=None):
     vram = int(args.vram_gib * GIB)
     b = budget(pack, vram, force_mmq=args.force_mmq,
                synthetic_experts=args.synthetic_experts,
+               synthetic_dense=args.synthetic_dense,
                synthetic_lm_head=args.synthetic_lm_head)
 
     def gib(x):
@@ -197,6 +232,10 @@ def main(argv=None):
     if args.synthetic_experts:
         print(f"synthetic experts: uniform {args.synthetic_experts} "
               f"({gib(b['experts_bytes'])})")
+    if args.synthetic_dense:
+        print(f"synthetic dense: all quantized dense -> {args.synthetic_dense}")
+    if args.synthetic_lm_head:
+        print(f"synthetic lm_head: -> {args.synthetic_lm_head}")
     bpw = 8 * b["experts_bytes"] / EXPERT_VALUES
     print(f"embed_tokens: {'UVA host RAM' if b['embed_in_uva'] else 'VRAM ' + gib(b['embed_gpu_bytes'])}")
     print(f"dense raw slab: {gib(b['dense_raw_bytes'])}")

@@ -106,6 +106,20 @@ class ExpertsTests(unittest.TestCase):
         Path(path).unlink()
 
 
+class SyntheticDenseTests(unittest.TestCase):
+    def test_retypes_quant_but_not_norms(self):
+        q = 8192 * 2048 // 256 * 110  # IQ3_S raw bytes
+        entries = [("L0.gdn.qkvz", q, 21, 2, (8192, 2048)),
+                   ("L0.gdn.norm", 2048 * 4, 0, 1, (2048, 0))]
+        path = write_pack(entries)
+        b = budget.budget(budget.parse_q4iq(path), 11 * GIB,
+                          synthetic_dense="IQ4_XS")
+        expect_packed = budget.packed_dense_bytes("IQ4_XS", 8192, 2048)
+        self.assertEqual(b["dense_packed_bytes"], expect_packed)
+        self.assertEqual(b["dense_raw_bytes"], budget.align256(2048 * 4))
+        Path(path).unlink()
+
+
 class KvAndFitTests(unittest.TestCase):
     def test_kv_formula(self):
         self.assertEqual(budget.kv_bytes(4096, "bf16"), 4096 * 20480 + 1024 * 1320)
