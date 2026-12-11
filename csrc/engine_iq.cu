@@ -298,7 +298,8 @@ struct Qwen4IQEngine {
     bool disable_wy = false;
     bool force_embed_uva = false;
     bool force_sm75_mmq = false;
-    bool is_sm75 = false; // Nospec only; BF16 storage with FP32 arithmetic.
+    bool is_sm75 = false;
+    bool sm75_eager_verify = false;
     bool has_dflash = false;
     bool has_cvec   = false;
     float cvec_scale_mult = 1.0f;
@@ -654,7 +655,7 @@ struct Qwen4IQEngine {
         // PLE projections and output HC may supply only BF16 activations.
         // Their main-stream calls precede the next write of normalized HC Q8.
         if (is_sm75 && X_q8 == nullptr) {
-            if (!X_bf16 || W.K > HC_DIM || W.K % 32 || st != stream || B > pf_chunk) {
+            if (!X_bf16 || W.K > HC_DIM || W.K % 32 || st != stream || B > std::max(pf_chunk, max_verify_T)) {
                 fprintf(stderr, "Unsupported sm_75 activation shape or stream.\n");
                 std::exit(1);
             }
@@ -816,10 +817,8 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaGetDeviceProperties(&init_prop, init_device));
         is_sm75 = (init_prop.major == 7 && init_prop.minor == 5);
         if (is_sm75) {
-            if (!dflash_path.empty()) {
-                fprintf(stderr, "ERROR: sm_75 does not support a drafter.\n");
-                std::exit(1);
-            }
+            const char* eager = std::getenv("Q4SM_SM75_EAGER_VERIFY");
+            sm75_eager_verify = eager && !strcmp(eager, "1");
             disable_wy = true;
         }
         CUDA_CHECK(cudaStreamCreate(&stream));
@@ -879,7 +878,7 @@ struct Qwen4IQEngine {
         else if (eff_total_b >= (10ULL << 30)) pf_chunk = 4096;
         else                                   pf_chunk = 2048; // 8 GB GPU tier: frees ~294 MiB for +250 more hot experts!
         if (is_sm75) {
-            max_verify_T = 1;
+            max_verify_T = 8;
             pf_chunk = 64;
             if (const char* value = std::getenv("Q4SM_PF_CHUNK")) {
                 char* end = nullptr;
@@ -898,7 +897,8 @@ struct Qwen4IQEngine {
                 fprintf(stderr, "Q4SM_IQ_MATMUL_MODE must be auto, dp4a or s8tc.\n");
                 std::exit(1);
             }
-            printf("sm_75 S3: pf_chunk=%d mode=%s, nospec, no WY/drafter.\n", pf_chunk, mode);
+            if (!dflash_path.empty()) printf("sm_75 S4: pf_chunk=%d mode=%s, linear DFlash2, no WY.\n", pf_chunk, mode);
+            else printf("sm_75 S3: pf_chunk=%d mode=%s, nospec, no WY/drafter.\n", pf_chunk, mode);
         }
         bool make_df_lm_q4 = (!dflash_path.empty() && eff_total_b >= (7ULL << 30));
 
@@ -1597,7 +1597,7 @@ struct Qwen4IQEngine {
             }
         }
 
-        int C = pf_chunk;
+        int C = std::max(pf_chunk, max_verify_T);
         CUDA_CHECK(cudaMalloc(&d_tok_ids, C * sizeof(int64_t)));
         CUDA_CHECK(cudaMalloc(&d_out_ids, (size_t)max_verify_T * sizeof(int64_t)));
         CUDA_CHECK(cudaMalloc(&d_pos, sizeof(int)));
@@ -1994,8 +1994,8 @@ struct Qwen4IQEngine {
     // Core Target Forward Pass (B=1, B=8 verify, or B<=256 prefill!)
     // ========================================================================
     void forward_target_body(int B, bool is_verify, bool use_sparse, const int* pos_ptr, int pos_imm, bool run_lm_head, bool use_tree_spec = false) {
-        if (is_sm75 && (B < 1 || B > pf_chunk || B > 64 || is_verify || use_tree_spec)) {
-            fprintf(stderr, "ERROR: sm_75 requires nospec target forward within the configured prefill chunk.\n");
+        if (is_sm75 && (B < 1 || B > (is_verify ? 8 : pf_chunk) || B > 64 || use_tree_spec)) {
+            fprintf(stderr, "ERROR: sm_75 supports linear verify up to 8 rows and prefill within the configured chunk.\n");
             std::exit(1);
         }
         // Exact verify path (is_verify || B <= 64) guarantees 100% 0-DIFF across T=1, 8, 16, 32, 64, 128!
@@ -2650,12 +2650,13 @@ struct Qwen4IQEngine {
     // ========================================================================
     // DFlash2 Context Commit + Draft Block (165 MiB VRAM + 0-VRAM UVA codebooks!)
     // ========================================================================
-    void dflash2_commit_ctx(int n_tok, const int* pos_ptr, int base_pos_imm, cudaStream_t st_override = nullptr) {
+    void dflash2_commit_ctx(int n_tok, const int* pos_ptr, int base_pos_imm, cudaStream_t st_override = nullptr, int tap_offset = 0) {
         if (!has_dflash || n_tok <= 0) return;
         cudaStream_t st = (st_override != nullptr) ? st_override : stream;
+        const auto* taps = d_df_taps + (size_t)tap_offset * 10240;
         bool need_q8 = (n_tok <= 64);
-        if (need_q8) k_quantize_bf16_to_q8_1<<<dim3(n_tok, 10240 / 128), 128, 0, st>>>(d_df_taps, d_df_q8_10240, 10240);
-        matmul_iq(df_fc, d_df_taps, need_q8 ? d_df_q8_10240 : nullptr, d_df_ctx_h, n_tok, false, false, false, st);
+        if (need_q8) k_quantize_bf16_to_q8_1<<<dim3(n_tok, 10240 / 128), 128, 0, st>>>(taps, d_df_q8_10240, 10240);
+        matmul_iq(df_fc, taps, need_q8 ? d_df_q8_10240 : nullptr, d_df_ctx_h, n_tok, false, false, false, st);
         k_df_plain_rmsnorm_q8<<<n_tok, 256, 0, st>>>(d_df_ctx_h, df_hnorm, d_df_ctx_h, need_q8 ? d_df_q8_2048 : nullptr);
         for (int l = 0; l < DF_NUM_LAYERS; ++l) {
             // Rows 2048..2560 of df_layers[l].qkv are K[256] + V[256] = 512 rows!
@@ -2714,6 +2715,7 @@ struct Qwen4IQEngine {
             #undef CALL_DFLM_P
         } else {
             switch (w_lm_head.gtype) {
+                case GGML_TYPE_Q4_0:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q4_0>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
                 case GGML_TYPE_Q6_K:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q6_K>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
                 case GGML_TYPE_Q8_0:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q8_0>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
                 case GGML_TYPE_Q4_K:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q4_K>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
@@ -2792,8 +2794,14 @@ struct Qwen4IQEngine {
         graph_t1_dense  = cap([&]() { forward_target_body(1, false, false, d_pos, 0, true); });
         graph_t1_sparse = cap([&]() { forward_target_body(1, false, true,  d_pos, 0, true); });
         if (is_sm75) {
+            if (has_dflash && !sm75_eager_verify) {
+                graph_t8_dense = cap([&]() { forward_target_body(8, true, false, d_pos, 0, true); });
+                graph_t8_sparse = cap([&]() { forward_target_body(8, true, true, d_pos, 0, true); });
+                for (int n = 1; n <= 8; ++n)
+                    graph_commit[n - 1] = cap([&]() { commit_verify_state_body(n, d_pos, 0); });
+            }
             graphs_captured = true;
-            printf("CUDA Graphs captured (sm_75: T=1 dense+sparse decode)!\n");
+            if (has_dflash) printf("sm_75 linear verify/commit: %s\n", sm75_eager_verify ? "eager" : "graphed");
             return;
         }
         if (has_dflash && df_conf_thresh > 0.0f) {
@@ -2901,14 +2909,7 @@ struct Qwen4IQEngine {
             if (hybrid_offload && B <= 8) CUDA_CHECK(cudaStreamSynchronize(stream));
             if (has_dflash && p + B > df_win_start) {
                 int skip = std::max(0, df_win_start - p);
-                if (skip == 0) {
-                    dflash2_commit_ctx(B, nullptr, p);
-                } else {
-                    int rem = B - skip;
-                    CUDA_CHECK(cudaMemcpyAsync(d_df_taps, d_df_taps + (size_t)skip * 10240,
-                        (size_t)rem * 10240 * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
-                    dflash2_commit_ctx(rem, nullptr, p + skip);
-                }
+                dflash2_commit_ctx(B - skip, nullptr, p + skip, stream, skip);
             }
             cur_pos = p + B;
         }
@@ -3079,7 +3080,7 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMemcpyAsync(d_tree_temp, &eff_tt, sizeof(float), cudaMemcpyHostToDevice, stream));
         }
 
-        while ((int)out.size() < max_new && cur_pos + 8 < max_seq) {
+        while ((int)out.size() < max_new && cur_pos + (is_sm75 ? 1 : 8) < max_seq) {
             int T = 8;
             bool got_lookup = false;
             SuffixHintIQ suf_hint{};
@@ -3154,7 +3155,22 @@ struct Qwen4IQEngine {
             } else if (has_dflash) {
                 CUDA_CHECK(cudaMemcpyAsync(d_df_anchor, &anchor, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
                 CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &df_ctx_len, sizeof(int), cudaMemcpyHostToDevice, stream));
-                if (df_conf_thresh > 0.0f) {
+                if (is_sm75) {
+                    if (adapt_dma_pending) {
+                        CUDA_CHECK(cudaStreamWaitEvent(stream, ev_adapt_dma, 0));
+                        adapt_dma_pending = false;
+                    }
+                    dflash2_draft_body(d_df_ctx_len, 0);
+                    CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
+                    // Match the serial attention regime for every row we consume.
+                    sparse = cur_pos >= 2051;
+                    T = std::min(T, max_seq - cur_pos - 1);
+                    if (sm75_eager_verify || T < 8) forward_target_body(T, true, sparse, d_pos, 0, true);
+                    else CUDA_CHECK(cudaGraphLaunch(sparse ? graph_t8_sparse : graph_t8_dense, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(draft_blk, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+                    if (!sparse) T = std::min(T, 2051 - cur_pos);
+                    T = std::min(T, max_new - (int)out.size());
+                } else if (df_conf_thresh > 0.0f) {
                     CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream));
                     CUDA_CHECK(cudaMemcpyAsync(draft_blk, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                     CUDA_CHECK(cudaMemcpyAsync(h_df_verify_len_pin, d_df_verify_len, sizeof(int), cudaMemcpyDeviceToHost, stream));
@@ -3264,12 +3280,14 @@ struct Qwen4IQEngine {
                         );
                         int64_t pred = q4_sample::sample_from_dist(dist, rng);
                         emitted[k] = pred;
+                        if (is_sm75 && is_stop(pred)) break;
                         if (k + 1 < T && pred == draft_blk[k + 1]) n_acc++;
                         else break;
                     }
                 } else {
                     for (int k = 0; k < T; ++k) {
                         emitted[k] = verify_ids[k];
+                        if (is_sm75 && is_stop(emitted[k])) break;
                         if (k + 1 < T && verify_ids[k] == draft_blk[k + 1]) n_acc++;
                         else break;
                     }
@@ -3284,7 +3302,7 @@ struct Qwen4IQEngine {
             if (is_tree_step) {
                 CUDA_CHECK(cudaMemcpyAsync(d_commit_path, h_cpath, 8 * sizeof(int8_t), cudaMemcpyHostToDevice, stream));
                 CUDA_CHECK(cudaGraphLaunch(graph_commit_tree[n_acc - 1], stream));
-            } else if (n_acc <= 8) {
+            } else if (n_acc <= 8 && !sm75_eager_verify) {
                 CUDA_CHECK(cudaGraphLaunch(graph_commit[n_acc - 1], stream));
             } else {
                 commit_verify_state_body(n_acc, d_pos, 0, false);
@@ -3484,7 +3502,7 @@ int main(int argc, char** argv) {
     std::string exp_prof     = "";
     std::string dump_prof    = "";
     std::string dump_logits  = "";
-    std::string mode         = "both";
+    std::string mode;
     std::string ids_str      = "151644,872,198,9707,151645,198,151644,77091,198";
     std::string ids_list_str = "";
     std::string ids_file     = "";
@@ -3553,10 +3571,16 @@ int main(int argc, char** argv) {
     int cli_device = 0;
     CUDA_CHECK(cudaGetDevice(&cli_device));
     CUDA_CHECK(cudaGetDeviceProperties(&cli_prop, cli_device));
-    if (cli_prop.major == 7 && cli_prop.minor == 5 &&
-        (mode != "nospec" || !dflash_path.empty() || profile_step)) {
-        fprintf(stderr, "ERROR: sm_75 requires --mode nospec, no --dflash and no --profile-step.\n");
-        return 1;
+    if (mode.empty()) mode = (serve_stdin && cli_prop.major == 7 && cli_prop.minor == 5) ? "nospec" : "both";
+    if (cli_prop.major == 7 && cli_prop.minor == 5) {
+        if ((mode != "nospec" && mode != "dflash2") || (mode == "dflash2" && dflash_path.empty())
+            || profile_step || df_conf > 0.0f) {
+            fprintf(stderr, "ERROR: sm_75 supports --mode nospec or --mode dflash2 with --dflash; "
+                            "tree, hybrid, adaptive verify and --profile-step are unsupported.\n");
+            return 1;
+        }
+        use_tree = false;
+        df_conf = 0.0f;
     }
 
     Qwen4IQEngine eng;
@@ -3601,7 +3625,7 @@ int main(int argc, char** argv) {
         std::vector<int64_t> w_ids = {9707, 1879};
         double wp = 0.0, wd = 0.0, wa = 1.0;
         eng.generate_nospec(w_ids, 4, stop_ids, wp, wd, false);
-        if (eng.has_dflash) eng.generate_spec(w_ids, 8, stop_ids, true, wp, wd, wa, false);
+        if (eng.has_dflash) eng.generate_spec(w_ids, 8, stop_ids, !eng.is_sm75, wp, wd, wa, false);
         printf("READY\n");
         fflush(stdout);
         std::string line;
@@ -3627,6 +3651,11 @@ int main(int argc, char** argv) {
                     fflush(stdout);
                     continue;
                 }
+                if (eng.is_sm75 && r_temp > 0.0f && !eng.enable_sampling) {
+                    printf("ERR sampling_requires_allow_sampling\n");
+                    fflush(stdout);
+                    continue;
+                }
                 eng.sample_cfg.temp  = r_temp;
                 eng.sample_cfg.top_p = r_top_p;
                 eng.sample_cfg.top_k = r_top_k;
@@ -3642,7 +3671,7 @@ int main(int argc, char** argv) {
                 fflush(stdout);
                 continue;
             }
-            if (eng.is_sm75 && req_mode != "nospec") {
+            if (eng.is_sm75 && req_mode != "nospec" && !(req_mode == "dflash2" && eng.has_dflash)) {
                 printf("ERR unsupported_mode_sm75\n");
                 fflush(stdout);
                 continue;
