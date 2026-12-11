@@ -3,11 +3,31 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 
 namespace sm75_test {
 
 constexpr int rows = 16, columns = 8, lanes = 32;
+
+template <typename To, typename From>
+To copy_bits(From source) {
+    static_assert(sizeof(To) == sizeof(From));
+    To dest;
+    std::memcpy(&dest, &source, sizeof(dest));
+    return dest;
+}
+
+inline float bf16_value(uint16_t bits) {
+    return copy_bits<float>(uint32_t(bits) << 16);
+}
+
+inline double bf16_abs_error(float actual, uint16_t expected_bits) {
+    const float expected = bf16_value(expected_bits);
+    if (!std::isfinite(actual) || !std::isfinite(expected))
+        return std::numeric_limits<double>::quiet_NaN();
+    return std::abs(double(actual) - double(expected));
+}
 
 template <typename T, int K>
 struct Tile {

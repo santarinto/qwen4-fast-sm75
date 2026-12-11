@@ -33,6 +33,15 @@ int main() {
     assert(std::isinf(half_value(0x7c00)));
     assert(std::isnan(half_value(0x7e00)));
 
+    // A bad packed conversion of 1.0 to +0.0 must report an error of 1.0.
+    assert(bf16_abs_error(0.0f, 0x3f80) == 1.0);
+    // The scalar path decodes the stored BF16 bits before measuring error.
+    assert(bf16_abs_error(bf16_value(0xbf80), 0x3f80) == 2.0);
+    assert(std::isfinite(bf16_abs_error(bf16_value(0xff7f), 0x7f7f)));
+    assert(bf16_abs_error(-0.0f, 0x0000) == 0.0);
+    assert(!std::isfinite(bf16_abs_error(bf16_value(0x7fc0), 0x3f80)));
+    assert(!std::isfinite(bf16_abs_error(1.0f, 0x7f80)));
+
     // Spot-check signed byte order and high-row/high-K register placement.
     integer = {};
     integer.a[9][20] = -128;

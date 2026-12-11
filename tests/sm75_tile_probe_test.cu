@@ -5,7 +5,6 @@
 
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <type_traits>
 
 extern "C" __global__ void probe_sm75_int8_k16(const uint32_t*, int*);
@@ -154,14 +153,6 @@ Result check_tile(const char* name) {
     return result;
 }
 
-template <typename To, typename From>
-To copy_bits(From source) {
-    static_assert(sizeof(To) == sizeof(From));
-    To dest;
-    std::memcpy(&dest, &source, sizeof(dest));
-    return dest;
-}
-
 Result check_bf16() {
     // Explicit IEEE inputs, with round-to-nearest-even expected bits.
     constexpr uint32_t inputs[] = {
@@ -196,11 +187,11 @@ Result check_bf16() {
             const bool nan = (inputs[index] & 0x7fffffffU) > 0x7f800000U;
             const bool match = nan ? std::isnan(actual)
                 : copy_bits<uint32_t>(actual) == (uint32_t(expected[index]) << 16);
-            result.observe(0, i, j, match, 0);
+            result.observe(0, i, j, match, bf16_abs_error(actual, expected[index]));
         }
         const bool scalar_match = (inputs[2 * i] & 0x7fffffffU) > 0x7f800000U
             ? (bits[i] & 0x7fffU) > 0x7f80U : bits[i] == expected[2 * i];
-        result.observe(0, i, 2, scalar_match, 0);
+        result.observe(0, i, 2, scalar_match, bf16_abs_error(bf16_value(bits[i]), expected[2 * i]));
     }
     CHECK_CUDA(cudaFree(device_bits));
     CHECK_CUDA(cudaFree(device_out));
