@@ -15,6 +15,7 @@ mkdir -p "$OUT"
 "$CUOBJDUMP_BIN" --dump-sass "$OUT/engine.cubin" > "$OUT/engine.sass"
 if [[ "$SM" == 75 ]]; then
   bash tools/check_sm75_build.sh "$OUT"
+  bash tools/bench_sm75_dp4a_vs_s8tc.sh "$OUT/opt3" --compile-only
 fi
 python3 - "$OUT/engine.resources" <<'PY'
 import re, sys
