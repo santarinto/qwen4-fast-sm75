@@ -391,7 +391,11 @@ def s1_input_mismatches(receipt, flags, mode, max_new, stop_ids, dataset_sha256,
         (Path(tokenizer) / "tokenizer.json", baseline["tokenizer_sha256"], "Tokenizer"),
         (Path(tokenizer) / "chat_template.jinja", baseline["chat_template_sha256"], "Chat template"),
     ):
-        if not path or not Path(path).is_file() or sha256_file(path) != digest:
+        try:
+            actual = sha256_file(path) if path and Path(path).is_file() else None
+        except OSError:
+            actual = None
+        if actual != digest:
             reasons.append(f"{label} hash differs from S1 or file is unavailable")
     return reasons
 

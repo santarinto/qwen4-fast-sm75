@@ -34,6 +34,18 @@ class AccuracyTests(unittest.TestCase):
         good["n_tokens"] = 0
         self.assertEqual(accuracy.compare_s1_gsm8k(run, baseline)["status"], "inconclusive")
 
+    def test_unreadable_baseline_input_is_inconclusive(self):
+        receipt = json.loads(accuracy.S1_BASELINE.read_text())
+        base = receipt["phases"]["gsm8k200"]
+        flags = ["--model", "pack", "--ple-gguf", "ple", "--max-seq", "4096",
+                 "--kv", "bf16", "--temp", "0", "--seed", "42"]
+        with patch.object(accuracy.Path, "is_file", side_effect=PermissionError):
+            mismatches = accuracy.s1_input_mismatches(
+                receipt, flags, "nospec", 512, base["stop_ids"],
+                base["dataset_provenance"]["raw_test_sha256"], "tokenizer")
+        self.assertEqual(len(mismatches), 4)
+        self.assertEqual(accuracy.compare_s1_gsm8k(base, receipt, mismatches)["status"], "inconclusive")
+
     def test_engine_batch_reports_actual_gpu(self):
         data = ("GPU: Quadro RTX 6000 (sm_75, 72 SMs, 24 GiB VRAM)\n"
                 "=== PROMPT_IDX 0 ===\n[NOSPEC] 2 tokens 10.0 tok/s\nALL_NOSPEC_IDS: 12,34\n")
