@@ -297,6 +297,7 @@ struct Qwen4IQEngine {
     bool use_s8tc_packed = false;
     bool disable_wy = false;
     bool force_embed_uva = false;
+    bool is_sm75 = false; // S1: serial nospec, BF16 storage with FP32 arithmetic.
     bool has_dflash = false;
     bool has_cvec   = false;
     float cvec_scale_mult = 1.0f;
@@ -555,7 +556,7 @@ struct Qwen4IQEngine {
         cudaStream_t st = (st_override != nullptr) ? st_override : stream;
         bool use_exact = exact_verify || (B <= 64);
         if (W.gtype == GGML_TYPE_BF16 && use_exact) {
-            if (W.N <= 128 && (W.K & 7) == 0) {
+            if ((W.N <= 128 || is_sm75) && (W.K & 7) == 0) {
                 // High-occupancy 1-row/block BF16 MMV for small-N (gdn.ba [64, 2048] -> 64 blocks = 78% SM!)
                 if (B == 1) {
                     if (out_f32) k_bf16_mmv_1row_256<1, true> <<<dim3(W.N, 1), 256, 0, st>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, 1);
@@ -566,7 +567,7 @@ struct Qwen4IQEngine {
                     else         k_bf16_mmv_1row_256<8, false><<<g, 256, 0, st>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
                 }
                 return;
-            } else if ((W.K & 15) == 0) {
+            } else if (!is_sm75 && (W.K & 15) == 0) {
                 // Native BF16 Tensor Core GEMV (100% 0-diff across B=1..128!)
                 dim3 g((W.N + 15) / 16, (B + 7) / 8);
                 if (out_f32) k_bf16_tc_16r_sk4<true> <<<g, 128, 0, st>>>((const __nv_bfloat16*)W.ptr, X_bf16, Y, W.N, W.K, B);
@@ -768,11 +769,8 @@ struct Qwen4IQEngine {
         int init_device = 0;
         CUDA_CHECK(cudaGetDevice(&init_device));
         CUDA_CHECK(cudaGetDeviceProperties(&init_prop, init_device));
-        if (init_prop.major == 7 && init_prop.minor == 5) {
-            fprintf(stderr, "ERROR: sm_75 is compile-only in S0 (Q4SM-6). "
-                            "Inference requires the S1 FP32 BF16 fallback, warmup and graph paths.\n");
-            std::exit(1);
-        }
+        is_sm75 = (init_prop.major == 7 && init_prop.minor == 5);
+        if (is_sm75) disable_wy = true;
         CUDA_CHECK(cudaStreamCreate(&stream));
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream_aux, cudaStreamNonBlocking));
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream_copy, cudaStreamNonBlocking));
@@ -829,6 +827,11 @@ struct Qwen4IQEngine {
         else if (eff_total_b >= (15ULL << 30)) pf_chunk = 2048;
         else if (eff_total_b >= (10ULL << 30)) pf_chunk = 4096;
         else                                   pf_chunk = 2048; // 8 GB GPU tier: frees ~294 MiB for +250 more hot experts!
+        if (is_sm75) {
+            max_verify_T = 1;
+            pf_chunk = 1;
+            printf("sm_75 S1: serial B=1 nospec, FP32 BF16 matvec, no WY/drafter.\n");
+        }
         bool make_df_lm_q4 = (!dflash_path.empty() && eff_total_b >= (7ULL << 30));
 
         // 1. Partition dense tensors: raw vs coalesced 16x32 s8tc_packed!
@@ -1415,7 +1418,7 @@ struct Qwen4IQEngine {
                max_seq, kv_str, (total_b - free_b) / 1073741824.0, total_b / 1073741824.0, free_b / 1073741824.0);
 
         // Warm up cuBLAS BF16-TC + FP16-TC kernels during init() so the very first cold prefill pays ZERO JIT overhead!
-        {
+        if (!is_sm75) {
             float al = 1.0f, be = 0.0f;
             half al16 = __float2half(1.0f), be16 = __float2half(0.0f);
             int wb = pf_chunk;
@@ -1923,6 +1926,10 @@ struct Qwen4IQEngine {
     // Core Target Forward Pass (B=1, B=8 verify, or B<=256 prefill!)
     // ========================================================================
     void forward_target_body(int B, bool is_verify, bool use_sparse, const int* pos_ptr, int pos_imm, bool run_lm_head, bool use_tree_spec = false) {
+        if (is_sm75 && (B != 1 || is_verify || use_tree_spec)) {
+            fprintf(stderr, "ERROR: sm_75 S1 supports only serial B=1 target forward.\n");
+            std::exit(1);
+        }
         // Exact verify path (is_verify || B <= 64) guarantees 100% 0-DIFF across T=1, 8, 16, 32, 64, 128!
         // Prefill path (!is_verify && B > 64) uses 114-TFLOPS FP16-TC cuBLAS + Chunk-64 WY + 64-tok INT8-TC MoE!
         bool exact_path    = (is_verify || B <= 64);
@@ -2716,6 +2723,11 @@ struct Qwen4IQEngine {
 
         graph_t1_dense  = cap([&]() { forward_target_body(1, false, false, d_pos, 0, true); });
         graph_t1_sparse = cap([&]() { forward_target_body(1, false, true,  d_pos, 0, true); });
+        if (is_sm75) {
+            graphs_captured = true;
+            printf("CUDA Graphs captured (sm_75 S1: T=1 dense+sparse, serial prefill)!\n");
+            return;
+        }
         if (has_dflash && df_conf_thresh > 0.0f) {
             graph_t2_dense  = cap([&]() { forward_target_body(2, true, false, d_pos, 0, true); });
             graph_t2_sparse = cap([&]() { forward_target_body(2, true, true,  d_pos, 0, true); });
@@ -3328,7 +3340,7 @@ __global__ void __launch_bounds__(256) k_f32_to_f16_vec_iq(
 }
 
 void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_path) {
-    constexpr int CHUNK = 8;
+    const int CHUNK = is_sm75 ? 1 : 8;
     uint32_t total_toks = 0;
     for (const auto& pr : prompts) total_toks += (uint32_t)pr.size();
     FILE* fout = fopen(out_path.c_str(), "wb");
@@ -3455,6 +3467,16 @@ int main(int argc, char** argv) {
             else if (km == "int4") kv_mode = 2;
             else                   kv_mode = -1;
         }
+    }
+
+    cudaDeviceProp cli_prop{};
+    int cli_device = 0;
+    CUDA_CHECK(cudaGetDevice(&cli_device));
+    CUDA_CHECK(cudaGetDeviceProperties(&cli_prop, cli_device));
+    if (cli_prop.major == 7 && cli_prop.minor == 5 &&
+        (mode != "nospec" || !dflash_path.empty() || profile_step)) {
+        fprintf(stderr, "ERROR: sm_75 S1 requires --mode nospec, no --dflash and no --profile-step.\n");
+        return 1;
     }
 
     Qwen4IQEngine eng;
