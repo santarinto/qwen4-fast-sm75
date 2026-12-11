@@ -15,6 +15,7 @@
 #include <cuda_bf16.h>
 #include <cstdint>
 #include <cmath>
+#include "kernels_iq_sm75.cuh"
 
 namespace q4iq {
 
@@ -2303,12 +2304,16 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1
 ) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    sm75::unsupported_bf16_mma();
+#else
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
     );
+#endif
 }
 
 // High-occupancy 1-row-per-block BF16 MMV for small N (gdn.ba [64, 2048] -> 64 blocks on 82 SMs!)
@@ -2381,6 +2386,9 @@ __global__ void __launch_bounds__(128) k_bf16_tc_16r_sk4(
     void* __restrict__ Y,
     int N, int K, int active_B
 ) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    sm75::unsupported_bf16_mma();
+#else
     int b0 = blockIdx.y * 8;
     if (b0 >= active_B) return;
     int loc_B = min(8, active_B - b0);
@@ -2417,6 +2425,7 @@ __global__ void __launch_bounds__(128) k_bf16_tc_16r_sk4(
         if constexpr (OUT_F32) reinterpret_cast<float*>(Y)[(size_t)(b0 + t) * N + gr] = s;
         else                   reinterpret_cast<__nv_bfloat16*>(Y)[(size_t)(b0 + t) * N + gr] = __float2bfloat16(s);
     }
+#endif
 }
 
 // 4-Way Multi-Block Split-K s8tc_packed for small-N huge-K (hc_down_inj [260, 8192] -> 68+ blocks = 83% SM!)
@@ -3634,6 +3643,9 @@ __global__ void __launch_bounds__(128) k_pf_gdn_wy_prep_iq(
     float* __restrict__ G_last,               // [32, n_chunks]
     int C, int C_pad, int n_chunks
 ) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    sm75::unsupported_bf16_mma();
+#else
     union {
         struct { alignas(16) __nv_bfloat16 s_q[64][132]; alignas(16) __nv_bfloat16 s_k[64][132]; } qk;
         struct { alignas(16) float         s_A[64][66];  alignas(16) __nv_bfloat16 s_k2[64][132]; } ak;
@@ -3944,6 +3956,7 @@ __global__ void __launch_bounds__(128) k_pf_gdn_wy_prep_iq(
             __syncthreads();
         }
     }
+#endif
 }
 
 __global__ void __launch_bounds__(256) k_pf_gdn_wy_state_and_out_iq(
@@ -3958,6 +3971,9 @@ __global__ void __launch_bounds__(256) k_pf_gdn_wy_state_and_out_iq(
     __nv_bfloat16* __restrict__ core_out,
     int C, int C_pad, int n_chunks
 ) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    sm75::unsupported_bf16_mma();
+#else
     __shared__ alignas(16) __nv_bfloat16 s_S[2][16][132];
     __shared__ alignas(16) __nv_bfloat16 s_Ut[2][16][66];
     __shared__ alignas(16) __nv_bfloat16 s_Kt[128][66];
@@ -4111,6 +4127,7 @@ __global__ void __launch_bounds__(256) k_pf_gdn_wy_state_and_out_iq(
             *reinterpret_cast<float2*>(st_out + (size_t)(grp + 8) * 128 + kc) = make_float2(S[kt][2], S[kt][3]);
         }
     }
+#endif
 }
 
 // ============================================================================
