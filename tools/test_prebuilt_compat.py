@@ -125,5 +125,101 @@ class PrebuiltCompatibilityTests(unittest.TestCase):
         self.run_installer_prefix(powershell=True)
 
 
+class ExistingCheckoutTests(unittest.TestCase):
+    FORK = "https://github.com/santarinto/qwen4-fast-sm75.git"
+    UPSTREAM = "https://github.com/chenwainuo/qwen4_fast.git"
+
+    def run_checkout(self, remote, tracking="origin", detached=False, pull_status=0, requested_repo=None):
+        with tempfile.TemporaryDirectory() as td:
+            temp = Path(td)
+            checkout = temp / "checkout"
+            env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+            real_git = shutil.which("git")
+            subprocess.run([real_git, "init", "-q", "-b", "main", str(checkout)], env=env, check=True)
+            def git(*args):
+                subprocess.run([real_git, "-C", str(checkout), *args], env=env, check=True)
+            git("remote", "add", "origin", remote)
+            if tracking:
+                if tracking != "origin":
+                    git("remote", "add", tracking, self.UPSTREAM)
+                git("config", "branch.main.remote", tracking)
+                git("config", "branch.main.merge", "refs/heads/main")
+            if detached:
+                (checkout / ".git/HEAD").write_text("0" * 40 + "\n")
+            engine = checkout / "qwen4_fast_iq"
+            engine.write_bytes(b"existing engine")
+            deploy_marker = temp / "deploy-called"
+            (checkout / "deploy.sh").write_text('#!/bin/bash\nprintf deployed > "$Q4SM_DEPLOY_MARKER"\n')
+            config = (checkout / ".git/config").read_bytes()
+            commands = temp / "commands"
+            commands.mkdir()
+            (commands / "git").write_text(
+                '#!/bin/sh\nfor arg do\n'
+                '  if [ "$arg" = pull ] || [ "$arg" = clone ]; then\n'
+                '    printf called > "$Q4SM_PULL_MARKER"\n'
+                '    exit "$Q4SM_PULL_STATUS"\n'
+                '  fi\ndone\nexec "$Q4SM_REAL_GIT" "$@"\n')
+            (commands / "git").chmod(0o755)
+            source = (ROOT / "install.sh").read_text()
+            # Keep the actual checkout/update logic; bypass only terminal reattachment.
+            prefix = source[:source.index("  # Reattach controlling terminal")]
+            script = temp / "install-selection.sh"
+            script.write_text(prefix + '  exec bash deploy.sh "$@"\n}\nmain "$@"\n')
+            pull_marker = temp / "pull-called"
+            env.update(PATH=str(commands) + os.pathsep + os.environ["PATH"],
+                       QWEN4_DIR=str(checkout), QWEN4_REPO_URL=requested_repo or self.FORK,
+                       Q4SM_REAL_GIT=real_git, Q4SM_PULL_MARKER=str(pull_marker),
+                       Q4SM_PULL_STATUS=str(pull_status), Q4SM_DEPLOY_MARKER=str(deploy_marker))
+            result = subprocess.run(["bash", str(script)], env=env, text=True, capture_output=True, timeout=15)
+            self.assertEqual((checkout / ".git/config").read_bytes(), config)
+            self.assertEqual(engine.read_bytes(), b"existing engine")
+            return result, pull_marker.exists(), deploy_marker.exists()
+
+    def test_upstream_origin_and_tracking_mismatch_are_refused(self):
+        for remote, tracking in ((self.UPSTREAM, "origin"), (self.FORK, "upstream")):
+            with self.subTest(remote=remote, tracking=tracking):
+                result, pulled, deployed = self.run_checkout(remote, tracking=tracking)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("does not track the requested repository", result.stderr)
+                self.assertFalse(pulled)
+                self.assertFalse(deployed)
+
+    def test_equivalent_fork_https_and_ssh_urls_are_accepted(self):
+        for remote in (self.FORK, "git@github.com:santarinto/qwen4-fast-sm75.git",
+                       "ssh://git@github.com/Santarinto/qwen4-fast-sm75.git/"):
+            with self.subTest(remote=remote):
+                result, pulled, deployed = self.run_checkout(remote)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(pulled)
+                self.assertTrue(deployed)
+
+    def test_other_repository_urls_are_compared_exactly(self):
+        remote = "https://example.invalid/project"
+        result, pulled, deployed = self.run_checkout(remote, requested_repo=remote + "/")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(pulled)
+        self.assertFalse(deployed)
+        result, pulled, deployed = self.run_checkout(remote, requested_repo=remote)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(pulled)
+        self.assertTrue(deployed)
+
+    def test_unknown_tracking_and_detached_head_are_refused(self):
+        for tracking, detached in ((None, False), ("origin", True)):
+            with self.subTest(tracking=tracking, detached=detached):
+                result, pulled, deployed = self.run_checkout(self.FORK, tracking=tracking, detached=detached)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("No deployment was started", result.stderr)
+                self.assertFalse(pulled)
+                self.assertFalse(deployed)
+
+    def test_failed_verified_pull_does_not_run_deploy(self):
+        result, pulled, deployed = self.run_checkout(self.FORK, pull_status=1)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Could not update the verified checkout", result.stderr)
+        self.assertTrue(pulled)
+        self.assertFalse(deployed)
+
+
 if __name__ == "__main__":
     unittest.main()
