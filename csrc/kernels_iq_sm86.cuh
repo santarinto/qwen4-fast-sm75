@@ -1319,8 +1319,8 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_q8_pf(
                     float g = warp_reduce_sum(ag[t]), u = warp_reduce_sum(au[t]);
                     if (lane == 0 && t < m) s_act[t][r] = __bfloat162float(__float2bfloat16(silu_bitexact_f32(g) * u));
                 }
-            } else if constexpr (GU_TYPE == GGML_TYPE_IQ3_S) {
-                // Keep only four gate/up accumulator pairs live during IQ3_S unpack.
+            } else if constexpr (GU_TYPE == GGML_TYPE_IQ3_S || GU_TYPE == GGML_TYPE_IQ2_XS) {
+                // Keep only four gate/up accumulator pairs live during weight unpack.
                 // Retain the eight-token shared tile and the K order for each token.
                 #pragma unroll 1
                 for (int first = 0; first < 8; first += 4) {
