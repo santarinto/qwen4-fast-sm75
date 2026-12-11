@@ -770,7 +770,13 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaGetDevice(&init_device));
         CUDA_CHECK(cudaGetDeviceProperties(&init_prop, init_device));
         is_sm75 = (init_prop.major == 7 && init_prop.minor == 5);
-        if (is_sm75) disable_wy = true;
+        if (is_sm75) {
+            if (!dflash_path.empty()) {
+                fprintf(stderr, "ERROR: sm_75 S1 does not support a drafter.\n");
+                std::exit(1);
+            }
+            disable_wy = true;
+        }
         CUDA_CHECK(cudaStreamCreate(&stream));
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream_aux, cudaStreamNonBlocking));
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream_copy, cudaStreamNonBlocking));
@@ -3559,6 +3565,11 @@ int main(int argc, char** argv) {
                 }
             } else {
                 printf("ERR bad_request\n");
+                fflush(stdout);
+                continue;
+            }
+            if (eng.is_sm75 && req_mode != "nospec") {
+                printf("ERR unsupported_mode_sm75\n");
                 fflush(stdout);
                 continue;
             }
