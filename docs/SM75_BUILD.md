@@ -7,6 +7,8 @@ S0 adds ISA adapters in `csrc/kernels_iq_sm75.cuh`. The existing Ampere instruct
 Reproduce the CPU-only checks with CUDA 12.8.1 and a supported host compiler:
 
 ```bash
+(
+set -euo pipefail
 bash tools/check_sm75_build.sh build-isa
 nvcc -O3 -std=c++17 --use_fast_math -Icsrc -arch=sm_75 --cubin \
   -Xptxas=-warn-spills csrc/engine_iq.cu -o build-isa/engine-sm75.cubin
@@ -19,6 +21,7 @@ values = re.findall(r'(?:STACK|LOCAL):\s*(\d+)', text)
 assert values and all(int(n) == 0 for n in values)
 PY_RESOURCE
 cuobjdump --dump-sass build-isa/engine-sm75.cubin
+)
 ```
 
 The script accepts extra nvcc arguments after the output directory, and `NVCC`/`CUOBJDUMP` overrides. It compiles four probes to cubin, PTX and a host object (including the CUDA host parsing pass), checks the emitted INT8/FP16 PTX shapes and SASS, and requires zero stack/local memory for the probes. The separate compile-only workflow compiles IQ for sm_75/80/86/89 and saves disassembly/resource artifacts. It does not publish sm_75 release binaries or run any executable/kernel.
@@ -26,6 +29,8 @@ The script accepts extra nvcc arguments after the output directory, and `NVCC`/`
 A complete host executable can be linked without running it:
 
 ```bash
+(
+set -euo pipefail
 nvcc -O3 -std=c++17 --use_fast_math -Icsrc \
   -gencode arch=compute_75,code=sm_75 \
   -gencode arch=compute_80,code=sm_80 \
@@ -33,6 +38,7 @@ nvcc -O3 -std=c++17 --use_fast_math -Icsrc \
   -gencode arch=compute_89,code=sm_89 \
   csrc/engine_iq.cu -lcublas -o qwen4_fast_iq
 cuobjdump --list-elf qwen4_fast_iq
+)
 ```
 
 The [local compilation receipt](../benchmarks/sm75/s0_compile_receipt.txt) records successful cubins and host linking for sm_75/80/86/89: 686 kernel entries per architecture, all with STACK/LOCAL=0 (sm_75 includes explicit unsupported trap entries). Ampere PTX matches main after normalizing only the internal filename hash. The four probes also have STACK/LOCAL=0. The host needed an isolated GCC 14 toolchain with glibc 2.40 headers and explicit system GCC runtime library search paths because its system GCC 16/new glibc are incompatible with CUDA 12.8; no system files were modified. Numerical tile/lane tests, BF16 edge cases, Gate A/B, sampling, occupancy and memory checks remain for the orchestrator's stand ([report §7](REPORT-sm75.md#7-что-проверить-при-доступе-к-железу), Q4SM-13). No performance or runtime correctness claim follows from S0. Fork validation in this PR covers sm_75/80/86/89. Historical upstream Blackwell resource logs are retained as references; this PR neither builds sm_120a nor claims that gate passed. Metal/Blackwell release exclusion is handled in the separate Q4SM-14 PR.

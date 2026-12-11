@@ -31,8 +31,12 @@ assert 'mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32' in ptx
 assert not re.search(r'mma\.[^;]*\.bf16', ptx)
 assert not re.search(r'mma\.[^;]*\.m16n8k(?:16|32)\.', ptx)
 res = (p / 'probe-sm75.resources').read_text()
-assert len(re.findall(r'Function\s+\S+:', res)) == 4
-assert all(int(n) == 0 for n in re.findall(r'(?:STACK|LOCAL):\s*(\d+)', res))
+functions = re.split(r'Function\s+\S+:', res)[1:]
+assert len(functions) == 4
+for function in functions:
+    for field in ('STACK', 'LOCAL'):
+        values = re.findall(rf'\b{field}:\s*(\d+)\b', function)
+        assert len(values) == 1 and int(values[0]) == 0, (field, values)
 sass = (p / 'probe-sm75.sass').read_text()
 assert 'IMMA' in sass and 'HMMA' in sass
 print('sm_75 probes: INT8/FP16 MMA and BF16 storage compiled; STACK/LOCAL=0. Numerical tests pending.')
