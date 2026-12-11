@@ -24,7 +24,7 @@ cuobjdump --dump-sass build-isa/engine-sm75.cubin
 )
 ```
 
-The script accepts extra nvcc arguments after the output directory, and `NVCC`/`CUOBJDUMP` overrides. It compiles four probes to cubin, PTX and a host object (including the CUDA host parsing pass), checks the emitted INT8/FP16 PTX shapes and SASS, and requires zero stack/local memory for the probes. The separate compile-only workflow compiles IQ for sm_75/80/86/89 and saves disassembly/resource artifacts. It does not publish sm_75 release binaries or run any executable/kernel.
+The script accepts extra nvcc arguments after the output directory, and `NVCC`/`CUOBJDUMP` overrides. It compiles four probes to cubin, PTX and a host object (including the CUDA host parsing pass), checks the emitted INT8/FP16 PTX shapes and SASS, and requires zero stack/local memory for the probes. The compile-only workflows save disassembly/resource artifacts: sm_75 runs on every PR and main push, sm_80 runs when CUDA/build paths change, and sm_86/sm_89 run daily or through the extended manual workflow. It does not publish sm_75 release binaries or run any executable/kernel.
 
 A complete host executable can be linked without running it:
 
@@ -42,3 +42,37 @@ cuobjdump --list-elf qwen4_fast_iq
 ```
 
 The [local compilation receipt](../benchmarks/sm75/s0_compile_receipt.txt) records successful cubins and host linking for sm_75/80/86/89: 686 kernel entries per architecture, all with STACK/LOCAL=0 (sm_75 includes explicit unsupported trap entries). Ampere PTX matches main after normalizing only the internal filename hash. The four probes also have STACK/LOCAL=0. The host needed an isolated GCC 14 toolchain with glibc 2.40 headers and explicit system GCC runtime library search paths because its system GCC 16/new glibc are incompatible with CUDA 12.8; no system files were modified. Numerical tile/lane tests, BF16 edge cases, Gate A/B, sampling, occupancy and memory checks remain for the orchestrator's stand ([report §7](REPORT-sm75.md#7-что-проверить-при-доступе-к-железу), Q4SM-13). No performance or runtime correctness claim follows from S0. Fork validation in this PR covers sm_75/80/86/89. Historical upstream Blackwell resource logs are retained as references; this PR neither builds sm_120a nor claims that gate passed. Metal/Blackwell release exclusion is handled in the separate Q4SM-14 PR.
+
+## CI cadence and required checks (Q4SM-18)
+
+`compile-iq-sm75.yml` runs for every PR targeting main, every push to main, and
+manual dispatch. It always reports `compile (75)` and the lightweight
+`compile (80)` gate. The expensive sm_80 CUDA job runs only for CUDA/build
+changes (or manual dispatch). Documentation, benchmark, dashboard and CodeRabbit
+configuration changes skip that CUDA job. Missing diff endpoints or an
+unavailable diff conservatively require the build.
+
+The detector covers `csrc/**`, CUDA source/headers anywhere, CMake/Make/native
+build files, installer build paths, the CI helpers and workflow/action files.
+PR paths are compared from the merge base; push paths use before/after. Renames
+include both old and new names, so moving a CUDA source into documentation does
+not bypass the guard.
+
+`compile-iq-extended.yml` contains sm_86/sm_89 only. It runs daily at 03:17 UTC
+and through workflow_dispatch; it does not run on PRs. All architecture builds
+remain offline cubin/SASS/resource checks with zero STACK/LOCAL required.
+Metal and Blackwell builds stay disabled, and release target support is unchanged.
+
+Configure the main ruleset to require these exact job names:
+
+- `lint-and-test`
+- `compile (75)`
+- `compile (80)`
+
+The `compile (80)` gate runs after detection and the optional build, even if a
+dependency fails or is skipped. It passes only after a successful required build
+or an explicit no-CUDA-change skip. Do not require the optional
+`Build sm_80 when CUDA/build changes` job, the detector, or `compile (86)` and
+`compile (89)` on PRs. The stable gate propagates detection/build failures;
+conditional architecture jobs therefore cannot leave a required check waiting.
+Ruleset changes are left to the repository owner.
