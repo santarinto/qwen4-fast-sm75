@@ -19,6 +19,7 @@
 #include <cstring>
 #include "model_format_iq.hpp"
 #include "ggml_iq_common.cuh"
+#include "kernels_iq_sm75.cuh"
 
 namespace q4iq {
 
@@ -128,12 +129,16 @@ __device__ __forceinline__ void mma_m16n8k32_s8(
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1
 ) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    sm75::mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+#else
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
     );
+#endif
 }
 
 __device__ __forceinline__ void mma_m16n8k16_s8(
@@ -141,12 +146,16 @@ __device__ __forceinline__ void mma_m16n8k16_s8(
     uint32_t a0, uint32_t a1,
     uint32_t b0
 ) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    sm75::mma_m16n8k16_s8(d0, d1, d2, d3, a0, a1, b0);
+#else
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
         "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};\n"
         : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
         : "r"(a0), "r"(a1), "r"(b0)
     );
+#endif
 }
 
 // ============================================================================
@@ -777,12 +786,16 @@ __device__ __forceinline__ void mma_m16n8k16_f16(
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1
 ) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    sm75::mma_m16n8k16_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+#else
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
     );
+#endif
 }
 
 // High-throughput FP16-TC GEMM: C[M, N] = A_f16[M, K] @ B_f16[N, K]^T

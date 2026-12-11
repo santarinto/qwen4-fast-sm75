@@ -764,6 +764,15 @@ struct Qwen4IQEngine {
         int force_vram_mb, // >0 to simulate smaller VRAM card (e.g., 12288 for 4070!)
         float cvec_scale
     ) {
+        cudaDeviceProp init_prop{};
+        int init_device = 0;
+        CUDA_CHECK(cudaGetDevice(&init_device));
+        CUDA_CHECK(cudaGetDeviceProperties(&init_prop, init_device));
+        if (init_prop.major == 7 && init_prop.minor == 5) {
+            fprintf(stderr, "ERROR: sm_75 is compile-only in S0 (Q4SM-6). "
+                            "Inference requires the S1 FP32 BF16 fallback, warmup and graph paths.\n");
+            std::exit(1);
+        }
         CUDA_CHECK(cudaStreamCreate(&stream));
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream_aux, cudaStreamNonBlocking));
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream_copy, cudaStreamNonBlocking));

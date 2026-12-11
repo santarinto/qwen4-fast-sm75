@@ -45,7 +45,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 MODEL_ID = "qwen4-35b-a3b"
-RELEASE_REPO = "chenwainuo/qwen4_fast"
+IQ_RELEASE_CC = frozenset({"8.0", "8.6", "8.9", "9.0"})
+RELEASE_REPO = "santarinto/qwen4-fast-sm75"
 STATE_DIR = Path.home() / ".qwen4_fast"
 STATE_FILE = STATE_DIR / "state.json"
 SERVER_FILE = STATE_DIR / "server.json"
@@ -1508,6 +1509,24 @@ def cmd_connect(repo_root: Path, argv: List[str]) -> None:
             sys.exit(1)
 
 
+def _resolve_iq_track(track: str, gpu: Dict[str, Any], models_dir: Optional[Path] = None) -> str:
+    """Resolve legacy/auto choices to IQ before passing them to the server."""
+    if track in ("ud_iq4_xs", "iq3_xxs"):
+        return track
+    large_gpu = gpu.get("vram_total_mb", 0) >= 22000
+    if models_dir is not None:
+        models_dir = models_dir.expanduser()
+        iq4 = (models_dir / "ud_iq4_xs" / "qwen4_ud_iq4xs.q4iq").exists()
+        iq3 = (models_dir / "iq3_xxs" / "qwen4_iq.q4iq").exists()
+        if large_gpu and iq4:
+            return "ud_iq4_xs"
+        if iq3:
+            return "iq3_xxs"
+        if iq4:
+            return "ud_iq4_xs"
+    return "ud_iq4_xs" if large_gpu else "iq3_xxs"
+
+
 def _detect_doctor_gpu() -> Dict[str, Any]:
     """Detect GPU/VRAM/SM on CUDA or Apple Silicon chip/RAM on macOS."""
     if sys.platform == "darwin":
@@ -1558,6 +1577,8 @@ def _detect_doctor_gpu() -> Dict[str, Any]:
                 pick = next((g for g in gpus if g["index"] == fid), None)
             if pick is None:
                 pick = max(gpus, key=lambda g: (g["vram_total_mb"], g["cc_major"]))
+            # A mask or saved launch configuration may select another GPU: require all to match.
+            pick["iq_prebuilt_compatible"] = all(g["cc_raw"] in IQ_RELEASE_CC for g in gpus)
             pick["kind"] = "cuda"
             return pick
     except Exception:
@@ -1629,21 +1650,9 @@ def cmd_doctor(repo_root: Path, argv: List[str]) -> None:
 
     # Determine weights track
     saved_track = st_data.get("track", "auto")
-    if gpu.get("kind") == "metal":
-        w_track = "iq3_xxs"
-        expected_bins = [repo_root / "qwen4_fast_metal"]
-    elif saved_track == "nvfp4" or (saved_track == "auto" and gpu.get("kind") == "cuda" and gpu.get("cc_major", 0) >= 12 and gpu.get("vram_total_mb", 0) >= 28000):
-        w_track = "nvfp4"
-        ext = ".exe" if os.name == "nt" else ""
-        expected_bins = [repo_root / f"qwen4_fast{ext}", repo_root / f"qwen4_fast_iq{ext}"]
-    elif saved_track == "ud_iq4_xs" or (saved_track == "auto" and gpu.get("kind") == "cuda" and gpu.get("vram_total_mb", 0) >= 22000):
-        w_track = "ud_iq4_xs"
-        ext = ".exe" if os.name == "nt" else ""
-        expected_bins = [repo_root / f"qwen4_fast_iq{ext}", repo_root / f"qwen4_fast{ext}"]
-    else:
-        w_track = "iq3_xxs"
-        ext = ".exe" if os.name == "nt" else ""
-        expected_bins = [repo_root / f"qwen4_fast_iq{ext}", repo_root / f"qwen4_fast{ext}"]
+    w_track = _resolve_iq_track(saved_track, gpu)
+    ext = ".exe" if os.name == "nt" else ""
+    expected_bins = [repo_root / f"qwen4_fast_iq{ext}"]
 
     # Verify cached weights via download_weights.py --resolve-only
     dl_script = repo_root / "tools" / "download_weights.py"
@@ -1773,8 +1782,6 @@ def cmd_doctor(repo_root: Path, argv: List[str]) -> None:
 
 def _platform_release_asset_name() -> Optional[str]:
     mach = platform.machine().lower()
-    if sys.platform == "darwin" and mach in ("arm64", "aarch64"):
-        return "qwen4_fast-macos-arm64.tar.gz"
     if os.name == "nt" and mach in ("amd64", "x86_64"):
         return "qwen4_fast-windows-x86_64.zip"
     if sys.platform.startswith("linux") and mach in ("x86_64", "amd64"):
@@ -1858,6 +1865,12 @@ def cmd_update(repo_root: Path, argv: List[str]) -> None:
     ap.add_argument("--check", action="store_true", help="Only check current vs latest GitHub Release version and exit")
     ap.add_argument("--force", action="store_true", help="Re-download and install even if recorded release tag matches")
     args = ap.parse_args(argv)
+
+    gpu = _detect_doctor_gpu()
+    cc = str(gpu.get("cc_raw") or "")
+    if gpu.get("kind") != "cuda" or cc not in IQ_RELEASE_CC or not gpu.get("iq_prebuilt_compatible"):
+        sys.exit("ERROR: No compatible IQ prebuilt for this GPU configuration "
+                 "(all detected GPUs must be sm_80/86/89/90). Existing engine and daemon are unchanged.")
 
     asset_name = _platform_release_asset_name()
     api_url = os.environ.get("QWEN4_RELEASE_API_URL") or f"https://api.github.com/repos/{RELEASE_REPO}/releases/latest"
@@ -1966,7 +1979,7 @@ def cmd_update(repo_root: Path, argv: List[str]) -> None:
             print(f"ERROR: Failed to extract {asset_name}: {e}", file=sys.stderr)
             sys.exit(1)
 
-        known_bins = {"qwen4_fast", "qwen4_fast_iq", "qwen4_fast_metal", "qwen4_fast.exe", "qwen4_fast_iq.exe"}
+        known_bins = {"qwen4_fast_iq", "qwen4_fast_iq.exe"}
         if not any(f.name in known_bins for f in extracted_files):
             print("ERROR: Archive did not contain any expected qwen4_fast engine binary.", file=sys.stderr)
             sys.exit(1)
@@ -1982,6 +1995,8 @@ def cmd_update(repo_root: Path, argv: List[str]) -> None:
         installed: List[Path] = []
         backed_up: List[Tuple[Path, Path]] = []
         for src_file in extracted_files:
+            if src_file.name in {"qwen4_fast", "qwen4_fast.exe", "qwen4_fast_metal"}:
+                continue
             dest = repo_root / src_file.name
             if dest.exists():
                 prev_bak = dest.with_name(dest.name + ".prev")
@@ -2001,7 +2016,7 @@ def cmd_update(repo_root: Path, argv: List[str]) -> None:
     print(f"  ✓ Updated to {latest_tag}:", flush=True)
     for p in installed:
         cap = ""
-        if p.name in {"qwen4_fast", "qwen4_fast_iq", "qwen4_fast_metal", "qwen4_fast.exe", "qwen4_fast_iq.exe"}:
+        if p.name in {"qwen4_fast_iq", "qwen4_fast_iq.exe"}:
             cap = " (GEN_S sampling ✓)" if _binary_supports_sampling(p) else " (greedy)"
         print(f"    - {p}{cap}", flush=True)
     if backed_up:
@@ -2098,7 +2113,7 @@ def main() -> None:
         ),
     )
     ap.add_argument("--models-dir", default=None, help="Path to models directory (auto-detects ~/.qwen4_fast/models or ./models)")
-    ap.add_argument("--track", choices=["auto", "nvfp4", "ud_iq4_xs", "iq3_xxs", "metal"], default="auto")
+    ap.add_argument("--track", choices=["auto", "ud_iq4_xs", "iq3_xxs"], default="auto")
     ap.add_argument("--fp6", action="store_true")
     ap.add_argument("--fp4", action="store_true")
     ap.add_argument("--host", default="127.0.0.1")
@@ -2136,6 +2151,9 @@ def main() -> None:
         _save_json(Path(args.collect_choices), choices)
         return
 
+    if sys.platform == "darwin":
+        sys.exit("Metal is disabled in this fork; use Linux or Windows CUDA IQ.")
+
     prev = _load_json(STATE_FILE)
     if args.apply_choices and Path(args.apply_choices).exists():
         choices = _load_json(Path(args.apply_choices))
@@ -2159,13 +2177,14 @@ def main() -> None:
         try:
             sys.path.insert(0, str(repo_root / "tools"))
             import download_weights as dw
-            t = args.track if args.track in ("nvfp4", "ud_iq4_xs", "iq3_xxs") else "iq3_xxs"
+            t = args.track if args.track in ("ud_iq4_xs", "iq3_xxs") else "iq3_xxs"
             p, _ = dw.resolve_models_dir(None, t, repo_root)
             models_dir = str(p)
         except Exception:
             models_dir = str(repo_root / "models")
 
-    track = args.track if args.track != "auto" else prev.get("track", "auto")
+    requested_track = args.track if args.track != "auto" else prev.get("track", "auto")
+    track = _resolve_iq_track(requested_track, _detect_doctor_gpu(), Path(models_dir))
     prec_flag = "--fp4" if args.fp4 else ("--fp6" if args.fp6 else prev.get("prec_flag", "--fp6"))
     project_dir = resolve_project_dir(project_raw, repo_root)
 
@@ -2184,7 +2203,7 @@ def main() -> None:
     install_qwen4_cli_shim(repo_root, sys.executable)
 
     if args.dry_run:
-        ctx_win = 262144 if track == "nvfp4" else (16384 if track == "metal" else 65536)
+        ctx_win = 65536
         base_url = f"http://127.0.0.1:{args.port}/v1"
         created = scaffold_project_files(project_dir, harness, base_url, ctx_win)
         print(f"[dry-run] harness={harness} project={project_dir} ctx={ctx_win} created={created}")

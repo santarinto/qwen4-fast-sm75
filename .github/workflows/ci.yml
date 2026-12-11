@@ -54,6 +54,9 @@ jobs:
         run: |
           python3 -m py_compile tools/*.py
 
+      - name: Test prebuilt GPU compatibility without GPU or network access
+        run: python3 tools/test_prebuilt_compat.py
+
       - name: Unit-test tools/download_weights.py & tools/serve.py helpers
         run: |
           python3 - <<'PY'
@@ -165,16 +168,3 @@ jobs:
 
           print("All download_weights.py & serve.py helper unit tests passed.")
           PY
-
-  build-macos-metal:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Build Apple Silicon Metal 3.1 engine (qwen4_fast_metal)
-        run: |
-          make -f Makefile.metal
-          test -x ./qwen4_fast_metal
-          file ./qwen4_fast_metal
-          file ./qwen4_fast_metal | grep -q "arm64"
-          ls -lh ./qwen4_fast_metal
