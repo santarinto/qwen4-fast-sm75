@@ -15,9 +15,9 @@ mkdir -p "${OUTPUT_DIR}"
   --cubin -Xptxas=-warn-spills tests/sm75_isa_probe.cu -o "${OUTPUT_DIR}/probe-sm75.cubin"
 "${NVCC_BIN}" -O3 -std=c++17 --use_fast_math -Icsrc "$@" -arch=sm_75 \
   --ptx tests/sm75_isa_probe.cu -o "${OUTPUT_DIR}/probe-sm75.ptx"
-# Exercise the CUDA host pass as well as device-only PTX/cubin compilation.
+# Compile and link the numerical test as part of the compile-only gate.
 "${NVCC_BIN}" -O3 -std=c++17 --use_fast_math -Icsrc "$@" -arch=sm_75 \
-  --compile tests/sm75_isa_probe.cu -o "${OUTPUT_DIR}/probe-sm75.o"
+  tests/sm75_isa_probe.cu tests/sm75_tile_probe_test.cu -o "${OUTPUT_DIR}/sm75-tile-test"
 "${CUOBJDUMP_BIN}" --dump-resource-usage "${OUTPUT_DIR}/probe-sm75.cubin" > "${OUTPUT_DIR}/probe-sm75.resources"
 "${CUOBJDUMP_BIN}" --dump-sass "${OUTPUT_DIR}/probe-sm75.cubin" > "${OUTPUT_DIR}/probe-sm75.sass"
 python3 - "${OUTPUT_DIR}" <<'PY'

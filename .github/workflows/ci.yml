@@ -54,6 +54,11 @@ jobs:
         run: |
           python3 -m py_compile tools/*.py
 
+      - name: Test the sm_75 tile oracle on CPU
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror tests/sm75_tile_reference_test.cpp -o "$RUNNER_TEMP/sm75-tile-reference-test"
+          "$RUNNER_TEMP/sm75-tile-reference-test"
+
       - name: Test prebuilt GPU compatibility without GPU or network access
         run: python3 tools/test_prebuilt_compat.py
 
