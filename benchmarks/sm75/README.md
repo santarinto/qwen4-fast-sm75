@@ -40,3 +40,7 @@ Review follow-up on source `0c0bf6a`:
   output IDs match the earlier build. A frontend including the production dump
   implementation measures 400 CPU work epochs with forced hybrid offload; its
   logits match the resident production executable byte-for-byte.
+- [Review checks and initial GSM8K-200 baseline](s1-review-0c0bf6a.json):
+  195/200 correct (97.5%), greedy, thinking off, max_new=512; one capped output.
+  Dataset/tokenizer/template hashes and all output IDs are recorded. This is a
+  measured initial baseline; Ampere/BF16 regression acceptance remains open.
