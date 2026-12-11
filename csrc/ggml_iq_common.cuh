@@ -9,6 +9,8 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cstdint>
+#include <cstddef>
+#include <cstring>
 #include "model_format_iq.hpp"
 #include "ggml_iq_tables.cuh"
 
@@ -139,6 +141,20 @@ __device__ __forceinline__ int get_int_b2(const void* x, int i32) {
 
 __device__ __forceinline__ int get_int_b4(const void* x, int i32) {
     return reinterpret_cast<const int*>(x)[i32];
+}
+
+// Both fields retain eight-byte alignment across packed rows when the tensor
+// starts aligned. Check the actual address too: views need not start on it.
+static_assert(offsetof(block_iq4_xs, qs) % 8 == 0 && sizeof(block_iq4_xs) % 8 == 0);
+static_assert(offsetof(block_iq1_m, scales) % 8 == 0 && sizeof(block_iq1_m) % 8 == 0);
+__device__ __forceinline__ uint2 load_iq_pair(const uint8_t* p) {
+    uint2 v;
+    if ((reinterpret_cast<uintptr_t>(p) & 7u) == 0) {
+        return __ldg(reinterpret_cast<const uint2*>(p));
+    } else {
+        memcpy(&v, p, sizeof(v));
+    }
+    return v;
 }
 
 __device__ __forceinline__ uint32_t unpack_ksigns(uint8_t v) {
@@ -317,8 +333,10 @@ __device__ __forceinline__ void dot256_sub8_iq4_xs(
     const float dw = __half2float(b->d) * (float)(ls - 32);
     int2 v[4];
     #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        v[j] = get_int_from_table_16(get_int_b4(b->qs, sub8 * 4 + j));
+    for (int pair = 0; pair < 2; ++pair) {
+        const uint2 qs = load_iq_pair(b->qs + 16 * sub8 + 8 * pair);
+        v[2 * pair] = get_int_from_table_16(qs.x);
+        v[2 * pair + 1] = get_int_from_table_16(qs.y);
     }
     #pragma unroll
     for (int t = 0; t < B_TOK; ++t) {
@@ -672,11 +690,12 @@ __device__ __forceinline__ void dot256_sub8_iq1_m(
         delta[l] = (qhl & 0x08) ? (-1.0f - IQ1M_DELTA) : (-1.0f + IQ1M_DELTA);
     }
 
-    const uint16_t* sc = reinterpret_cast<const uint16_t*>(b->scales);
+    const uint2 sc = load_iq_pair(b->scales);
     iq1m_scale_t scale;
-    scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) | ((sc[2] >> 4) & 0x0F00u) | (sc[3] & 0xF000u);
-    const float db = __half2float(scale.f16);
-    const int tmp = sc[sub8 >> 1] >> (6 * (sub8 & 1));
+    scale.u16 = ((sc.x >> 12) & 0xF) | ((sc.x >> 24) & 0xF0)
+              | ((sc.y >> 4) & 0xF00) | ((sc.y >> 16) & 0xF000);
+    const uint32_t pair = sub8 < 4 ? sc.x : sc.y;
+    const int tmp = pair >> (16 * ((sub8 >> 1) & 1) + 6 * (sub8 & 1));
     const float sc0 = db * (float)(2 * ((tmp >> 0) & 0x07) + 1);
     const float sc1 = db * (float)(2 * ((tmp >> 3) & 0x07) + 1);
 
