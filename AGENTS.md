@@ -4,6 +4,15 @@ This file gives coding agents (OpenCode, Claude Code, Codex, Antigravity, etc.) 
 
 ---
 
+## 0. Fork workflow (mandatory)
+
+- Never commit directly to `main`. Each task gets its own branch from freshly fetched `origin/main`, for example `q4sm-<number>-<short-name>`.
+- Commit and push that branch, then open its PR through `gh` **only in this fork**: `gh pr create --repo santarinto/qwen4-fast-sm75 --base main --head <branch>`.
+- **NEVER open a PR in `chenwainuo/qwen4_fast`.** Keep upstream sources for reference and future merges.
+- Agents do not merge PRs. Ilya merges after review.
+- Every PR description includes the task code, the changes, and how they were verified. Never publish secrets, LAN addresses, or personal paths.
+- This fork builds/tests the CUDA IQ engine only. Metal and Blackwell sources remain as references; their builds and tests are disabled in our workflows and installers. Preserve the existing sm_80/sm_86/sm_89 paths when adding sm_75.
+
 ## 1. Repository Architecture Map
 
 `qwen4_fast` contains **three independent native C++17 inference engines** plus a lightweight zero-PyTorch Python CLI/server layer and a React/Vite benchmark site:
@@ -25,21 +34,20 @@ This file gives coding agents (OpenCode, Claude Code, Codex, Antigravity, etc.) 
 ## 2. Build Commands
 
 ```bash
-# 1. Blackwell sm_120a engine (CUDA 12.8+):
+# 1. Upstream reference only: Blackwell sm_120a (disabled in this fork):
 nvcc -O3 -std=c++17 --use_fast_math -Icsrc \
   -gencode=arch=compute_120a,code=sm_120a \
   -Xcompiler -fopenmp csrc/engine.cu -o qwen4_fast -lcudart -lcublasLt
 
-# 2. Multi-arch GGUF/IQ engine (sm_80..120 fatbin, or target your local sm_XX):
+# 2. Fork release IQ engine (sm_80/86/89/90 fatbin):
 nvcc -O3 -std=c++17 --use_fast_math -Icsrc \
   -gencode arch=compute_80,code=sm_80 \
   -gencode arch=compute_86,code=sm_86 \
   -gencode arch=compute_89,code=sm_89 \
   -gencode arch=compute_90,code=sm_90 \
-  -gencode arch=compute_120,code=sm_120 \
   csrc/engine_iq.cu -lcublas -o qwen4_fast_iq
 
-# 3. Apple Silicon Metal 3.1 engine (macOS arm64):
+# 3. Upstream reference only: Metal (disabled in this fork):
 make -f Makefile.metal
 
 # 4. Installer & Python CI checks (mirrors .github/workflows/ci.yml):
@@ -60,7 +68,7 @@ cd web && npm ci && npm run build
    - Never trade away model quality silently. Any quantization, kernel math, or attention change must be checked against `tools/eval_accuracy.py` (HumanEval-164 / GSM8K-200) or `tools/eval_kld.py` (Dual-Track KLD vs BF16).
    - Never report estimated, extrapolated, or stale `tok/s` / accuracy numbers in docs or commit messages — cite only directly measured runs with saved logs in `benchmarks/`.
 3. **Zero Register Spills & Memory Ceilings:**
-   - On CUDA hot kernels (`engine.cu`, `engine_iq.cu`), inspect `cuobjdump --dump-resource-usage` and keep `STACK: 0` (zero local-memory spills) on `sm_86`, `sm_89`, and `sm_120a`.
+   - On active CUDA IQ hot kernels (`engine_iq.cu`), inspect `cuobjdump --dump-resource-usage` and keep `STACK: 0` (zero local-memory spills) on the fork targets `sm_80/86/89/90`, plus `sm_75` when validating its port. Blackwell and Metal builds are excluded from fork verification; retained upstream reference commands do not introduce a Blackwell verification gate.
    - On `qwen4_fast_metal` (16 GB Macs), never allocate wired `MTLBuffer`s past `recommendedMaxWorkingSetSize` headroom (Wave 13 safe ceiling `~9.76 GiB`); always verify zero macOS swap thrashing.
 4. **Decoupling & Zero Heavy Runtime Dependencies:**
    - Keep `csrc/engine.cu` (Blackwell) and `csrc/engine_iq.cu` (multi-arch) cleanly isolated unless explicitly updating shared headers like `csrc/sampling.cuh`.
@@ -70,7 +78,7 @@ cd web && npm ci && npm run build
    - Keep `tools/serve.py` bound to `127.0.0.1` by default, and always enforce Bearer / `x-api-key` auth on off-localhost (`0.0.0.0`) requests.
 6. **Windows / MSVC Portability & CI Discipline:**
    - Watch for MSVC CUDA quirks in `csrc/engine.cu` and `csrc/engine_iq.cu` (e.g., nested-lambda `constexpr` captures and POSIX-only headers `#ifdef _WIN32`).
-   - `.github/workflows/ci.yml` gates pushes/PRs with shell (`bash -n`), PowerShell AST parsing, Python compile/unit tests, and `macos-15` Metal builds; `.github/workflows/build-release.yml` builds Linux (`sm_80..120a`), Windows (`sm_80..120a`), and macOS (`arm64`) release archives with `SHA256SUMS.txt` and `release-manifest.json`.
+   - `.github/workflows/ci.yml` gates pushes/PRs with shell (`bash -n`), PowerShell AST parsing, and Python compile/unit tests. `.github/workflows/build-release.yml` builds only Linux/Windows IQ archives (`sm_80/86/89/90`) with `SHA256SUMS.txt` and `release-manifest.json`; Metal and Blackwell builds/tests are disabled. The reference build commands above describe retained upstream sources.
 
 ## 4. Работа с трекером MCP `t`
 
