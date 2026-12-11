@@ -464,7 +464,7 @@ __global__ void __launch_bounds__(128) k_ggml_mmvq_32_k2048_sx(
         for (int t = 0; t < B_TOK; ++t) acc[t] = 0.0f;
         #pragma unroll
         for (int kbx = sb0; kbx < 8; kbx += 4) {
-            dot256_sub8_typed<GTYPE, B_TOK>(rp, kbx, sub8, &sX[0][0], 64, acc);
+            dot256_sub8_typed<GTYPE, B_TOK, true>(rp, kbx, sub8, &sX[0][0], 64, acc);
         }
         #pragma unroll
         for (int t = 0; t < B_TOK; ++t) acc[t] = warp_reduce_sum(acc[t]);
@@ -510,7 +510,7 @@ __global__ void __launch_bounds__(128) k_ggml_mmvq_32(
     for (int t = 0; t < B_TOK; ++t) acc[t] = 0.0f;
 
     for (int kbx = sb0; kbx < n_sb; kbx += 4) {
-        dot256_sub8_typed<GTYPE, B_TOK>(rp, kbx, sub8, X_q8, x_stride_blk, acc);
+        dot256_sub8_typed<GTYPE, B_TOK, true>(rp, kbx, sub8, X_q8, x_stride_blk, acc);
     }
 
     #pragma unroll
@@ -553,7 +553,7 @@ __global__ void __launch_bounds__(128) k_ggml_mmvq_subwarp(
     float acc[B_TOK];
     #pragma unroll
     for (int t = 0; t < B_TOK; ++t) acc[t] = 0.0f;
-    dot256_sub8_typed<GTYPE, B_TOK>(rp, kbx, sub8, X_q8, x_stride_blk, acc);
+    dot256_sub8_typed<GTYPE, B_TOK, true>(rp, kbx, sub8, X_q8, x_stride_blk, acc);
 
     #pragma unroll
     for (int t = 0; t < B_TOK; ++t) {
@@ -600,7 +600,7 @@ __global__ void __launch_bounds__(256) k_ggml_mmvq_1row_256(
     for (int t = 0; t < B_TOK; ++t) acc[t] = 0.0f;
 
     for (int kbx = sb0; kbx < n_sb; kbx += 32) {
-        dot256_sub8_typed<GTYPE, B_TOK>(rp, kbx, sub8, X_q8, x_stride_blk, acc);
+        dot256_sub8_typed<GTYPE, B_TOK, true>(rp, kbx, sub8, X_q8, x_stride_blk, acc);
     }
 
     __shared__ float smem[8][B_TOK];
@@ -1072,7 +1072,7 @@ __global__ void __launch_bounds__(128) k_moe_down_t1(
     int kbx  = lane >> 3; // 0 or 1
 
     float acc[1] = {0.0f};
-    dot256_sub8_typed<DN_TYPE, 1>(dp, kbx, sub8, inter_q8 + k * 16, 16, acc);
+    dot256_sub8_typed<DN_TYPE, 1, true>(dp, kbx, sub8, inter_q8 + k * 16, 16, acc);
     float s = acc[0];
     s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
     s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
