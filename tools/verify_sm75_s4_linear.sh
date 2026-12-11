@@ -64,3 +64,21 @@ diff -u "$scratch/sampled" <(rows "$scratch/s1" DFLASH2)
 compute-sanitizer --tool memcheck --padding 32 --error-exitcode 3 --log-file "$scratch/memcheck" \
     "$engine" "${args[@]}" "${df[@]}" --ids-file "$scratch/ids" > "$scratch/checked"
 grep -F 'ERROR SUMMARY: 0 errors' "$scratch/memcheck"
+# A clean ERROR SUMMARY alone is not enough: the sanitizer run must also
+# reproduce the oracle tokens and the plain graphed run's acceptance
+# statistics on every prompt (padding/timing must not change results).
+rows "$scratch/checked" DFLASH2 > "$scratch/checked_ids"
+diff -u "$scratch/expected" "$scratch/checked_ids"
+python3 - "$scratch/df" "$scratch/checked" <<'PYMEMCHECK'
+import re, sys
+from pathlib import Path
+
+def accepts(path):
+    text = Path(path).read_text()
+    return [float(x) for x in re.findall(r'avg_accept=([\d.]+)', text)]
+
+want, got = accepts(sys.argv[1]), accepts(sys.argv[2])
+if not want or want != got:
+    sys.exit(f"Memcheck avg_accept drift: plain={want} memcheck={got}")
+PYMEMCHECK
+echo "memcheck: 0 greedy token mismatches, avg_accept matches plain graphed run"

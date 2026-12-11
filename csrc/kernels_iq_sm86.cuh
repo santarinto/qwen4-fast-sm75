@@ -3261,6 +3261,9 @@ __global__ void __launch_bounds__(256) k_ple_gate_streams_iq(
     }
     reinterpret_cast<uint4*>(gated_val + (size_t)b * HC_DIM + s * HIDDEN_SIZE)[tid] = gv_out;
 
+    // sm[0] still holds gate_s, which warps that finished the gf loop early
+    // have not necessarily read yet; barrier before reusing sm for phase B.
+    __syncthreads();
     sq = warp_reduce_sum(sq);
     if ((tid & 31) == 0) sm[tid >> 5] = sq;
     __syncthreads();
