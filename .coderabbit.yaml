@@ -1,0 +1,106 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+tone_instructions: >-
+  Be concise and factual. Prioritize actionable correctness, compatibility,
+  security, and verification findings. Avoid praise, jokes, poems, and stylistic nitpicks.
+reviews:
+  profile: chill
+  high_level_summary: false
+  review_status: true
+  review_info: true
+  fail_commit_status: true
+  poem: false
+  in_progress_fortune: false
+  sequence_diagrams: false
+  estimate_code_review_effort: false
+  related_issues: false
+  related_prs: false
+  auto_review:
+    enabled: true
+    auto_incremental_review: true
+    drafts: true
+    base_branches:
+      - '^main$'
+  path_filters:
+    - '!benchmarks/**/*.json'
+    - '!benchmarks/**/*.jsonl'
+    - '!benchmarks/**/*.txt'
+    - '!**/*.log'
+    - '!**/*.log.*'
+    - '!web/src/data/benchmarks.json'
+    - '!web/public/demos/**'
+    - '!profiles/*.bin'
+    # Imported GGML codebooks and generated copies; keep quantization logic reviewed.
+    - '!csrc/ggml_iq_tables.cuh'
+    - '!csrc/ggml_iq_tables_host.hpp'
+    - '!csrc/metal/ggml_iq_tables_metal.h'
+    - '!csrc/metal/shaders_embedded.hpp'
+    - '!reference/**'
+    - '!**/vendor/**'
+    - '!**/third_party/**'
+    - '!**/third-party/**'
+    - '!**/node_modules/**'
+    - '!web/dist/**'
+  path_instructions:
+    - path: 'csrc/**'
+      instructions: >-
+        Follow AGENTS.md. Add Turing sm_75 support alongside the existing
+        Ampere-and-later IQ paths; preserve sm_80/sm_86/sm_89/sm_90 behavior.
+        Check MMA lane layouts, BF16 storage versus supported arithmetic,
+        register pressure, spills, and local memory; require zero STACK/LOCAL
+        on active fork-target hot kernels with actual resource evidence.
+        Keep the Blackwell engine and Metal sources as references: their
+        builds/tests are disabled in this fork, but their files must not be deleted.
+        Engine changes still require Gate A and Gate B; compilation or sm_75
+        repeatability is not a substitute for speculative parity or numerical quality.
+    - path: '.github/workflows/**'
+      instructions: >-
+        Follow AGENTS.md and the explicitly requested task scope. Preserve the
+        CUDA IQ fork targets and Ampere support when adding sm_75 or adjusting
+        verification frequency. Keep Metal and Blackwell builds/tests disabled
+        without deleting retained source files. Preserve shell, PowerShell,
+        Python, ISA, and resource checks applicable to the changed paths.
+  pre_merge_checks:
+    title:
+      mode: error
+      requirements: >-
+        Use English, include the Q4SM task code, and describe the concrete change.
+    description:
+      mode: error
+    custom_checks:
+      - name: Public repository privacy
+        mode: error
+        uses_linked_issues: false
+        instructions: >-
+          Inspect the PR diff, changed-file names, and description. Fail if they
+          expose private LAN addresses, actual test-stand hostnames, user-specific
+          absolute paths, credentials, API/authentication tokens, or secrets.
+          Fail if files under .q4sm-local/ are added or their private instructions,
+          scripts, access details, or raw logs are copied into public files or the
+          description. A generic mention of an excluded local instruction file is
+          allowed; it must not include that file's contents or access details.
+          Generic path placeholders and model token IDs/counts are not credentials.
+          Pass only when none of these disclosures is present. If a violation is
+          found, identify its location and category without repeating the secret.
+  finishing_touches:
+    # Explicitly off, including the retired docstring-generation setting.
+    docstrings:
+      enabled: false
+    unit_tests:
+      enabled: false
+    simplify:
+      enabled: false
+    autofix:
+      enabled: false
+    fix_ci:
+      enabled: false
+    resolve_merge_conflict:
+      enabled: false
+chat:
+  auto_reply: true
+  art: false
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - AGENTS.md
