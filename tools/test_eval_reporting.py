@@ -101,7 +101,7 @@ class KldTests(unittest.TestCase):
         path.write_bytes(struct.pack("<4s3I", b"Q4LG", *arr.shape, 16) + arr.tobytes())
         return path
 
-    def test_without_and_with_ampere(self):
+    def test_without_ampere(self):
         ids = self.root / "corpus.ids"
         ids.write_text("0,1\n1,0\n")
         kld.cmd_record_dump(argparse.Namespace(dump=self.turing, meta=self.meta, ids=ids,
@@ -113,10 +113,34 @@ class KldTests(unittest.TestCase):
         self.assertEqual(report["provenance"]["reference"]["status"], "missing")
         self.assertAlmostEqual(report["combined"]["quants"][0]["mean_kld"], 0.76159, places=5)
         self.assertEqual(report["tracks"]["wikitext2_raw"]["quants"][0]["mean_kld"], 0)
-        self.args.cand.append(f"ampere={self.turing}")
-        report = kld.cmd_compare(self.args)
-        self.assertEqual(report["ampere_comparison"]["status"], "compared")
-        self.assertEqual(report["ampere_comparison"]["tracks"]["combined_masked"]["quants"][0]["mean_kld"], 0)
+
+    def test_ampere_input_compatibility(self):
+        ampere = self.dump("ampere", [[2, 0], [0, 0], [2, 0], [0, 0]])
+        self.args.cand.append(f"ampere={ampere}")
+        hashes = {"model_sha256": "a" * 64, "ple_sha256": "b" * 64}
+        kld._write_dump_provenance(self.turing, self.meta, hashes)
+        kld._write_dump_provenance(ampere, self.meta, hashes)
+
+        comparison = kld.cmd_compare(self.args)["ampere_comparison"]
+        self.assertEqual(comparison["status"], "compared")
+        self.assertEqual(comparison["tracks"]["combined_masked"]["quants"][0]["mean_kld"], 0)
+
+        for label, dump in (("ampere", ampere), ("turing", self.turing)):
+            for key in hashes:
+                with self.subTest(candidate=label, missing=key):
+                    incomplete = {**hashes, key: None} if label == "ampere" else {
+                        name: value for name, value in hashes.items() if name != key
+                    }
+                    kld._write_dump_provenance(dump, self.meta, incomplete)
+                    comparison = kld.cmd_compare(self.args)["ampere_comparison"]
+                    self.assertEqual(comparison["status"], "inconclusive")
+                    self.assertEqual(comparison["missing_hashes"], [f"{label}.{key}"])
+                    self.assertIn("combined_masked", comparison["tracks"])
+                    kld._write_dump_provenance(dump, self.meta, hashes)
+
+        kld._write_dump_provenance(ampere, self.meta, {**hashes, "model_sha256": "c" * 64})
+        with self.assertRaisesRegex(ValueError, "different inputs: model_sha256"):
+            kld.cmd_compare(self.args)
 
     def test_rejects_corrupt_or_foreign_dumps(self):
         self.turing.write_bytes(self.turing.read_bytes() + b"x")

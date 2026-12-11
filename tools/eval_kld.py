@@ -419,12 +419,20 @@ def cmd_compare(args):
     bf16 = evaluate(ref_mm, list(cand_mms.items()), tracks)
     ampere = {"status": "pending", "reason": "Supply both ampere= and turing= candidates"}
     if {"ampere", "turing"} <= cand_mms.keys():
+        missing = []
         for key in ("model_sha256", "ple_sha256"):
             a, t = (candidate_provenance[label].get(key) for label in ("ampere", "turing"))
             if a and t and a != t:
                 raise ValueError(f"Ampere and Turing use different inputs: {key}")
-        ampere = {"status": "compared", "direction": "KL(Ampere || Turing)",
+            for label, digest in (("ampere", a), ("turing", t)):
+                if not digest:
+                    missing.append(f"{label}.{key}")
+        ampere = {"status": "inconclusive" if missing else "compared",
+                  "direction": "KL(Ampere || Turing)",
                   "tracks": evaluate(cand_mms["ampere"], [("turing", cand_mms["turing"])], tracks)}
+        if missing:
+            ampere["reason"] = "Missing model or PLE hashes"
+            ampere["missing_hashes"] = missing
 
     combined = bf16.pop("combined_masked")
     results = {
