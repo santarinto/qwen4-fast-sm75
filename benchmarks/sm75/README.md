@@ -33,3 +33,10 @@ Measured single-GPU S1 runs (source `4553ca0`):
 These are bring-up checks. They do not establish speculative Gate A,
 KLD/accuracy Gate B, sampling distribution equivalence or long-context quality.
 The rough decode rate includes token streaming and host synchronization.
+
+Review follow-up on source `0c0bf6a`:
+
+- [S1 retest and hybrid-dump regression](s1-hybrid-dump-0c0bf6a.json): all 480
+  output IDs match the earlier build. A frontend including the production dump
+  implementation measures 400 CPU work epochs with forced hybrid offload; its
+  logits match the resident production executable byte-for-byte.
