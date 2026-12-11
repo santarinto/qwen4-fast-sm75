@@ -41,6 +41,12 @@ kernels directly:
   attention over a top-k group containing that token must reproduce the
   host-computed score/weights. Any int32 truncation of the address breaks
   both checks.
+- The same far row is also read through `k_qsa_gqa8_f16tc_iq<0>` with
+  `n_splits=16` (the configuration the engine launches on sm_75), with the
+  target group placed in split 3 and the tail item in split 15 — not split
+  0 — and the per-split partials combined on the host exactly like
+  stage-2. This covers the production GQA kernel's split addressing, not
+  just the sm86 split-KV kernel.
 
 Build and run (one reserved sm_75 GPU):
 

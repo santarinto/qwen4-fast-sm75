@@ -8,6 +8,7 @@
 // byte offset ~4.5 GB (> 2 GiB), so any int32 truncation in the addressing
 // arithmetic reads/writes the wrong row and fails the checks below.
 #include "kernels_iq_sm86.cuh"
+#include "kernels_iq_w4.cuh"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -231,6 +232,112 @@ static void test_long_offset() {
     expect_near(hm, 0.0625, 1e-6, "long.splitkv part_m", 0);
     expect_near(hl, 2.0, 1e-5, "long.splitkv part_l", 0);
     std::printf("sm75_kv64_test: long-offset split-KV read PASS\n");
+
+    // --- production GQA-8 FP16-TC path (n_splits=16, as on sm_75) ---
+    // Same far row, same top-k shape, but through k_qsa_gqa8_f16tc_iq<0>.
+    // 100 valid zero groups come first, so the POS group item (index 400)
+    // lands in split 400/129 = 3 and the tail item (2048) in split 15:
+    // split-boundary addressing is exercised away from split 0.
+    {
+        std::vector<__nv_bfloat16> krow(256), vrow(256);
+        for (int d = 0; d < 256; ++d) {
+            krow[d] = bf(((d % 9) - 4) * 0.11f);
+            vrow[d] = bf(((d % 13) - 6) * 0.29f);
+        }
+        for (int kh = 0; kh < 2; ++kh) {
+            xcopy_h2d(dK + (size_t)POS * 512 + (size_t)kh * 256, krow.data(),
+                      256 * sizeof(__nv_bfloat16));
+            xcopy_h2d(dV + (size_t)POS * 512 + (size_t)kh * 256, vrow.data(),
+                      256 * sizeof(__nv_bfloat16));
+        }
+        std::vector<__nv_bfloat16> hQ8(16 * 256);
+        for (int qh = 0; qh < 16; ++qh)
+            for (int d = 0; d < 256; ++d)
+                hQ8[qh * 256 + d] = bf(((d + qh * 3) % 7 - 3) * 0.19f);
+        __nv_bfloat16* dQ8 = (__nv_bfloat16*)xalloc(hQ8.size() * sizeof(__nv_bfloat16));
+        xcopy_h2d(dQ8, hQ8.data(), hQ8.size() * sizeof(__nv_bfloat16));
+
+        std::vector<int> hTop8(512, -1);
+        for (int i = 0; i < 100; ++i) hTop8[i] = 0; // zero rows, tokens 0..399
+        hTop8[100] = POS / 4;
+        int* dTop8 = (int*)xalloc(512 * sizeof(int));
+        xcopy_h2d(dTop8, hTop8.data(), 512 * sizeof(int));
+
+        constexpr int NS = 16;
+        float* dO8 = (float*)xalloc((size_t)16 * NS * 256 * sizeof(float));
+        float* dM8 = (float*)xalloc((size_t)16 * NS * sizeof(float));
+        float* dL8 = (float*)xalloc((size_t)16 * NS * sizeof(float));
+        k_qsa_gqa8_f16tc_iq<0><<<dim3(1, 2, NS), 128>>>(
+            dQ8, dK, dV, nullptr, nullptr, dTop8, dO8, dM8, dL8, nullptr, POS, NS, nullptr);
+        check(cudaDeviceSynchronize(), "gqa8 long-offset");
+
+        std::vector<float> pO((size_t)16 * NS * 256), pM((size_t)16 * NS), pL((size_t)16 * NS);
+        xcopy_d2h(pO.data(), dO8, pO.size() * sizeof(float));
+        xcopy_d2h(pM.data(), dM8, pM.size() * sizeof(float));
+        xcopy_d2h(pL.data(), dL8, pL.size() * sizeof(float));
+
+        // Processed items in kernel order (group items, then the tail item).
+        const int valid_len = POS + 1;
+        std::vector<int> items;
+        for (int i = 0; i < 2048; ++i) {
+            int g = hTop8[i >> 2];
+            if (g < 0) continue;
+            int p = g * 4 + (i & 3);
+            if (p >= 0 && p < valid_len) items.push_back(p);
+        }
+        items.push_back(valid_len & ~3); // tail item 2048 -> POS
+        auto qeff = [&](int qh, int d) {
+            return (double)__half2float(__float2half(bf(hQ8[qh * 256 + d]) * 0.0625f));
+        };
+        auto keff = [&](int pos, int d) {
+            return pos == POS ? (double)__half2float(__float2half(bf(krow[d]))) : 0.0;
+        };
+        auto veff = [&](int pos, int d) {
+            return pos == POS ? (double)__half2float(__float2half(bf(vrow[d]))) : 0.0;
+        };
+
+        for (int qh = 0; qh < 16; ++qh) {
+            const int kh = qh >> 3;
+            (void)kh;
+            std::vector<double> scores(items.size());
+            double m = -1e300;
+            for (size_t i = 0; i < items.size(); ++i) {
+                double s = 0.0;
+                for (int d = 0; d < 256; ++d) s += qeff(qh, d) * keff(items[i], d);
+                scores[i] = s;
+                m = std::fmax(m, s);
+            }
+            std::vector<double> ref(256, 0.0);
+            double lse = 0.0;
+            for (size_t i = 0; i < items.size(); ++i) {
+                double w = std::exp(scores[i] - m);
+                lse += w;
+                for (int d = 0; d < 256; ++d) ref[d] += w * veff(items[i], d);
+            }
+            // Combine splits exactly like k_qsa_splitkv_stage2_gate_q8.
+            double mm = -1e30f;
+            for (int sp = 0; sp < NS; ++sp) mm = std::fmax(mm, (double)pM[qh * NS + sp]);
+            double ltot = 0.0;
+            std::vector<double> got(256, 0.0);
+            for (int sp = 0; sp < NS; ++sp) {
+                double lp = (double)pL[qh * NS + sp];
+                if (!(lp > 0.0)) continue;
+                double w = std::exp((double)pM[qh * NS + sp] - mm);
+                ltot += lp * w;
+                for (int d = 0; d < 256; ++d)
+                    got[d] += (double)pO[((size_t)qh * NS + sp) * 256 + d] * w;
+            }
+            if (!(ltot > 0.0)) {
+                std::fprintf(stderr, "FAIL long.gqa8 head %d: zero total weight\n", qh);
+                std::exit(1);
+            }
+            for (int d = 0; d < 256; ++d)
+                expect_near(got[d] / ltot, ref[d] / lse, 0.02, "long.gqa8 combined", qh * 256 + d);
+        }
+        std::printf("sm75_kv64_test: long-offset GQA-8 (n_splits=16) read PASS\n");
+
+        xfree(dQ8); xfree(dTop8); xfree(dO8); xfree(dM8); xfree(dL8);
+    }
 
     xfree(dK); xfree(dV); xfree(d_qraw); xfree(d_kraw); xfree(d_vraw);
     xfree(d_idxqk); xfree(d_tail); xfree(d_qout); xfree(d_gate);
