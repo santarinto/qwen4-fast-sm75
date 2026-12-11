@@ -4,11 +4,13 @@ A fork of [chenwainuo/qwen4_fast](https://github.com/chenwainuo/qwen4_fast), lic
 
 The goal of this fork is to explore and implement a port of the inference engine to **NVIDIA Turing, compute capability sm_75**: GeForce RTX 20xx, Quadro RTX, and TITAN RTX GPUs. Multi-GPU support is a longer-term goal.
 
-> **Work in progress: S0 adds compile-only sm_75 ISA support. Turing inference remains disabled until S1 and stand-side validation.**
+> **Preliminary S1: first end-to-end decode on a single Quadro RTX 6000 (sm_75).**
 >
-> There is no validated Turing inference build, performance claim, or multi-GPU implementation in this fork. The upstream installers and prebuilt binaries do not provide sm_75 support.
+> `nospec`, B=1, BF16 KV, temp=0: **104.2 tok/s**, 10-token prompt / 32 output tokens, SHA `4553ca0`. See the [first measured run](benchmarks/sm75/s1-first-decode-4553ca0.json). Correctness/repeatability and the 2051 boundary are still being verified; long-context speed has not been measured yet.
+>
+> This is a preliminary source-build result, not a release qualification. The upstream installers and prebuilt binaries do not provide sm_75 support; multi-GPU inference is not implemented.
 
-All benchmark figures in the linked documentation and the inherited web dashboard are **upstream results**, not measurements of this fork. NVIDIA results were obtained on **Ampere or newer architectures**; separate Apple Silicon results use Metal. **None of these results has been verified on Turing.** They must not be used as sm_75 performance or compatibility claims.
+Apart from the explicitly linked Turing measurements above, benchmark figures in the inherited documentation and web dashboard are **upstream results**. NVIDIA results were obtained on **Ampere or newer architectures**; separate Apple Silicon results use Metal. Those upstream results have not been verified on Turing and must not be used as sm_75 performance or compatibility claims.
 
 The original upstream README, including its feature descriptions, benchmark tables, and setup instructions, is preserved in [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md). Promotional media has been removed and relative links adjusted. Those setup instructions describe supported upstream hardware, not the unfinished Turing port.
 

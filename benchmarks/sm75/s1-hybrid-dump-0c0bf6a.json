@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "source_sha": "0c0bf6a7d37e3e75d8ae1fb5ddc188fd60483fbb",
+  "engine_sha256": "2809bbf68db8ea0867b5bb88e3b47b9d883a4c11401ab9a00f3adb379dfe9e9c",
+  "parameters": {
+    "mode": "nospec",
+    "gpu_count": 1,
+    "kv": "bf16",
+    "max_seq": 4096,
+    "temperature": 0,
+    "seed": 42
+  },
+  "status": "pass",
+  "model_sha256": "6e264dfdf96fd8486e46be767340aece189225e4cbec0c2c1e214ecc32d44215",
+  "ple_sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+  "s1_retest": {
+    "requests": 15,
+    "output_ids": 480,
+    "repeat_comparisons": 320,
+    "mismatches": 0,
+    "compared_to_source_sha": "4553ca0f9b922a90d63b73760b4cf8d81c7df7d6",
+    "cross_build_compared_ids": 480,
+    "pass": true
+  },
+  "hybrid_dump": {
+    "pass": true,
+    "force_vram_mib": 8192,
+    "gpu_cold_pct": 0,
+    "uva_cold_min": 1,
+    "cpu_threads": 4,
+    "cpu_work_epochs_during_dump": 400,
+    "resident_experts": 4928,
+    "total_experts": 10240,
+    "probe_sha256": "c7e0f49cb07a9eccce57c476c058f594d14f16cea4df787f8b7e3c92432ba079",
+    "resident": {
+      "rows": 10,
+      "vocabulary": 248320,
+      "finite_values": 2483200,
+      "last_argmax": 248068,
+      "sha256": "4c8e3cb02279a3dca7c69a40576663d0687320d1a4584e11bb65d51fb2ee0ded"
+    },
+    "hybrid": {
+      "rows": 10,
+      "vocabulary": 248320,
+      "finite_values": 2483200,
+      "last_argmax": 248068,
+      "sha256": "4c8e3cb02279a3dca7c69a40576663d0687320d1a4584e11bb65d51fb2ee0ded"
+    },
+    "frontend": "Instrumented frontend including the production engine_iq.cu implementation; CPU work epochs measured around dump_logits"
+  },
+  "limitations": [
+    "Gate A and cross-architecture/BF16 regression acceptance are not established"
+  ],
+  "scope": "S1 retest and targeted hybrid-dump regression only"
+}

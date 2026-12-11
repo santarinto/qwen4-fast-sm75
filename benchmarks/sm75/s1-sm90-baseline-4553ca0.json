@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "architecture": "sm_90",
+  "compiler": "CUDA 12.8 V12.8.93",
+  "flags": [
+    "-O3",
+    "-std=c++17",
+    "--use_fast_math",
+    "-arch=sm_90",
+    "--cubin",
+    "-Xptxas=-warn-spills"
+  ],
+  "baseline_source_sha": "c38a133bacc58fab830acd4170f9078f77bc52bb",
+  "source_sha": "4553ca0f9b922a90d63b73760b4cf8d81c7df7d6",
+  "functions": 686,
+  "all_resources_identical_to_baseline": true,
+  "nonzero_stack_local": [
+    {
+      "function": "_ZN4q4iq21k_moe_down_s8tc_pf_wlILi16EEEvPKPKhPKiS6_S6_S6_S6_S6_PKfPKNS_10block_q8_1EPfmm",
+      "registers": 48,
+      "stack_bytes": 8,
+      "local_bytes": 0
+    },
+    {
+      "function": "_ZN4q4iq21k_moe_down_s8tc_pf_wlILi18EEEvPKPKhPKiS6_S6_S6_S6_S6_PKfPKNS_10block_q8_1EPfmm",
+      "registers": 48,
+      "stack_bytes": 16,
+      "local_bytes": 0
+    },
+    {
+      "function": "_ZN4q4iq21k_moe_down_s8tc_pf_wlILi21EEEvPKPKhPKiS6_S6_S6_S6_S6_PKfPKNS_10block_q8_1EPfmm",
+      "registers": 48,
+      "stack_bytes": 8,
+      "local_bytes": 0
+    },
+    {
+      "function": "_ZN4q4iq24k_moe_gu_silu_s8tc_pf_wlILi23EEEvPKPKhPKiS6_S6_S6_S6_PKNS_10block_q8_1EPS7_mm",
+      "registers": 64,
+      "stack_bytes": 8,
+      "local_bytes": 0
+    },
+    {
+      "function": "_ZN4q4iq23k_ggml_mmvq_32_k2048_sxILi29ELi8ELi4ELb1EEEvPKhPKNS_10block_q8_1EPvimi",
+      "registers": 56,
+      "stack_bytes": 8,
+      "local_bytes": 0
+    }
+  ],
+  "resource_gate": "fail: five existing templates spill in main and S1; not a new S1 regression"
+}

@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "source_sha": "b2323a0f33cff59f63aeba01f0cb5a8df638813a",
+  "workflow": "https://github.com/santarinto/qwen4-fast-sm75/actions/runs/48685106793",
+  "compile_matrix": "pass: sm_75/80/86/89",
+  "lint_and_test": "pass",
+  "resources": [
+    {
+      "architecture": "sm_75",
+      "functions": 686,
+      "nonzero_stack_local": 0
+    },
+    {
+      "architecture": "sm_80",
+      "functions": 686,
+      "nonzero_stack_local": 0
+    },
+    {
+      "architecture": "sm_86",
+      "functions": 686,
+      "nonzero_stack_local": 0
+    },
+    {
+      "architecture": "sm_89",
+      "functions": 686,
+      "nonzero_stack_local": 0
+    }
+  ]
+}
