@@ -1,11 +1,13 @@
 // Run on a single visible Turing GPU. Stdout is a JSON result; diagnostics go to stderr.
 #include <cuda_runtime.h>
 
-#include "sm75_tile_reference.hpp"
+#include "kernels_iq_sm86.cuh"
+#include "sm75_quant_reference.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
+#include <vector>
 
 extern "C" __global__ void probe_sm75_int8_k16(const uint32_t*, int*);
 extern "C" __global__ void probe_sm75_int8_k32(const uint32_t*, int*);
@@ -199,6 +201,8 @@ Result check_bf16() {
     return result;
 }
 
+#include "sm75_quant_probe.cuh"
+
 }  // namespace
 
 int main() {
@@ -212,11 +216,14 @@ int main() {
     const Result results[] = {
         check_tile<int8_t, 16>("int8_k16"), check_tile<int8_t, 32>("int8_k32"),
         check_tile<uint16_t, 16>("fp16_k16"), check_bf16(),
+        check_quant<q4iq::GGML_TYPE_IQ3_S>("iq3_s_raw_and_repacked", 16, 9, 0),
+        check_quant<q4iq::GGML_TYPE_IQ4_NL>("iq4_nl_raw", 17, 5, 0),
+        check_quant<q4iq::GGML_TYPE_Q4_0>("q4_0_corrected_tail", 19, 9, 0),
     };
     bool pass = true;
     for (const auto& result : results) pass = pass && result.failures == 0;
     std::printf("{\n  \"schema\":1,\n  \"sm\":75,\n  \"pass\":%s,\n  \"tests\":[\n", pass ? "true" : "false");
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < int(sizeof(results) / sizeof(results[0])); ++i) {
         if (i) std::printf(",\n");
         results[i].print();
     }

@@ -6,19 +6,21 @@ and Top-1/Top-5 agreement evaluator on real coding + tool-calling + reasoning tr
 Subcommands:
   1. `build-corpus`   : Tokenize a deterministic multi-domain coding/agent/reasoning corpus -> .ids + .meta.json
   2. `dump-bf16-ref`  : Compute exact uncompressed BF16 reference logits from Qwen/Qwen4-35B-A3B (PyTorch) -> .q4lg
-  3. `compare`        : Compute exact FP32 KL(P_bf16 || P_quant), PPL, Top-1/Top-5 agreement across .q4lg files!
+  3. `record-dump`   : Record engine and corpus provenance beside a dump
+  4. `compare`        : Compute exact FP32 KL(P_bf16 || P_quant), PPL, Top-1/Top-5 agreement across .q4lg files!
 """
 from __future__ import annotations
 
 import argparse
 import json
-import math
 import struct
 import time
 from pathlib import Path
 from typing import Dict, List, Tuple
 
 import numpy as np
+
+from eval_provenance import collect_provenance, engine_gpu, sha256_file
 
 Q4LG_MAGIC = 0x474C3451  # "Q4LG"
 VOCAB_SIZE = 248320
@@ -228,15 +230,73 @@ def cmd_dump_bf16_ref(args):
                 assert arr.shape == (len(s["ids"]), VOCAB_SIZE), f"Shape mismatch: {arr.shape}"
                 f.write(arr.tobytes())
                 print(f"  dumped {s['name']} ({len(s['ids'])} tok)", flush=True)
+    provenance = collect_provenance()
+    provenance["model_id"] = args.model if not Path(args.model).exists() else None
+    provenance["model_commit"] = getattr(model.config, "_commit_hash", None)
+    provenance["torch_cuda_version"] = torch.version.cuda
+    provenance["torch_gpus"] = [
+        {"name": torch.cuda.get_device_name(i),
+         "compute_cap": ".".join(map(str, torch.cuda.get_device_capability(i)))}
+        for i in range(torch.cuda.device_count())
+    ]
+    _write_dump_provenance(out_p, args.meta, provenance)
     print(f"Wrote BF16 reference logits -> {out_p} ({out_p.stat().st_size / 1e9:.2f} GB)")
 
 
-def _read_q4lg_header(path: Path):
-    with open(path, "rb") as f:
-        magic, n_tok, vocab, dtype = struct.unpack("<4I", f.read(16))
-    assert magic == Q4LG_MAGIC, f"Bad magic in {path}: {hex(magic)}"
-    assert dtype == 16, f"Expected FP16 logits, got {dtype}"
-    return n_tok, vocab
+def _write_dump_provenance(path, meta, provenance):
+    record = {
+        "dump_sha256": sha256_file(path),
+        "metadata_sha256": sha256_file(meta),
+        **provenance,
+    }
+    Path(str(path) + ".provenance.json").write_text(json.dumps(record, indent=2) + "\n")
+
+
+def cmd_record_dump(args):
+    """Run on the host that produced the engine dump."""
+    meta = json.loads(Path(args.meta).read_text())
+    ids = [[int(token) for token in line.split(",")]
+           for line in Path(args.ids).read_text().splitlines() if line.strip()]
+    if ids != [seq["ids"] for seq in meta["sequences"]]:
+        raise ValueError("IDs file does not match corpus metadata")
+    provenance = collect_provenance(args.bin)
+    if args.engine_log:
+        provenance["engine_gpu"] = engine_gpu(Path(args.engine_log).read_text())
+    provenance["ids_sha256"] = sha256_file(args.ids)
+    provenance["model_sha256"] = sha256_file(args.model) if args.model else None
+    provenance["ple_sha256"] = sha256_file(args.ple) if args.ple else None
+    _write_dump_provenance(args.dump, args.meta, provenance)
+
+
+def _load_dump(path, rows, metadata_sha256):
+    with path.open("rb") as stream:
+        header = stream.read(16)
+    if len(header) != 16:
+        raise ValueError(f"{path.name}: incomplete Q4LG header")
+    magic, n_tok, vocab, dtype = struct.unpack("<4I", header)
+    if magic != Q4LG_MAGIC or dtype != 16 or n_tok != rows or vocab == 0:
+        raise ValueError(f"{path.name}: invalid Q4LG header or row count")
+    if path.stat().st_size != 16 + n_tok * vocab * 2:
+        raise ValueError(f"{path.name}: incorrect Q4LG file size")
+    logits = np.memmap(path, dtype="<f2", mode="r", offset=16, shape=(n_tok, vocab))
+    if any(not np.isfinite(logits[i:i+32]).all() for i in range(0, n_tok, 32)):
+        raise ValueError(f"{path.name}: nonfinite logits")
+    digest = sha256_file(path)
+    sidecar = Path(str(path) + ".provenance.json")
+    if not sidecar.is_file():
+        return logits, {"dump_sha256": digest, "status": "missing"}
+    record = json.loads(sidecar.read_text())
+    if record["dump_sha256"] != digest or record["metadata_sha256"] != metadata_sha256:
+        raise ValueError(f"{path.name}: provenance does not match the dump or corpus")
+    return logits, {**record, "status": "recorded"}
+
+
+def _perplexity(nll):
+    with np.errstate(over="ignore"):
+        result = float(np.exp(np.mean(np.concatenate(nll), dtype=np.float64)))
+    if not np.isfinite(result):
+        raise ValueError("Perplexity exceeds finite range")
+    return result
 
 
 def _eval_track(ref_mm, cand_mms, valid_pos_arr, target_tok_arr, track_name: str):
@@ -250,8 +310,8 @@ def _eval_track(ref_mm, cand_mms, valid_pos_arr, target_tok_arr, track_name: str
         p_lse = p_max + np.log(np.exp(p_logits - p_max).sum(axis=-1, keepdims=True))
         log_p = p_logits - p_lse
         ref_nll.append(-log_p[np.arange(len(idx)), tgt])
-    ref_ppl = float(np.exp(np.mean(np.concatenate(ref_nll))))
-    print(f"\n=== Track: {track_name} ({len(valid_pos_arr)} evaluated positions | BF16 PPL = {ref_ppl:.4f}) ===", flush=True)
+    ref_ppl = _perplexity(ref_nll)
+    print(f"\n=== Track: {track_name} ({len(valid_pos_arr)} evaluated positions | reference PPL = {ref_ppl:.4f}) ===", flush=True)
 
     out = {"track": track_name, "n_positions": int(len(valid_pos_arr)), "ref_ppl": round(ref_ppl, 4), "quants": []}
     for label, cand_mm in cand_mms:
@@ -279,11 +339,12 @@ def _eval_track(ref_mm, cand_mms, valid_pos_arr, target_tok_arr, track_name: str
             p_top1 = np.argmax(p_l, axis=-1)
             q_top1 = np.argmax(q_l, axis=-1)
             top1_eq += int(np.sum(p_top1 == q_top1))
-            q_top5 = np.argpartition(q_l, -5, axis=-1)[:, -5:]
+            top_k = min(5, q_l.shape[1])
+            q_top5 = np.argpartition(q_l, -top_k, axis=-1)[:, -top_k:]
             top5_eq += int(np.sum(np.any(q_top5 == p_top1[:, None], axis=-1)))
 
         kl_all = np.concatenate(kls)
-        ppl = float(np.exp(np.mean(np.concatenate(nlls))))
+        ppl = _perplexity(nlls)
         rec = {
             "label": label,
             "mean_kld": round(float(np.mean(kl_all)), 5),
@@ -307,17 +368,23 @@ def _eval_track(ref_mm, cand_mms, valid_pos_arr, target_tok_arr, track_name: str
 def cmd_compare(args):
     meta = json.loads(Path(args.meta).read_text())
     seqs = meta["sequences"]
-    ref_p = Path(args.ref)
-    n_ref, v_ref = _read_q4lg_header(ref_p)
-    ref_mm = np.memmap(ref_p, dtype=np.float16, mode="r", offset=16, shape=(n_ref, v_ref))
+    rows = sum(len(s["ids"]) for s in seqs)
+    if not rows or meta["total_tokens"] != rows:
+        raise ValueError("Invalid corpus total")
+    metadata_sha = sha256_file(args.meta)
+    ref_mm, ref_provenance = _load_dump(Path(args.ref), rows, metadata_sha)
 
-    cand_mms = []
+    cand_mms = {}
+    candidate_provenance = {}
     for spec in args.cand:
         label, path_str = spec.split("=", 1) if "=" in spec else (Path(spec).stem, spec)
-        cand_p = Path(path_str)
-        n_c, v_c = _read_q4lg_header(cand_p)
-        assert n_c == n_ref and v_c == v_ref, f"Shape mismatch {label}: ({n_c},{v_c}) vs ({n_ref},{v_ref})"
-        cand_mms.append((label, np.memmap(cand_p, dtype=np.float16, mode="r", offset=16, shape=(n_c, v_c))))
+        if label in cand_mms:
+            raise ValueError(f"Duplicate candidate label: {label}")
+        logits, provenance = _load_dump(Path(path_str), rows, metadata_sha)
+        if logits.shape != ref_mm.shape:
+            raise ValueError(f"Shape mismatch: {label} {logits.shape} vs {ref_mm.shape}")
+        cand_mms[label] = logits
+        candidate_provenance[label] = provenance
 
     # Group evaluated next-token positions by track (plus overall masked)
     by_track: Dict[str, Tuple[List[int], List[int]]] = {}
@@ -328,6 +395,10 @@ def cmd_compare(args):
         ids = s["ids"]
         track = s.get("track", "all")
         ep = s.get("eval_positions", list(range(len(ids) - 1)))
+        if any(not 0 <= token < ref_mm.shape[1] for token in ids):
+            raise ValueError("Corpus token outside vocabulary")
+        if any(not 0 <= i < len(ids) - 1 for i in ep):
+            raise ValueError("Corpus evaluation position outside sequence")
         tp, tt = by_track.setdefault(track, ([], []))
         for i in ep:
             tp.append(off + i)
@@ -336,23 +407,46 @@ def cmd_compare(args):
             all_tgt.append(ids[i + 1])
         off += len(ids)
 
-    tracks_out = {}
-    for tname, (tp, tt) in by_track.items():
-        if tp:
-            tracks_out[tname] = _eval_track(ref_mm, cand_mms, np.array(tp, np.int64), np.array(tt, np.int64), tname)
-    combined = _eval_track(ref_mm, cand_mms, np.array(all_pos, np.int64), np.array(all_tgt, np.int64), "combined_masked")
+    if not all_pos:
+        raise ValueError("Corpus does not contain evaluated positions")
 
+    def evaluate(reference, candidates, tracks):
+        return {track: _eval_track(reference, candidates, np.array(pos, np.int64),
+                                   np.array(target, np.int64), track)
+                for track, (pos, target) in tracks.items() if pos}
+
+    tracks = {**by_track, "combined_masked": (all_pos, all_tgt)}
+    bf16 = evaluate(ref_mm, list(cand_mms.items()), tracks)
+    ampere = {"status": "pending", "reason": "Supply both ampere= and turing= candidates"}
+    if {"ampere", "turing"} <= cand_mms.keys():
+        for key in ("model_sha256", "ple_sha256"):
+            a, t = (candidate_provenance[label].get(key) for label in ("ampere", "turing"))
+            if a and t and a != t:
+                raise ValueError(f"Ampere and Turing use different inputs: {key}")
+        ampere = {"status": "compared", "direction": "KL(Ampere || Turing)",
+                  "tracks": evaluate(cand_mms["ampere"], [("turing", cand_mms["turing"])], tracks)}
+
+    combined = bf16.pop("combined_masked")
     results = {
         "ref_model": "Qwen/Qwen4-35B-A3B (uncompressed BF16)",
-        "vocab_size": int(v_ref),
-        "tracks": tracks_out,
+        "vocab_size": int(ref_mm.shape[1]),
+        "provenance": {
+            "comparison_host": collect_provenance(),
+            "metadata_sha256": metadata_sha,
+            "reference": ref_provenance,
+            "candidates": candidate_provenance,
+        },
+        "tracks": bf16,
         "combined": combined,
+        "ampere_comparison": ampere,
     }
+    print(f"Ampere comparison: {ampere['status']}")
     if args.out:
         out_p = Path(args.out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps(results, indent=2) + "\n")
+        out_p.write_text(json.dumps(results, indent=2, allow_nan=False) + "\n")
         print(f"\nSaved KLD summary -> {out_p}")
+    return results
 
 
 def main():
@@ -370,6 +464,15 @@ def main():
     d.add_argument("--meta", required=True)
     d.add_argument("--out", required=True)
 
+    r = sub.add_parser("record-dump", help="Record provenance on the engine dump producer")
+    r.add_argument("--dump", required=True)
+    r.add_argument("--meta", required=True)
+    r.add_argument("--ids", required=True)
+    r.add_argument("--bin", required=True)
+    r.add_argument("--engine-log")
+    r.add_argument("--model", help="Engine model pack used for this dump")
+    r.add_argument("--ple", help="Engine PLE GGUF used for this dump")
+
     c = sub.add_parser("compare")
     c.add_argument("--meta", required=True)
     c.add_argument("--ref", required=True)
@@ -381,8 +484,11 @@ def main():
         cmd_build_corpus(args)
     elif args.cmd == "dump-bf16-ref":
         cmd_dump_bf16_ref(args)
-    elif args.cmd == "compare":
-        cmd_compare(args)
+    elif args.cmd in ("compare", "record-dump"):
+        try:
+            (cmd_compare if args.cmd == "compare" else cmd_record_dump)(args)
+        except (OSError, ValueError, KeyError) as exc:
+            ap.exit(2, f"{args.cmd}: {exc}\n")
 
 
 if __name__ == "__main__":
