@@ -694,6 +694,7 @@ __device__ __forceinline__ void dot256_sub8_iq1_m(
     iq1m_scale_t scale;
     scale.u16 = ((sc.x >> 12) & 0xF) | ((sc.x >> 24) & 0xF0)
               | ((sc.y >> 4) & 0xF00) | ((sc.y >> 16) & 0xF000);
+    const float db = __half2float(scale.f16);
     const uint32_t pair = sub8 < 4 ? sc.x : sc.y;
     const int tmp = pair >> (16 * ((sub8 >> 1) & 1) + 6 * (sub8 & 1));
     const float sc0 = db * (float)(2 * ((tmp >> 0) & 0x07) + 1);
