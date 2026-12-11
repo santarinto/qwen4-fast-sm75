@@ -9,6 +9,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import queue
 import re
@@ -27,7 +28,7 @@ def sha256(path):
 
 class Engine:
     def __init__(self, command, timeout, raw):
-        self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        self.proc = subprocess.Popen(command, env=dict(os.environ, Q4SM_PF_CHUNK="1"), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT, text=True, bufsize=1)
         self.lines = queue.Queue()
         self.timeout = timeout
@@ -40,11 +41,11 @@ class Engine:
             while True:
                 line = self.line(deadline)
                 # Store only explicitly recognized, path-free diagnostics.
-                if line.startswith(("GPU: ", "Ready! ", "sm_75 S1:", "CUDA Graphs captured")):
+                if line.startswith(("GPU: ", "Ready! ", "sm_75 S1:", "sm_75 S3:", "CUDA Graphs captured")):
                     self.banner.append(line)
                 if line == "READY":
                     break
-            if not any("sm_75 S1:" in x for x in self.banner):
+            if not any(x.startswith(("sm_75 S1:", "sm_75 S3: pf_chunk=1 ")) for x in self.banner):
                 raise RuntimeError("Engine did not report the sm_75 S1 path")
         except BaseException:
             self.close()

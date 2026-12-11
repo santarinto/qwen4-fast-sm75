@@ -181,6 +181,32 @@ __device__ __forceinline__ void load_row_s8tc_32(
         uint32_t q = (uint32_t)get_int_b2(b->qs, gth);
         a_lo = (q >> 0) & 0x0F0F0F0Fu;
         a_hi = (q >> 4) & 0x0F0F0F0Fu;
+    } else if constexpr (GTYPE == GGML_TYPE_IQ3_S || GTYPE == GGML_TYPE_IQ2_XS) {
+        // Turing forced MMQ: pack two signed INT8 fragments per lane from
+        // the wire format. IQ2_XS has independent scales for each K=16 half.
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            int word = gth + 4 * h;
+            unsigned values, signs;
+            if constexpr (GTYPE == GGML_TYPE_IQ3_S) {
+                const auto& b = reinterpret_cast<const block_iq3_s*>(rp)[kbx];
+                int code = b.qs[sub8 * 8 + word] | (((b.qh[sub8] >> word) & 1) << 8);
+                values = iq3s_grid[code];
+                signs = b.signs[sub8 * 4 + word / 2];
+                dw = __half2float(b.d) * (1 + 2 * ((b.scales[sub8 / 2] >> (4 * (sub8 % 2))) & 15));
+            } else {
+                const auto& b = reinterpret_cast<const block_iq2_xs*>(rp)[kbx];
+                unsigned code = b.qs[sub8 * 4 + word / 2];
+                values = uint32_t(iq2xs_grid[code & 511] >> (32 * (word % 2)));
+                signs = ksigns_iq2xs[code >> 9];
+                float scale = __half2float(b.d) * (0.5f + ((b.scales[sub8] >> (4 * h)) & 15)) * 0.25f;
+                if (h) dm = scale; else dw = scale;
+            }
+            unsigned nibble = (signs >> (4 * (word % 2))) & 15;
+            unsigned mask = __vcmpne4(nibble * 0x01010101u & 0x08040201u, 0);
+            unsigned packed = __vsub4(values ^ mask, mask);
+            if (h) a_hi = packed; else a_lo = packed;
+        }
     } else if constexpr (GTYPE == GGML_TYPE_IQ4_XS) {
         const block_iq4_xs* b = reinterpret_cast<const block_iq4_xs*>(rp) + kbx;
         int ls = ((b->scales_l[sub8 >> 1] >> ((sub8 & 1) << 2)) & 0x0F)
@@ -246,7 +272,7 @@ __device__ __forceinline__ void mma_step_s8tc_32(
     float2 ds0 = (t0 < active_B) ? __half22float2(X_q8[(size_t)t0 * x_stride + blk].ds) : make_float2(0.0f, 0.0f);
     float2 ds1 = (t1 < active_B) ? __half22float2(X_q8[(size_t)t1 * x_stride + blk].ds) : make_float2(0.0f, 0.0f);
 
-    if constexpr (GTYPE == GGML_TYPE_Q6_K) {
+    if constexpr (GTYPE == GGML_TYPE_Q6_K || GTYPE == GGML_TYPE_IQ2_XS) {
         int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
         mma_m16n8k32_s8(s0, s1, s2, s3, a0, a1, 0u, 0u, b0, 0u);
         int h0 = 0, h1 = 0, h2 = 0, h3 = 0;

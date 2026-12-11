@@ -297,7 +297,8 @@ struct Qwen4IQEngine {
     bool use_s8tc_packed = false;
     bool disable_wy = false;
     bool force_embed_uva = false;
-    bool is_sm75 = false; // S1: serial nospec, BF16 storage with FP32 arithmetic.
+    bool force_sm75_mmq = false;
+    bool is_sm75 = false; // Nospec only; BF16 storage with FP32 arithmetic.
     bool has_dflash = false;
     bool has_cvec   = false;
     float cvec_scale_mult = 1.0f;
@@ -543,6 +544,51 @@ struct Qwen4IQEngine {
     int total_experts = NUM_LAYERS * NUM_EXPERTS;
 
     // ========================================================================
+    static void launch_raw_iq(const GMat& W, const block_q8_1* X_q8, void* Y, int B,
+                              bool out_f32, bool allow_s8tc_drafter, cudaStream_t st) {
+        if (allow_s8tc_drafter && B >= 2 && W.gtype == GGML_TYPE_Q4_0 && W.N >= 512 && W.K >= 512) {
+            int g = (W.N + 15) / 16;
+            if (out_f32) k_ggml_mmq_s8tc_b8_16r_sk4<GGML_TYPE_Q4_0, true> <<<g, 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B);
+            else         k_ggml_mmq_s8tc_b8_16r_sk4<GGML_TYPE_Q4_0, false><<<g, 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B);
+            return;
+        }
+        if (B >= 2 && W.K == 2048 && W.N >= 512) {
+            #define CALL_MMVQ_SX(GT) do { \
+                int g = (W.N + 15) / 16; \
+                if (out_f32) k_ggml_mmvq_32_k2048_sx<GT, 8, 4, true> <<<g, 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.row_bytes, B); \
+                else         k_ggml_mmvq_32_k2048_sx<GT, 8, 4, false><<<g, 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.row_bytes, B); \
+            } while (0)
+            DISPATCH_GGML_TYPE(W.gtype, CALL_MMVQ_SX);
+            #undef CALL_MMVQ_SX
+            return;
+        }
+        auto launch_mmvq = [&](auto b_tag) {
+            constexpr int BT = decltype(b_tag)::value;
+            #define CALL_MMVQ(GT) do { \
+                if (W.K == 256) { \
+                    int g = (W.N + 15) / 16; \
+                    if (out_f32) k_ggml_mmvq_subwarp<GT, BT, 8, true><<<g, 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
+                    else         k_ggml_mmvq_subwarp<GT, BT, 8, false><<<g, 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
+                } else if (W.K == 512) { \
+                    int g = (W.N + 7) / 8; \
+                    if (out_f32) k_ggml_mmvq_subwarp<GT, BT, 16, true><<<g, 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
+                    else         k_ggml_mmvq_subwarp<GT, BT, 16, false><<<g, 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
+                } else if (W.N <= 512 && W.K >= 4096) { \
+                    if (out_f32) k_ggml_mmvq_1row_256<GT, BT, true><<<W.N, 256, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
+                    else         k_ggml_mmvq_1row_256<GT, BT, false><<<W.N, 256, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
+                } else { \
+                    int g = (W.N + 3) / 4; \
+                    if (out_f32) k_ggml_mmvq_32<GT, BT, true><<<g, 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
+                    else         k_ggml_mmvq_32<GT, BT, false><<<g, 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
+                } \
+            } while (0)
+            DISPATCH_GGML_TYPE(W.gtype, CALL_MMVQ);
+            #undef CALL_MMVQ
+        };
+        if (B == 1) launch_mmvq(std::integral_constant<int, 1>{});
+        else        launch_mmvq(std::integral_constant<int, 8>{});
+    }
+
     // Universal Matrix Multiply Dispatcher (Wave 4.5: s8tc_packed + BF16-TC + cuBLAS BF16-TC!)
     // ========================================================================
     void matmul_iq(
@@ -605,6 +651,18 @@ struct Qwen4IQEngine {
             }
         }
 
+        // PLE projections and output HC may supply only BF16 activations.
+        // Their main-stream calls precede the next write of normalized HC Q8.
+        if (is_sm75 && X_q8 == nullptr) {
+            if (!X_bf16 || W.K > HC_DIM || W.K % 32 || st != stream || B > pf_chunk) {
+                fprintf(stderr, "Unsupported sm_75 activation shape or stream.\n");
+                std::exit(1);
+            }
+            k_quantize_bf16_to_q8_1<<<dim3(B, (W.K + 127) / 128), 128, 0, st>>>(
+                X_bf16, d_q8_8192, W.K);
+            X_q8 = d_q8_8192;
+        }
+
         // Wave 4.7: Coalesced 16x32 Tile-Major INT8-TC (guaranteed 0-diff across B=1, 8, 16, 32, 64, 128!)
         if (W.is_s8tc && X_q8 != nullptr && use_exact) {
             int n_tiles = (W.N + 15) >> 4;
@@ -633,49 +691,36 @@ struct Qwen4IQEngine {
             return;
         }
 
-        if (!W.is_s8tc && B <= 8 && W.gtype != GGML_TYPE_BF16 && W.gtype != GGML_TYPE_F32) {
-            if (allow_s8tc_drafter && B >= 2 && W.gtype == GGML_TYPE_Q4_0 && W.N >= 512 && W.K >= 512) {
-                int g = (W.N + 15) / 16;
-                if (out_f32) k_ggml_mmq_s8tc_b8_16r_sk4<GGML_TYPE_Q4_0, true> <<<g, 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B);
-                else         k_ggml_mmq_s8tc_b8_16r_sk4<GGML_TYPE_Q4_0, false><<<g, 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B);
-                return;
+        if (!W.is_s8tc && (B <= 8 || (is_sm75 && B <= 64)) &&
+            W.gtype != GGML_TYPE_BF16 && W.gtype != GGML_TYPE_F32) {
+            // Raw MMVQ kernels accept at most eight contiguous Q8_1 rows.
+            for (int b = 0; b < B;) {
+                int rows = std::min(8, B - b);
+                auto* dst = static_cast<uint8_t*>(Y) + (size_t)b * W.N *
+                            (out_f32 ? sizeof(float) : sizeof(__nv_bfloat16));
+                const auto* x = X_q8 + (size_t)b * (W.K / 32);
+                if (force_sm75_mmq && (W.gtype == GGML_TYPE_IQ3_S || W.gtype == GGML_TYPE_IQ2_XS)) {
+                    auto mmq = [&](auto tag) {
+                        constexpr int GT = decltype(tag)::value;
+                        int g = (W.N + 15) / 16;
+                        if (out_f32) k_ggml_mmq_s8tc_b8_16r_sk4<GT, true><<<g, 128, 0, st>>>(W.ptr, x, dst, W.N, W.K, W.row_bytes, rows);
+                        else k_ggml_mmq_s8tc_b8_16r_sk4<GT, false><<<g, 128, 0, st>>>(W.ptr, x, dst, W.N, W.K, W.row_bytes, rows);
+                    };
+                    if (W.gtype == GGML_TYPE_IQ3_S) mmq(std::integral_constant<int, GGML_TYPE_IQ3_S>{});
+                    else mmq(std::integral_constant<int, GGML_TYPE_IQ2_XS>{});
+                } else {
+                    // The BT=8 DP4A templates may read all eight input rows.
+                    if (is_sm75 && rows < 8) rows = 1;
+                    launch_raw_iq(W, x, dst, rows, out_f32, allow_s8tc_drafter, st);
+                }
+                b += rows;
             }
-            if (B >= 2 && W.K == 2048 && W.N >= 512) {
-                #define CALL_MMVQ_SX(GT) do { \
-                    int g = (W.N + 15) / 16; \
-                    if (out_f32) k_ggml_mmvq_32_k2048_sx<GT, 8, 4, true> <<<g, 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.row_bytes, B); \
-                    else         k_ggml_mmvq_32_k2048_sx<GT, 8, 4, false><<<g, 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.row_bytes, B); \
-                } while (0)
-                DISPATCH_GGML_TYPE(W.gtype, CALL_MMVQ_SX);
-                #undef CALL_MMVQ_SX
-                return;
-            }
-            auto launch_mmvq = [&](auto b_tag) {
-                constexpr int BT = decltype(b_tag)::value;
-                #define CALL_MMVQ(GT) do { \
-                    if (W.K == 256) { \
-                        int g = (W.N + 15) / 16; \
-                        if (out_f32) k_ggml_mmvq_subwarp<GT, BT, 8, true><<<g, 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
-                        else         k_ggml_mmvq_subwarp<GT, BT, 8, false><<<g, 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
-                    } else if (W.K == 512) { \
-                        int g = (W.N + 7) / 8; \
-                        if (out_f32) k_ggml_mmvq_subwarp<GT, BT, 16, true><<<g, 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
-                        else         k_ggml_mmvq_subwarp<GT, BT, 16, false><<<g, 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
-                    } else if (W.N <= 512 && W.K >= 4096) { \
-                        if (out_f32) k_ggml_mmvq_1row_256<GT, BT, true><<<W.N, 256, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
-                        else         k_ggml_mmvq_1row_256<GT, BT, false><<<W.N, 256, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
-                    } else { \
-                        int g = (W.N + 3) / 4; \
-                        if (out_f32) k_ggml_mmvq_32<GT, BT, true><<<g, 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
-                        else         k_ggml_mmvq_32<GT, BT, false><<<g, 128, 0, st>>>(W.ptr, X_q8, Y, W.N, W.K, W.row_bytes, B); \
-                    } \
-                } while (0)
-                DISPATCH_GGML_TYPE(W.gtype, CALL_MMVQ);
-                #undef CALL_MMVQ
-            };
-            if (B == 1) launch_mmvq(std::integral_constant<int, 1>{});
-            else        launch_mmvq(std::integral_constant<int, 8>{});
             return;
+        }
+
+        if (is_sm75) {
+            fprintf(stderr, "Unsupported sm_75 matmul outside exact dispatch.\n");
+            std::exit(1);
         }
 
         // Wave 4.6 Prefill (B > 64, or unpacked > 8):
@@ -772,7 +817,7 @@ struct Qwen4IQEngine {
         is_sm75 = (init_prop.major == 7 && init_prop.minor == 5);
         if (is_sm75) {
             if (!dflash_path.empty()) {
-                fprintf(stderr, "ERROR: sm_75 S1 does not support a drafter.\n");
+                fprintf(stderr, "ERROR: sm_75 does not support a drafter.\n");
                 std::exit(1);
             }
             disable_wy = true;
@@ -835,8 +880,25 @@ struct Qwen4IQEngine {
         else                                   pf_chunk = 2048; // 8 GB GPU tier: frees ~294 MiB for +250 more hot experts!
         if (is_sm75) {
             max_verify_T = 1;
-            pf_chunk = 1;
-            printf("sm_75 S1: serial B=1 nospec, FP32 BF16 matvec, no WY/drafter.\n");
+            pf_chunk = 64;
+            if (const char* value = std::getenv("Q4SM_PF_CHUNK")) {
+                char* end = nullptr;
+                long n = std::strtol(value, &end, 10);
+                if (*end || n < 1 || n > 64) {
+                    fprintf(stderr, "Q4SM_PF_CHUNK must be an integer from 1 through 64.\n");
+                    std::exit(1);
+                }
+                pf_chunk = (int)n;
+            }
+            const char* mode = std::getenv("Q4SM_IQ_MATMUL_MODE");
+            if (!mode) mode = "auto";
+            if (!strcmp(mode, "dp4a")) use_s8tc_packed = false;
+            else if (!strcmp(mode, "s8tc")) force_sm75_mmq = use_s8tc_packed = true;
+            else if (strcmp(mode, "auto")) {
+                fprintf(stderr, "Q4SM_IQ_MATMUL_MODE must be auto, dp4a or s8tc.\n");
+                std::exit(1);
+            }
+            printf("sm_75 S3: pf_chunk=%d mode=%s, nospec, no WY/drafter.\n", pf_chunk, mode);
         }
         bool make_df_lm_q4 = (!dflash_path.empty() && eff_total_b >= (7ULL << 30));
 
@@ -850,7 +912,7 @@ struct Qwen4IQEngine {
             if (embed_in_uva && name == "embed_tokens") continue;
             const auto& e = kv.second;
             bool can_pack = use_s8tc_packed && (name != "embed_tokens") && gtype_supports_s8tc(e.ggml_type)
-                         && e.ndim == 2 && (e.shape[1] % 32 == 0) && e.shape[0] >= 16;
+                         && e.ndim == 2 && (e.shape[1] % 32 == 0) && (e.shape[0] >= 16 || force_sm75_mmq);
             if (can_pack) {
                 pack_names.push_back(name);
                 size_t tb = s8tc_tile_bytes_rt(e.ggml_type);
@@ -1576,7 +1638,7 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaMalloc(&d_hc_part4,      (size_t)8 * exact_max_B * 260 * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_sk2_part,      (size_t)2 * exact_max_B * HIDDEN_SIZE * sizeof(float)));
 
-        size_t max_part_slots = std::max<size_t>((size_t)max_verify_T * 16 * 16, (size_t)C * 16 * 1);
+        size_t max_part_slots = std::max<size_t>((size_t)max_verify_T * 16 * 16, (size_t)C * 16 * (is_sm75 ? 16 : 1));
         int C_pad = ((C + 63) / 64) * 64;
         int n_ch_max = C_pad / 64;
 
@@ -1932,8 +1994,8 @@ struct Qwen4IQEngine {
     // Core Target Forward Pass (B=1, B=8 verify, or B<=256 prefill!)
     // ========================================================================
     void forward_target_body(int B, bool is_verify, bool use_sparse, const int* pos_ptr, int pos_imm, bool run_lm_head, bool use_tree_spec = false) {
-        if (is_sm75 && (B != 1 || is_verify || use_tree_spec)) {
-            fprintf(stderr, "ERROR: sm_75 S1 supports only serial B=1 target forward.\n");
+        if (is_sm75 && (B < 1 || B > pf_chunk || B > 64 || is_verify || use_tree_spec)) {
+            fprintf(stderr, "ERROR: sm_75 requires nospec target forward within the configured prefill chunk.\n");
             std::exit(1);
         }
         // Exact verify path (is_verify || B <= 64) guarantees 100% 0-DIFF across T=1, 8, 16, 32, 64, 128!
@@ -2055,7 +2117,7 @@ struct Qwen4IQEngine {
                 if (!par_ba) {
                     matmul_iq(lw.gdn_ba, d_mixed, d_q8_2048, ba_buf, B, true, false, exact_path);
                 }
-                if (!is_verify && B >= 64 && d_wy_W != nullptr) {
+                if (!is_sm75 && !is_verify && B >= 64 && d_wy_W != nullptr) {
                     // Wave 4.5: Chunk-64 Schur-Complement WY Gated DeltaNet Prefill (53ms -> ~15ms!)
                     int n_ch  = (B + 63) / 64;
                     int C_pad = n_ch * 64;
@@ -2162,7 +2224,7 @@ struct Qwen4IQEngine {
                 }
 
                 // Wave 5/24D: Universal GQA-8 FP16-TC QSA Attention (0-overhead 1-CTA-per-query Tree-QSA!)
-                int n_splits = (is_verify || B == 1) ? 16 : 1;
+                int n_splits = (is_sm75 || is_verify || B == 1) ? 16 : 1;
                 if (kv_mode == 0) {
                     k_qsa_gqa8_f16tc_iq<0><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
                         d_q_rot, d_k_cache[qi], d_v_cache[qi], nullptr, nullptr, topk_arg,
@@ -2731,7 +2793,7 @@ struct Qwen4IQEngine {
         graph_t1_sparse = cap([&]() { forward_target_body(1, false, true,  d_pos, 0, true); });
         if (is_sm75) {
             graphs_captured = true;
-            printf("CUDA Graphs captured (sm_75 S1: T=1 dense+sparse, serial prefill)!\n");
+            printf("CUDA Graphs captured (sm_75: T=1 dense+sparse decode)!\n");
             return;
         }
         if (has_dflash && df_conf_thresh > 0.0f) {
@@ -2815,6 +2877,13 @@ struct Qwen4IQEngine {
     // ========================================================================
     // High-Level Prefill & Generation Loops (nospec, dflash2, hybrid!)
     // ========================================================================
+    int prefill_rows(int first, int total, int cap) const {
+        // Match serial attention selection at the dense-to-sparse transition.
+        int remaining = total - first;
+        if (is_sm75 && first < 2051) remaining = std::min(remaining, 2051 - first);
+        return std::min(cap, remaining);
+    }
+
     int64_t prefill(const std::vector<int64_t>& ids, std::mt19937_64* rng = nullptr) {
         reset_state();
         int N = (int)ids.size();
@@ -2822,8 +2891,8 @@ struct Qwen4IQEngine {
             memset(h_pf_prompt_hits, 0, sizeof(h_pf_prompt_hits));
         }
         int df_win_start = std::max(0, N - DF_SLIDING_WIN);
-        for (int p = 0; p < N; p += pf_chunk) {
-            int B = std::min(pf_chunk, N - p);
+        for (int p = 0, B; p < N; p += B) {
+            B = prefill_rows(p, N, pf_chunk);
             PoolGuard _pg_tail(cpu_pool, hybrid_offload && B <= 8);
             bool is_last = (p + B == N);
             bool sparse  = (p + B > 2051);
@@ -3317,7 +3386,9 @@ void Qwen4IQEngine::launch_output_hc_and_lmhead(const __nv_bfloat16* norm_src, i
         else if (lm_B <= 32) launch_lm_p(std::integral_constant<int, 4>{});
         else                 launch_lm_p(std::integral_constant<int, 8>{});
     } else if (lm_B == 1) {
-        switch (w_lm_head.gtype) {
+        if (is_sm75 && w_lm_head.gtype == GGML_TYPE_Q4_0) {
+            k_lm_head_argmax_stage1_ggml<GGML_TYPE_Q4_0,   1><<<lm_parts, 128, 0, stream>>>(w_lm_head.ptr, d_q8_2048, d_lm_part_v, d_lm_part_i, w_lm_head.row_bytes, 1);
+        } else switch (w_lm_head.gtype) {
             case GGML_TYPE_Q6_K:   k_lm_head_argmax_stage1_ggml<GGML_TYPE_Q6_K,   1><<<lm_parts, 128, 0, stream>>>(w_lm_head.ptr, d_q8_2048, d_lm_part_v, d_lm_part_i, w_lm_head.row_bytes, 1); break;
             case GGML_TYPE_Q8_0:   k_lm_head_argmax_stage1_ggml<GGML_TYPE_Q8_0,   1><<<lm_parts, 128, 0, stream>>>(w_lm_head.ptr, d_q8_2048, d_lm_part_v, d_lm_part_i, w_lm_head.row_bytes, 1); break;
             case GGML_TYPE_Q4_K:   k_lm_head_argmax_stage1_ggml<GGML_TYPE_Q4_K,   1><<<lm_parts, 128, 0, stream>>>(w_lm_head.ptr, d_q8_2048, d_lm_part_v, d_lm_part_i, w_lm_head.row_bytes, 1); break;
@@ -3326,7 +3397,9 @@ void Qwen4IQEngine::launch_output_hc_and_lmhead(const __nv_bfloat16* norm_src, i
             default: fprintf(stderr, "Unsupported lm_head gtype %u\n", w_lm_head.gtype); std::exit(1);
         }
     } else {
-        switch (w_lm_head.gtype) {
+        if (is_sm75 && w_lm_head.gtype == GGML_TYPE_Q4_0) {
+            k_lm_head_argmax_stage1_ggml<GGML_TYPE_Q4_0,   8><<<lm_parts, 128, 0, stream>>>(w_lm_head.ptr, d_q8_2048, d_lm_part_v, d_lm_part_i, w_lm_head.row_bytes, lm_B);
+        } else switch (w_lm_head.gtype) {
             case GGML_TYPE_Q6_K:   k_lm_head_argmax_stage1_ggml<GGML_TYPE_Q6_K,   8><<<lm_parts, 128, 0, stream>>>(w_lm_head.ptr, d_q8_2048, d_lm_part_v, d_lm_part_i, w_lm_head.row_bytes, lm_B); break;
             case GGML_TYPE_Q8_0:   k_lm_head_argmax_stage1_ggml<GGML_TYPE_Q8_0,   8><<<lm_parts, 128, 0, stream>>>(w_lm_head.ptr, d_q8_2048, d_lm_part_v, d_lm_part_i, w_lm_head.row_bytes, lm_B); break;
             case GGML_TYPE_Q4_K:   k_lm_head_argmax_stage1_ggml<GGML_TYPE_Q4_K,   8><<<lm_parts, 128, 0, stream>>>(w_lm_head.ptr, d_q8_2048, d_lm_part_v, d_lm_part_i, w_lm_head.row_bytes, lm_B); break;
@@ -3347,7 +3420,7 @@ __global__ void __launch_bounds__(256) k_f32_to_f16_vec_iq(
 
 void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_path) {
     PoolGuard _pg(cpu_pool, hybrid_offload);
-    const int CHUNK = is_sm75 ? 1 : 8;
+    const int CHUNK = is_sm75 ? pf_chunk : 8;
     uint32_t total_toks = 0;
     for (const auto& pr : prompts) total_toks += (uint32_t)pr.size();
     FILE* fout = fopen(out_path.c_str(), "wb");
@@ -3365,12 +3438,12 @@ void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts
     for (const auto& pr : prompts) {
         reset_state();
         int N = (int)pr.size();
-        for (int p = 0; p < N; p += CHUNK) {
-            int C = std::min(CHUNK, N - p);
+        for (int p = 0, C; p < N; p += C) {
+            C = prefill_rows(p, N, CHUNK);
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, pr.data() + p, (size_t)C * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(d_pos, &p, sizeof(int), cudaMemcpyHostToDevice, stream));
             bool sparse = (p + C > 2051);
-            forward_target_body(C, false, sparse, d_pos, p, false);
+            forward_target_body(C, false, sparse, is_sm75 ? nullptr : d_pos, p, false);
             matmul_iq(w_out_hc_down, d_normed, nullptr, d_hc_down_inj_f32, C, true, false, true);
             k_out_hc_silu_256<<<C, 256, 0, stream>>>(d_hc_down_inj_f32, d_hc_down);
             matmul_iq(w_out_hc_up, d_hc_down, nullptr, d_hc_up, C, false, false, true);
@@ -3482,7 +3555,7 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaGetDeviceProperties(&cli_prop, cli_device));
     if (cli_prop.major == 7 && cli_prop.minor == 5 &&
         (mode != "nospec" || !dflash_path.empty() || profile_step)) {
-        fprintf(stderr, "ERROR: sm_75 S1 requires --mode nospec, no --dflash and no --profile-step.\n");
+        fprintf(stderr, "ERROR: sm_75 requires --mode nospec, no --dflash and no --profile-step.\n");
         return 1;
     }
 
