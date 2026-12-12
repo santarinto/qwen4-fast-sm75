@@ -82,6 +82,19 @@ Fresh unified runs on 1× Quadro RTX 6000 for four hot-resident `.q4iq` packs: s
 
 Not in this hot-resident sweep: UD-IQ2_M (not included in this sweep; no pack was prepared for these runs) and UD-Q5_K_M (synthetic Q5_K experts estimate 20.625 GiB, only ~95.8 % resident at 4096 INT8 on a 24 GB card). See the record for per-row values and ready VRAM.
 
+#### Single-GPU heavy-quant offload baseline on sm_75 (Q4SM-35, 1× RTX 6000 + UVA RAM offload)
+
+Baseline measurements taken **before** any 2× GPU / NVLink optimization: same protocol as the Q4SM-33 sweep (synthetic 2048/4096-token prompts, 32 generated tokens, INT8 KV at max_seq 65536, chunk 64, forced S8TC, greedy; means of three post-warm-up rows; prefill columns show nospec-run aggregates), but for heavy quantizations whose experts no longer fit entirely in VRAM — the cold experts are offloaded to UVA RAM ([record](benchmarks/sm75/q4sm35-heavy-quant-offload.json)).
+
+| Pack (`.q4iq` file) | Expert residency (nospec) | Prefill @2K | Prefill @4K | Decode nospec @2K | Decode nospec @4K | Decode DFlash2 @2K | Decode DFlash2 @4K | DFlash2 vs nospec (@2K / @4K) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| UD-Q4_K_XL (23.143 GiB) | 91.7 % | 600.6 | 590.4 | 61.6 | 61.0 | 58.9 (accept 2.07) | 68.3 (accept 2.38) | −4% (0.96×) / +12% (1.12×) |
+| UD-Q5_K_XL (25.820 GiB) | 80.8 % | 253.2 | 252.7 | 31.5 | 32.7 | 50.8 (accept 3.44) | 29.7 (accept 2.07) | +61% (1.61×) / −9% (0.91×) |
+| UD-Q6_K (26.883 GiB) | 77.2 % | 215.4 | 211.4 | 28.1 | 28.3 | 28.6 (accept 2.38) | 35.8 (accept 2.58) | +2% (1.02×) / +27% (1.27×) |
+| Uncensored-Q8_0 (fine-tune) | — | — | — | — | — | — | — | Not measured: pack failed (see record) |
+
+The residency cliff is the baseline to beat with 2× GPU / NVLink: once roughly a fifth of the experts spill to UVA RAM, prefill falls ~2.4× (UD-Q5_K_XL) to ~2.8× (UD-Q6_K) vs UD-Q4_K_XL and decode roughly halves. Uncensored-Q8_0 is a different fine-tune; its GGUF is split by layers across two shards, which the single-file packer cannot consume (`KeyError` on a blk.18 tensor, rc=1 in the record), so it has no measured row here.
+
 ## Reference Hardware / Test Bench
 
 - 2× Quadro RTX 6000 (24 GB VRAM each, sm_75); current measured runs use a single Quadro RTX 6000, and multi-GPU is next.
