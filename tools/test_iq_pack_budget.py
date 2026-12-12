@@ -168,16 +168,19 @@ class SyntheticLmHeadTests(unittest.TestCase):
         # the file-size estimate either (the old code priced them as
         # uniform IQ4_XS and flipped the embed decision below).
         blob = budget.align256(1048576) * 256
+        metas = [(f"L{l}.moe.meta", 56, 27, 1, (56, 0)) for l in range(40)]
         entries = [("embed_tokens", 1017118720, 30, 2, (248320, 2048)),
                    ("L0.moe.blobs", blob, 23, 2, (256, blob)),
                    ("L0.gdn.qkvz", 8192 * 2048 // 256 * 110, 21, 2, (8192, 2048)),
-                   ("filler", 2 * GIB, 30, 2, (16, 16))]
+                   ("filler", 2 * GIB, 30, 2, (16, 16))] + metas
         path = write_pack(entries)
         pack = budget.parse_q4iq(path)
         base = budget.budget(pack, int(22.5 * GIB))
         synth = budget.budget(pack, int(22.5 * GIB), synthetic_dense="Q6_K")
         self.assertEqual(synth["experts_bytes"], base["experts_bytes"])
-        expect_est = blob + 8192 * 2048 // 256 * 210 + 1017118720 + 2 * GIB
+        # .moe.meta bytes (40 x 56 B) count toward the synthetic file
+        # estimate even though they never enter the dense slabs.
+        expect_est = blob + 40 * 56 + 8192 * 2048 // 256 * 210 + 1017118720 + 2 * GIB
         self.assertEqual(synth["file_bytes"], expect_est)
         self.assertFalse(base["embed_in_uva"])
         self.assertFalse(synth["embed_in_uva"])
@@ -261,6 +264,20 @@ class KvAndFitTests(unittest.TestCase):
         self.assertEqual(r["experts_resident_pct"], 0.0)
         r = budget.fit_row(b, int(22.5 * GIB), 4096, "bf16")
         self.assertFalse(r["exceeds_vram"])
+
+    def test_default_reserve_by_capacity(self):
+        self.assertEqual(budget.default_reserve_mib(6 * GIB), 224)
+        self.assertEqual(budget.default_reserve_mib(10 * GIB), 384)
+        self.assertEqual(budget.default_reserve_mib(int(22.5 * GIB)), 384)
+        # Default in fit_row follows the capacity; explicit override wins.
+        b = {"dense_raw_bytes": 0, "dense_packed_bytes": 0,
+             "embed_gpu_bytes": 0, "experts_bytes": int(2 * GIB)}
+        r = budget.fit_row(b, 6 * GIB, 4096, "bf16")
+        self.assertEqual(r["fixed_bytes"],
+                         budget.kv_bytes(4096, "bf16") + 224 * budget.MIB)
+        r = budget.fit_row(b, 6 * GIB, 4096, "bf16", reserve_mib=384)
+        self.assertEqual(r["fixed_bytes"],
+                         budget.kv_bytes(4096, "bf16") + 384 * budget.MIB)
 
     def test_fit_row_allowances(self):
         b = {"dense_raw_bytes": 0, "dense_packed_bytes": 0, "embed_gpu_bytes": 0,

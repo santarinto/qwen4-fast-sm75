@@ -133,11 +133,14 @@ def budget(pack, vram_bytes, card_bytes=None, force_mmq=False, dp4a=False,
         # Estimate the what-if file size so the embed UVA rule sees the
         # synthetic recipe, not the base pack on disk. Only the parts a
         # synthetic flag actually replaces change; experts stay as-is
-        # unless --synthetic-experts is given.
+        # unless --synthetic-experts is given. The .moe.meta records
+        # (40 x 56 B) count toward the file size the embed rule sees,
+        # even though they never enter the dense slabs below.
+        meta_bytes = sum(e["nbytes"] for e in entries if ".moe.meta" in e["name"])
         if synthetic_experts:
-            est = _expert_file_bytes(synthetic_experts)
+            est = _expert_file_bytes(synthetic_experts) + meta_bytes
         else:
-            est = sum(e["nbytes"] for e in entries if ".moe.blobs" in e["name"])
+            est = sum(e["nbytes"] for e in entries if ".moe.blobs" in e["name"]) + meta_bytes
         for e in entries:
             if ".moe.blobs" in e["name"] or ".moe.meta" in e["name"]:
                 continue
@@ -211,8 +214,16 @@ def kv_bytes(tokens, mode):
     return tokens * KV_BYTES_PER_TOKEN[mode] + ((tokens + 3) // 4) * INDEX_BYTES_PER_GROUP
 
 
+def default_reserve_mib(capacity_bytes):
+    """Expert-placement reserve by effective card capacity (engine rule:
+    224 MiB below 10 GiB cards, else 384 MiB)."""
+    return 224 if capacity_bytes < 10 * GIB else 384
+
+
 def fit_row(b, vram_bytes, tokens, kv_mode, dflash_mib=0, dflash_lm_mib=0,
-            scratch_mib=0, reserve_mib=384):
+            scratch_mib=0, reserve_mib=None):
+    if reserve_mib is None:
+        reserve_mib = default_reserve_mib(vram_bytes)
     fixed = (b["dense_raw_bytes"] + b["dense_packed_bytes"] + b["embed_gpu_bytes"]
              + kv_bytes(tokens, kv_mode)
              + (dflash_mib + dflash_lm_mib + scratch_mib + reserve_mib) * MIB)
@@ -295,13 +306,14 @@ def main(argv=None):
         f"{k}={v / GIB:.3f}" for k, v in sorted(b["by_type_bytes"].items(),
                                                 key=lambda kv: -kv[1])))
     print(f"\nfit in {args.vram_gib:.2f} GiB usable VRAM "
-          f"(reserve 384 MiB, dflash {args.dflash_mib:.0f}+{args.dflash_lm_mib:.0f} MiB, "
+          f"(reserve {default_reserve_mib(card)} MiB, dflash {args.dflash_mib:.0f}+{args.dflash_lm_mib:.0f} MiB, "
           f"scratch allowance {args.scratch_mib:.0f} MiB):")
     print(f"{'context':>10} {'kv':>5} {'KV+idx':>9} {'experts resident':>18} {'%':>7}")
     for tokens in (4096, 16384, 65536, 262144):
         for mode in ("bf16", "int8", "int4"):
             r = fit_row(b, vram, tokens, mode, args.dflash_mib,
-                        args.dflash_lm_mib, args.scratch_mib)
+                        args.dflash_lm_mib, args.scratch_mib,
+                        reserve_mib=default_reserve_mib(card))
             pct_str = "EXCEEDS" if r["exceeds_vram"] else f"{r['experts_resident_pct']:.1f}%"
             print(f"{tokens:>10} {mode:>5} {kv_bytes(tokens, mode) / GIB:>8.3f}G "
                   f"{r['experts_resident_bytes'] / GIB:>16.3f}G {pct_str:>7}")

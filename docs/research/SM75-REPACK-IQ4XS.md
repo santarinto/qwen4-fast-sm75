@@ -55,8 +55,12 @@ What the sm_75 engine then does with those types at load
 | Experts hybrid s8tc | stile types + IQ1_M | same size |
 
 Placement order in `init` is dense slabs → drafter → KV/states/scratch →
-experts fill the remaining free VRAM (384 MiB reserve); the rest of the
-experts stay in zero-copy host RAM. `embed_tokens` (BF16, 0.947 GiB)
+resident experts fill the remaining free VRAM (384 MiB reserve,
+224 MiB on cards below 10 GiB). Experts that do not fit stay in host
+RAM, with two distinct fallbacks: in *hybrid* mode they are staged
+into VRAM buffers on demand during decode (two DMA queues), while
+the *static* fallback reads them zero-copy from pinned host RAM
+(UVA). `embed_tokens` (BF16, 0.947 GiB)
 goes to UVA when `file_bytes + 5 GiB > card_bytes`, which flips exactly
 between the current pack (14.0 GiB file → embed in VRAM) and UD-IQ4_XS
 (19.2 GiB file → embed in UVA).
@@ -115,7 +119,7 @@ Q6_K, shared expert Q8_0).
   embed → UVA. Weights in VRAM ≈ 18.31 GiB before KV/scratch.
 - Fit on 1×24 GiB: **100 % experts resident at 4K/16K/64K** (BF16 and
   INT8 KV) and at 256K INT8/INT4; 256K BF16 drops to ~87 % with the
-  drafter allowances above (rest UVA).
+  drafter allowances above (rest host-resident, hybrid-staged).
   Measured smoke @4K BF16: Ready 18.74/21.99 GiB, 10240/10240 resident.
 - This is the recipe carried into the speed/quality comparison (§5–§6).
 
@@ -135,16 +139,19 @@ it over R1 unless R1's mixed downs regress quality (they should not).**
 Experts 16.875 GiB (4.50 bpw), dense packed (Q4_K tiles) 1.318 +
 raw 0.156 GiB — 18.35 GiB of weights, essentially identical to R1's
 18.31 GiB, so the fit verdict at 64K is the same.
-Repo BF16-reference KLD for the Q4_K_XL-class quant is the best
-measured (`benchmarks/quality/kld_vs_bf16.json`: assistant 0.021 /
-wikitext 0.061 mean vs GSQ-IQ3 0.054 / 0.184). On dispatch there is
+Repo BF16-reference KLD for Unsloth UD-Q4_K_M is the best measured
+(`benchmarks/quality/kld_vs_bf16.json`, labels `Unsloth_UD_Q4_K_M`:
+assistant 0.021 / wikitext 0.061 mean vs GSQ-IQ3 0.054 / 0.184). Those
+numbers are for UD-Q4_K_M specifically — not for UD-Q4_K_XL or for
+uniform Q4_K as defined here, whose quality is **unmeasured** in this
+repo. On dispatch there is
 no expected disadvantage: Q4_K dense tensors take the same packed
 s8tc tile path as IQ4_XS (§1 table), and Q4_K experts take the same
 stile/s8tc MoE path as IQ4_XS (`gtype_supports_moe_stile` covers
 both). Speed on sm_75 is nevertheless **unmeasured** — no Q4_K pack
 was run on the stand in this study. **Verdict: quality-first
-alternative on repo KLD evidence; any speed claim must wait for a
-stand run with an actual Q4_K pack.**
+alternative on UD-Q4_K_M evidence only; uniform-R3 quality and any
+speed claim must wait for a stand run with an actual Q4_K pack.**
 
 ### R4 — Uniform Q6_K (the 48 GiB direction, analytic)
 
@@ -346,7 +353,7 @@ Follow-ups worth filing (none done here, by design):
 
 ```bash
 # fit calculator (CPU only, header-only read of the .q4iq)
-python3 tools/iq_pack_budget.py <pack.q4iq> --vram-gib 21.99 --card-gib 22.5 \
+python3 tools/iq_pack_budget.py qwen4_ud_iq4xs.q4iq --vram-gib 21.99 --card-gib 22.5 \
   --dflash-mib 165 --dflash-lm-mib 108
 python3 tools/test_iq_pack_budget.py
 
@@ -355,7 +362,7 @@ python3 tools/test_iq_pack_budget.py
 # speed (per pack, 3 reps; prompts = tests/sm75_s1_prompts.json ids
 # plus one synthetic 2116-token line, --max-new 33 --temp 0):
 #   engine_sm75 --mode nospec   --model PACK --ple-gguf PLE --kv bf16 \
-#     --max-seq 4096 --ids-file ids.txt
+#     --max-seq 4096 --max-new 33 --ids-file ids.txt
 #   engine_sm75 --mode dflash2  --dflash DF  --model PACK ... (same)
 #   Q4SM_IQ_MATMUL_MODE=dp4a engine_sm75 ...     (isolation runs)
 # quality: docs/SM75-S2.md protocol commands with --model swapped per
