@@ -34,6 +34,20 @@ struct alignas(16) s8tc_tile_q4_0 {
 };
 static_assert(sizeof(s8tc_tile_q4_0) == 288, "s8tc_tile_q4_0 size");
 
+#ifndef Q4SM_SM75_IQ4XS_OPT
+#define Q4SM_SM75_IQ4XS_OPT 0
+#endif
+
+// Stream the coalesced weight payload through L2; leave activation and scale
+// loads at their normal cache policy.
+__device__ __forceinline__ uint2 load_iq4xs_s8tc_payload(const uint2* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750 && Q4SM_SM75_IQ4XS_OPT
+    return __ldcg(p);
+#else
+    return *p;
+#endif
+}
+
 struct alignas(16) s8tc_tile_iq4_xs {
     uint2 q[32];     // 256 B: raw IQ4_XS nibbles -> get_int_from_table_16
     half  d[16];     //  32 B: compact FP16 scale
@@ -595,7 +609,7 @@ __device__ __forceinline__ void unpack_s8tc_tile(
         dm0 = 8.0f * dw0; dm1 = 8.0f * dw1;
     } else if constexpr (GTYPE == GGML_TYPE_IQ4_XS) {
         const auto* t = reinterpret_cast<const s8tc_tile_iq4_xs*>(tile_ptr);
-        uint2 q = t->q[lane];
+        uint2 q = load_iq4xs_s8tc_payload(&t->q[lane]);
         int2 v0 = get_int_from_table_16((int)q.x);
         int2 v1 = get_int_from_table_16((int)q.y);
         a0 = (uint32_t)v0.x; a2 = (uint32_t)v0.y;
@@ -4613,7 +4627,7 @@ __device__ __forceinline__ void stile_kbx_mma_1x8(
             int ls1 = ((sl1 >> (sub8 * 4)) & 0x0F) | (((sh1 >> (2 * sub8)) & 0x03) << 4);
             float dw0 = d0 * (float)(ls0 - 32);
             float dw1 = d1 * (float)(ls1 - 32);
-            uint2 qv = st->q[sub8][lane];
+            uint2 qv = load_iq4xs_s8tc_payload(&st->q[sub8][lane]);
             int2 v0 = get_int_from_table_16((int)qv.x);
             int2 v1 = get_int_from_table_16((int)qv.y);
             uint32_t xb0 = 0u, xb1 = 0u;
