@@ -3080,6 +3080,18 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMemcpyAsync(d_tree_temp, &eff_tt, sizeof(float), cudaMemcpyHostToDevice, stream));
         }
 
+        const char* trace = is_sm75 ? std::getenv("Q4SM_SM75_TRACE_VERIFY") : nullptr;
+        const bool trace_verify = trace && !strcmp(trace, "1");
+        auto verify_linear_sm75 = [&](int T) {
+            // Match the serial attention regime for every row we consume.
+            const bool sparse = cur_pos >= 2051;
+            T = std::min(T, max_seq - cur_pos - 1);
+            if (sm75_eager_verify || T < 8) forward_target_body(T, true, sparse, d_pos, 0, true);
+            else CUDA_CHECK(cudaGraphLaunch(sparse ? graph_t8_sparse : graph_t8_dense, stream));
+            if (!sparse) T = std::min(T, 2051 - cur_pos);
+            return std::min(T, max_new - (int)out.size());
+        };
+
         while ((int)out.size() < max_new && cur_pos + (is_sm75 ? 1 : 8) < max_seq) {
             int T = 8;
             bool got_lookup = false;
@@ -3145,13 +3157,17 @@ struct Qwen4IQEngine {
                     adapt_dma_pending = false;
                 }
                 CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, draft_blk, (size_t)T * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
-                cudaGraphExec_t g = nullptr;
-                if      (T == 128) g = sparse ? graph_t128_sparse : graph_t128_dense;
-                else if (T == 64)  g = sparse ? graph_t64_sparse  : graph_t64_dense;
-                else if (T == 32)  g = sparse ? graph_t32_sparse  : graph_t32_dense;
-                else if (T == 16)  g = sparse ? graph_t16_sparse  : graph_t16_dense;
-                else               g = sparse ? graph_t8_sparse   : graph_t8_dense;
-                CUDA_CHECK(cudaGraphLaunch(g, stream));
+                if (is_sm75) {
+                    T = verify_linear_sm75(T);
+                } else {
+                    cudaGraphExec_t g = nullptr;
+                    if      (T == 128) g = sparse ? graph_t128_sparse : graph_t128_dense;
+                    else if (T == 64)  g = sparse ? graph_t64_sparse  : graph_t64_dense;
+                    else if (T == 32)  g = sparse ? graph_t32_sparse  : graph_t32_dense;
+                    else if (T == 16)  g = sparse ? graph_t16_sparse  : graph_t16_dense;
+                    else               g = sparse ? graph_t8_sparse   : graph_t8_dense;
+                    CUDA_CHECK(cudaGraphLaunch(g, stream));
+                }
             } else if (has_dflash) {
                 CUDA_CHECK(cudaMemcpyAsync(d_df_anchor, &anchor, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
                 CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &df_ctx_len, sizeof(int), cudaMemcpyHostToDevice, stream));
@@ -3162,14 +3178,8 @@ struct Qwen4IQEngine {
                     }
                     dflash2_draft_body(d_df_ctx_len, 0);
                     CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
-                    // Match the serial attention regime for every row we consume.
-                    sparse = cur_pos >= 2051;
-                    T = std::min(T, max_seq - cur_pos - 1);
-                    if (sm75_eager_verify || T < 8) forward_target_body(T, true, sparse, d_pos, 0, true);
-                    else CUDA_CHECK(cudaGraphLaunch(sparse ? graph_t8_sparse : graph_t8_dense, stream));
+                    T = verify_linear_sm75(T);
                     CUDA_CHECK(cudaMemcpyAsync(draft_blk, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
-                    if (!sparse) T = std::min(T, 2051 - cur_pos);
-                    T = std::min(T, max_new - (int)out.size());
                 } else if (df_conf_thresh > 0.0f) {
                     CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream));
                     CUDA_CHECK(cudaMemcpyAsync(draft_blk, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
@@ -3298,6 +3308,10 @@ struct Qwen4IQEngine {
                 else if (n_acc * 2 < T)  pl_win = std::max(8, pl_win / 2);
             } else {
                 pl_win = 8;
+            }
+            if (trace_verify) {
+                printf("SM75_VERIFY source=%s pos=%d eligible=%d commit=%d stop=%d\n",
+                       got_lookup ? "suffix" : "draft", cur_pos, T, n_acc, is_stop(emitted[n_acc - 1]));
             }
             if (is_tree_step) {
                 CUDA_CHECK(cudaMemcpyAsync(d_commit_path, h_cpath, 8 * sizeof(int8_t), cudaMemcpyHostToDevice, stream));
@@ -3573,10 +3587,11 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaGetDeviceProperties(&cli_prop, cli_device));
     if (mode.empty()) mode = (serve_stdin && cli_prop.major == 7 && cli_prop.minor == 5) ? "nospec" : "both";
     if (cli_prop.major == 7 && cli_prop.minor == 5) {
-        if ((mode != "nospec" && mode != "dflash2") || (mode == "dflash2" && dflash_path.empty())
+        const bool speculative = mode == "dflash2" || mode == "hybrid";
+        if ((mode != "nospec" && !speculative) || (speculative && dflash_path.empty())
             || profile_step || df_conf > 0.0f) {
-            fprintf(stderr, "ERROR: sm_75 supports --mode nospec or --mode dflash2 with --dflash; "
-                            "tree, hybrid, adaptive verify and --profile-step are unsupported.\n");
+            fprintf(stderr, "ERROR: sm_75 supports --mode nospec, or --mode dflash2 or hybrid with --dflash; "
+                            "tree, adaptive verify and --profile-step are unsupported.\n");
             return 1;
         }
         use_tree = false;
@@ -3671,7 +3686,8 @@ int main(int argc, char** argv) {
                 fflush(stdout);
                 continue;
             }
-            if (eng.is_sm75 && req_mode != "nospec" && !(req_mode == "dflash2" && eng.has_dflash)) {
+            const bool req_speculative = req_mode == "dflash2" || req_mode == "hybrid";
+            if (eng.is_sm75 && req_mode != "nospec" && !(req_speculative && eng.has_dflash)) {
                 printf("ERR unsupported_mode_sm75\n");
                 fflush(stdout);
                 continue;
