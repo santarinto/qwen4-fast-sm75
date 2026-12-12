@@ -14,6 +14,9 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cstdint>
+#if __CUDA_ARCH__ == 750 && defined(Q4SM_SM75_S8TC_PIPE) && Q4SM_SM75_S8TC_PIPE == 1
+#include <cstddef>
+#endif
 #include <cmath>
 #include "kernels_iq_sm75.cuh"
 
@@ -573,6 +576,39 @@ __global__ void __launch_bounds__(128) k_repack_lmhead_to_df_q4_0(
     }
 }
 
+#if __CUDA_ARCH__ == 750 && defined(Q4SM_SM75_S8TC_PIPE) && Q4SM_SM75_S8TC_PIPE == 1
+// Keep the original Q5 unpack source for the baseline cubin.
+__device__ __forceinline__ uint4 decode_s8tc_q5_codes(uint2 ql, uint32_t qh16) {
+    uint32_t q32 = __byte_perm(qh16, qh16 >> 4, 0x5140u);
+    return make_uint4(
+        ((ql.x >> 0) & 0x0F0F0F0Fu) | ((q32 << 4) & 0x10101010u),
+        ((ql.y >> 0) & 0x0F0F0F0Fu) | ((q32 << 2) & 0x10101010u),
+        ((ql.x >> 4) & 0x0F0F0F0Fu) | ((q32 << 3) & 0x10101010u),
+        ((ql.y >> 4) & 0x0F0F0F0Fu) | ((q32 << 1) & 0x10101010u));
+}
+
+// Predicate the lookahead reads so the tail does not need a branch or a
+// duplicate load. The byte address is never dereferenced when no tile remains.
+__device__ __forceinline__ uint4 load_next_s8tc_q5_codes(
+    uintptr_t addr, int lane, bool valid
+) {
+    uint2 ql;
+    uint32_t qh;
+    asm("{ .reg .pred p;              \n"
+        "setp.ne.u32 p, %5, 0;        \n"
+        "@p ld.global.v2.u32 {%0, %1}, [%3]; \n"
+        "@p ld.global.u16 %2, [%4];   \n"
+        "@!p mov.b32 %0, 0;           \n"
+        "@!p mov.b32 %1, 0;           \n"
+        "@!p mov.b32 %2, 0; }         \n"
+        : "=r"(ql.x), "=r"(ql.y), "=r"(qh)
+        : "l"(addr + lane * sizeof(uint2)),
+          "l"(addr + offsetof(s8tc_tile_q5_K, qh) + lane * sizeof(uint16_t)), "r"(int(valid))
+        : "memory");
+    return decode_s8tc_q5_codes(ql, qh);
+}
+#endif
+
 // Fast coalesced unpack helper shared by MMA & FP16-TC prefill dequant!
 template<int GTYPE>
 __device__ __forceinline__ void unpack_s8tc_tile(
@@ -775,15 +811,31 @@ __global__ void __launch_bounds__(256) k_half_to_bf16_inplace(
     }
 }
 
+#if __CUDA_ARCH__ == 750 && defined(Q4SM_SM75_S8TC_PIPE) && Q4SM_SM75_S8TC_PIPE == 1
+template<int GTYPE, int BT, bool PIPE_Q5 = false>
+#else
 template<int GTYPE, int BT>
+#endif
 __device__ __forceinline__ void mma_packed_tile_step(
     const void* __restrict__ tile_ptr,
     const block_q8_1* __restrict__ X_q8, int n_blks, int blk, int active_B,
     int lane, int gid, int gth,
     float acc[BT][4]
+#if __CUDA_ARCH__ == 750 && defined(Q4SM_SM75_S8TC_PIPE) && Q4SM_SM75_S8TC_PIPE == 1
+    , uint4* pipe_codes = nullptr, bool has_next = false
+#endif
 ) {
     uint32_t a0, a1, a2, a3;
     float dw0, dm0, dw1, dm1;
+#if __CUDA_ARCH__ == 750 && defined(Q4SM_SM75_S8TC_PIPE) && Q4SM_SM75_S8TC_PIPE == 1
+    if constexpr (PIPE_Q5) {
+        static_assert(GTYPE == GGML_TYPE_Q5_K);
+        a0 = pipe_codes->x; a1 = pipe_codes->y; a2 = pipe_codes->z; a3 = pipe_codes->w;
+        const auto* t = static_cast<const s8tc_tile_q5_K*>(tile_ptr);
+        float2 f0 = __half22float2(t->dm[gid]), f1 = __half22float2(t->dm[gid + 8]);
+        dw0 = f0.x; dm0 = f0.y; dw1 = f1.x; dm1 = f1.y;
+    } else
+#endif
     unpack_s8tc_tile<GTYPE>(tile_ptr, lane, gid, a0, a1, a2, a3, dw0, dm0, dw1, dm1);
 
     #pragma unroll
@@ -812,6 +864,16 @@ __device__ __forceinline__ void mma_packed_tile_step(
         } else {
             int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
             mma_m16n8k32_s8(s0, s1, s2, s3, a0, a1, a2, a3, b0, b1);
+#if __CUDA_ARCH__ == 750 && defined(Q4SM_SM75_S8TC_PIPE) && Q4SM_SM75_S8TC_PIPE == 1
+            // After the last MMA uses these codes, prepare the next tile while
+            // the current work has only the FP32 accumulation left.
+            if constexpr (PIPE_Q5) {
+                if (bt + 1 == BT) {
+                    auto next = reinterpret_cast<uintptr_t>(tile_ptr) + 4 * sizeof(s8tc_tile_q5_K);
+                    *pipe_codes = load_next_s8tc_q5_codes(next, lane, has_next);
+                }
+            }
+#endif
             if constexpr (GTYPE == GGML_TYPE_Q4_0 || GTYPE == GGML_TYPE_Q4_K || GTYPE == GGML_TYPE_Q5_K) {
                 acc[bt][0] += dw0 * ds0.x * (float)s0 - dm0 * ds0.y;
                 acc[bt][1] += dw0 * ds1.x * (float)s1 - dm0 * ds1.y;
@@ -902,6 +964,18 @@ __global__ void __launch_bounds__(128) k_s8tc_packed_16r_sk4(
     #pragma unroll
     for (int bt = 0; bt < BT; ++bt) acc[bt][0] = acc[bt][1] = acc[bt][2] = acc[bt][3] = 0.0f;
 
+#if __CUDA_ARCH__ == 750 && defined(Q4SM_SM75_S8TC_PIPE) && Q4SM_SM75_S8TC_PIPE == 1
+    if constexpr (GTYPE == GGML_TYPE_Q5_K && (BT == 1 || BT == 4)) {
+        if (wid < n_blks) {
+            const auto* tiles = reinterpret_cast<const s8tc_tile_q5_K*>(tp);
+            uint4 codes = decode_s8tc_q5_codes(tiles[wid].ql[lane], tiles[wid].qh[lane]);
+            for (int blk = wid; blk < n_blks; blk += 4) {
+                mma_packed_tile_step<GTYPE, BT, true>(
+                    tiles + blk, X_sub, n_blks, blk, loc_B, lane, gid, gth, acc, &codes, blk + 4 < n_blks);
+            }
+        }
+    } else
+#endif
     for (int blk = wid; blk < n_blks; blk += 4) {
         mma_packed_tile_step<GTYPE, BT>(tp + (size_t)blk * TB, X_sub, n_blks, blk, loc_B, lane, gid, gth, acc);
     }
