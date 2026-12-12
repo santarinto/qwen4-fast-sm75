@@ -45,28 +45,40 @@ For scale only — different hardware and protocol, not a head-to-head: upstream
 
 ### Cross-engine Qwen4-35B-A3B comparison on Turing (sm_75)
 
-Different GPU counts, quantizations, context lengths, and protocols — treat this as a landscape summary, not a head-to-head ranking. Prefill contexts are named per row; "short" means a short prompt as reported by the source. Rows 1–2 are this fork's saved records; rows 3–5 are prior/external measurements supplied with their sources and are **not** saved run records in this repository.
+Different GPU counts, quantizations, context lengths, and protocols — treat this as a landscape summary, not a head-to-head ranking. Prefill contexts are named per row; "short" means a short prompt as reported by the source. Our UD-IQ4_XS rows are this fork's saved records (linked below); the baseline rows are prior/external measurements supplied with their sources and are **not** saved run records in this repository.
 
-| Engine / setup | Quantization | Prefill | Decode | Speculative decode | Source |
-|---|---|---:|---:|---:|---|
-| qwen4-fast-sm75, 1× Quadro RTX 6000 (24 GB) | GSQ-RCO-IQ3_XXS (14.0 GiB) | 1,068 tok/s (@2116, BF16 KV) | 102.7 tok/s nospec (@2116) | 184.4 tok/s DFlash2 (@2116, avg. accept 2.91) | [speed record](benchmarks/sm75/q4sm32-speed-paired.json), [pack/fit record](benchmarks/sm75/q4sm32-pack-and-fit.json) |
-| qwen4-fast-sm75, 1× Quadro RTX 6000 (24 GB) | UD-IQ4_XS (19.2 GiB) | 1,348 tok/s (@2116, BF16 KV); 1,328.4–1,329.3 tok/s (@4K, INT8 KV) | 105.3 tok/s nospec (@2116, BF16 KV); 105.5 tok/s nospec (@4K, INT8 KV) | 201.7 tok/s DFlash2 (@2116, avg. accept 2.91); 142.7–142.9 tok/s DFlash2 (@4K, INT8 KV, avg. accept 2.067) | [speed record](benchmarks/sm75/q4sm32-speed-paired.json), [4K INT8 record](benchmarks/sm75/qsa-ple-s8tc-4k-int8.json), [pack/fit record](benchmarks/sm75/q4sm32-pack-and-fit.json) |
-| llama.cpp, 2× Quadro RTX 6000 (48 GB total) | UD-Q4_K_M (35 GB) | 1,235 tok/s (@32K); 1,101 tok/s (@100K) | ~72 tok/s (short); 66.8 tok/s (@32K) | — | Prior local bench on the same 2× RTX 6000 host, Dec 5 2026 (supplied summary) |
-| Strata, 2× Quadro RTX 6000 (48 GB total), `--gpu 0,1` | Balanced / Ultra presets | — | Balanced: 80 tok/s (short), 58.6 tok/s (@32K); Ultra: 62 tok/s (short), 38 tok/s (@32K) | — | Prior local bench on the same 2× RTX 6000 host, Dec 8 2026 (supplied summary) |
-| External community measurement, 1× Quadro RTX 6000 (24 GB) | UD-Q4_K_M (36 GB), 99% RAM expert cache, `--prefill 8192` | 1,909 tok/s (@8K); 2,170 tok/s (@32K); 2,086 tok/s (@64K); 1,159 tok/s (@--prefill 512) | 99.0 tok/s (short); 96.1 tok/s (@32K) | — | [External post](https://x.com/amphibians_o/status/2130661656552522126) |
+**Baseline engine vs qwen4-fast-sm75 (1× Quadro RTX 6000, UD-IQ4_XS)** — our ranges span the saved protocols (nospec decode 105.4–105.8 tok/s @2K–4K, DFlash2 decode 143.0 tok/s @4K INT8 to 201.7 tok/s @2116 BF16, prefill 1,328–1,363 tok/s @2K–4K nospec). Differences are ours ÷ baseline at the labelled operating points.
 
-Not measured here: project-maya's Qwen4 CPU-expert path requires AVX-512 and will not start on a Xeon E5-2690 v4 host CPU.
+| Baseline | Metric | Baseline value | qwen4-fast-sm75 value | Difference (ours vs baseline) |
+|---|---|---:|---:|---:|
+| llama.cpp, 2× RTX 6000 (48 GB), UD-Q4_K_M (35 GB), prior local bench Dec 5 2026 | Prefill | 1,235 tok/s (@32K); 1,101 tok/s (@100K) | 1,328–1,363 tok/s (@4K–2K) | **+8..+10% (1.08×–1.10×)** vs @32K — different context lengths |
+| | Decode (nospec) | ~72 tok/s (short); 66.8 tok/s (@32K) | 105.4–105.8 tok/s (@4K–2K) | **+46..+47% (1.46×–1.47×)** vs short; **+58% (1.58×)** vs @32K |
+| | Decode (our DFlash2 vs their decode) | ~72 tok/s (short) | 143.0 tok/s (@4K INT8) – 201.7 tok/s (@2116 BF16) | **+99..+180% (1.99×–2.80×)** |
+| Strata Balanced, 2× RTX 6000, `--gpu 0,1`, prior local bench Dec 8 2026 | Prefill | — (not measured) | 1,328–1,363 tok/s (@4K–2K) | — |
+| | Decode (nospec) | 80 tok/s (short); 58.6 tok/s (@32K) | 105.4–105.8 tok/s (@4K–2K) | **+32% (1.32×)** vs short; **+80..+81% (1.80×–1.81×)** vs @32K |
+| | Decode (our DFlash2 vs their decode) | 80 tok/s (short) | 143.0–201.7 tok/s (@4K–@2116 protocols) | **+79..+152% (1.79×–2.52×)** |
+| Strata Ultra, 2× RTX 6000, `--gpu 0,1`, prior local bench Dec 8 2026 | Prefill | — (not measured) | 1,328–1,363 tok/s (@4K–2K) | — |
+| | Decode (nospec) | 62 tok/s (short); 38 tok/s (@32K) | 105.4–105.8 tok/s (@4K–2K) | **+70..+71% (1.70×–1.71×)** vs short; **+177..+178% (2.77×–2.78×)** vs @32K |
+| | Decode (our DFlash2 vs their decode) | 62 tok/s (short) | 143.0–201.7 tok/s (@4K–@2116 protocols) | **+131..+225% (2.31×–3.25×)** |
+| External community measurement ([post](https://x.com/amphibians_o/status/2130661656552522126)), 1× RTX 6000, UD-Q4_K_M (36 GB), 99% RAM expert cache, `--prefill 8192` | Prefill | 1,909 tok/s (@8K); 2,170 tok/s (@32K); 2,086 tok/s (@64K); 1,159 tok/s (@--prefill 512) | 1,328–1,363 tok/s (@4K–2K) | **−29..−30% (0.70×–0.71×)** vs @8K; **−37..−39% (0.61×–0.63×)** vs @32K; **+15..+18% (1.15×–1.18×)** vs @--prefill 512 |
+| | Decode (nospec) | 99.0 tok/s (short); 96.1 tok/s (@32K) | 105.4–105.8 tok/s (@4K–2K) | **+6..+7% (1.06×–1.07×)** vs short; **+10% (1.10×)** vs @32K |
+| | Decode (our DFlash2 vs their decode) | 99.0 tok/s (short) | 143.0–201.7 tok/s (@4K–@2116 protocols) | **+44..+104% (1.44×–2.04×)** |
+| project-maya (AJ branch) | Decode | N/A | N/A | N/A — requires AVX-512 for Qwen4 CPU experts; fails to start on a Xeon E5-2690 v4 host |
+
+Our saved records behind the qwen4-fast-sm75 column: [2116-token BF16 paired record](benchmarks/sm75/q4sm32-speed-paired.json), [4K INT8 record](benchmarks/sm75/qsa-ple-s8tc-4k-int8.json), [pack/fit record](benchmarks/sm75/q4sm32-pack-and-fit.json), and the [Q4SM-33 sweep record](benchmarks/sm75/q4sm33-quant-sweep.json) below. Context lengths (ours @2K–4K/@2116 vs baselines @32K and up, except where labelled short), quantizations (ours UD-IQ4_XS vs UD-Q4_K_M / Strata presets), KV formats, and GPU counts (ours 1×24 GB vs 2×48 GB for llama.cpp/Strata) differ per row; the percentages compare only the labelled operating points.
+
+Next step toward a 1-to-1 comparison: measure our engine with UD-IQ4_XS at 32K tokens (INT8 KV, 1× RTX 6000) and llama.cpp with UD-Q4_K_M on 1× RTX 6000, using the same prompt and generated-token budget in both engines.
 
 #### Single-GPU multi-quant sweep on sm_75 (Q4SM-33, INT8 KV)
 
 Fresh unified runs on 1× Quadro RTX 6000 for four hot-resident `.q4iq` packs: synthetic 2048- and 4096-token prompts, 32 generated tokens, INT8 KV at max_seq 65536, chunk 64, forced S8TC, greedy; means of the three post-warm-up rows per cell ([record](benchmarks/sm75/q4sm33-quant-sweep.json)). Prefill columns show the nospec-run aggregates (DFlash2-run prefill rows are in the record). All packs kept 10,240/10,240 experts resident (100 % VRAM) in every cell. DFlash2 acceptance on these synthetic prompts is context-dependent and is shown per cell.
 
-| Pack (`.q4iq` file) | Prefill @2K | Prefill @4K | Decode nospec @2K | Decode nospec @4K | Decode DFlash2 @2K | Decode DFlash2 @4K |
-|---|---:|---:|---:|---:|---:|---:|
-| UD-IQ2_XS (12.286 GiB) | 1091.0 | 1071.3 | 100.9 | 100.7 | 120.4 (accept 1.82) | 139.8 (accept 2.21) |
-| GSQ-RCO-IQ3_XXS (14.008 GiB) | 1075.4 | 1052.8 | 103.2 | 102.9 | 152.1 (accept 2.38) | 246.1 (accept 3.88) |
-| UD-IQ4_XS (19.170 GiB) | 1363.4 | 1328.2 | 105.8 | 105.4 | 133.8 (accept 1.94) | 143.0 (accept 2.07) |
-| Cyber-Q4_K_M (20.362 GiB; different fine-tune) | 889.2 | 875.1 | 90.4 | 90.5 | 213.1 (accept 3.88) | 173.5 (accept 3.10) |
+| Pack (`.q4iq` file) | Prefill @2K | Prefill @4K | Decode nospec @2K | Decode nospec @4K | Decode DFlash2 @2K | Decode DFlash2 @4K | DFlash2 vs nospec decode (@2K / @4K) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| UD-IQ2_XS (12.286 GiB) | 1091.0 | 1071.3 | 100.9 | 100.7 | 120.4 (accept 1.82) | 139.8 (accept 2.21) | +19% (1.19×) / +39% (1.39×) |
+| GSQ-RCO-IQ3_XXS (14.008 GiB) | 1075.4 | 1052.8 | 103.2 | 102.9 | 152.1 (accept 2.38) | 246.1 (accept 3.88) | +47% (1.47×) / +139% (2.39×) |
+| UD-IQ4_XS (19.170 GiB) | 1363.4 | 1328.2 | 105.8 | 105.4 | 133.8 (accept 1.94) | 143.0 (accept 2.07) | +26% (1.26×) / +36% (1.36×) |
+| Cyber-Q4_K_M (20.362 GiB; different fine-tune) | 889.2 | 875.1 | 90.4 | 90.5 | 213.1 (accept 3.88) | 173.5 (accept 3.10) | +136% (2.36×) / +92% (1.92×) |
 
 Not in this hot-resident sweep: UD-IQ2_M (its `IQ2_M` tensor type is absent from the `.q4iq` packer type table) and UD-Q5_K_M (synthetic Q5_K experts estimate 20.625 GiB, only ~95.8 % resident at 4096 INT8 on a 24 GB card). See the record for per-row values and ready VRAM.
 
