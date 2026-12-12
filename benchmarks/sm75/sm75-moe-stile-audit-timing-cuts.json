@@ -1,0 +1,149 @@
+{
+  "source": "Per-kernel timing cuts extracted from the baseline 4K INT8 Nsight traces behind the stand receipt (benchmarks/sm75/qsa-ple-s8tc-4k-int8.json); raw traces retained on the stand",
+  "revision": "95fc832d88b77abe2387ba193ffcd665d9e92f94",
+  "gpu": "Quadro RTX 6000",
+  "cuda": "12.8.1",
+  "driver": "620.73.04",
+  "nsys": "2025.3.1.90",
+  "prompt_tokens": 4096,
+  "generated_tokens": 32,
+  "max_seq": 65536,
+  "prefill_chunk": 64,
+  "kv": "int8",
+  "model_pack": "UD-IQ4_XS",
+  "embed_uva": true,
+  "matmul": "s8tc",
+  "kernels": {
+    "gate_up": "k_moe_gu_silu_s8tc_stile<(int)23>",
+    "down": "k_moe_down_s8tc_stile<(int)12>"
+  },
+  "window_definitions": {
+    "whole_trace": "sum of kernel durations over the full profiled request (cuda_gpu_kern_sum totals)",
+    "prefill_window": "kernels starting before the 65th PLE lookup (index 64); the 4096-token prefill has 65 chunks, so this cutoff excludes part of the last chunk (approximate attribution)",
+    "decode_region": "kernels starting at or after the 65th PLE lookup",
+    "steady_window_ple70_71": "kernels between PLE lookups 70 and 71 (0-based indices 70 and 71); consecutive PLE lookups straddle two forwards, so this is an attribution estimate"
+  },
+  "cuts": {
+    "nospec": {
+      "whole_trace": {
+        "gate_up": {
+          "ms": 841.742,
+          "calls": 3880
+        },
+        "down": {
+          "ms": 381.734,
+          "calls": 3880
+        }
+      },
+      "prefill_window": {
+        "gate_up": {
+          "ms": 786.831,
+          "calls": 2561
+        },
+        "down": {
+          "ms": 354.11,
+          "calls": 2561
+        }
+      },
+      "decode_region": {
+        "gate_up": {
+          "ms": 54.911,
+          "calls": 1319
+        },
+        "down": {
+          "ms": 27.623,
+          "calls": 1319
+        }
+      },
+      "steady_window_ple70_71": {
+        "wall_ms": 9.813,
+        "gate_up": {
+          "ms": 1.014,
+          "calls": 40
+        },
+        "down": {
+          "ms": 0.548,
+          "calls": 40
+        }
+      }
+    },
+    "dflash2": {
+      "whole_trace": {
+        "gate_up": {
+          "ms": 848.109,
+          "calls": 3240
+        },
+        "down": {
+          "ms": 384.672,
+          "calls": 3240
+        }
+      },
+      "prefill_window": {
+        "gate_up": {
+          "ms": 788.043,
+          "calls": 2561
+        },
+        "down": {
+          "ms": 355.115,
+          "calls": 2561
+        }
+      },
+      "decode_region": {
+        "gate_up": {
+          "ms": 60.066,
+          "calls": 679
+        },
+        "down": {
+          "ms": 29.557,
+          "calls": 679
+        }
+      },
+      "steady_window_ple70_71": {
+        "wall_ms": 14.511,
+        "gate_up": {
+          "ms": 2.268,
+          "calls": 40
+        },
+        "down": {
+          "ms": 1.171,
+          "calls": 40
+        }
+      }
+    }
+  },
+  "derived_claims": {
+    "prefill_share_percent": {
+      "nospec": {
+        "gate_up": 93.48,
+        "down": 92.76
+      },
+      "dflash2": {
+        "gate_up": 92.92,
+        "down": 92.32
+      }
+    },
+    "steady_gate_up_10pct_saving_ms": 0.227,
+    "steady_saving_percent_of_wall": 1.56,
+    "doc_rounded_values_check": {
+      "gate_up_total_range_ms": [
+        842,
+        848
+      ],
+      "down_total_range_ms": [
+        382,
+        385
+      ],
+      "prefill_window_ms_dflash2": {
+        "gate_up": 788,
+        "down": 355
+      },
+      "steady_gate_up_ms_dflash2": 2.27,
+      "steady_wall_ms_dflash2": 14.51
+    }
+  },
+  "notes": [
+    "The audit doc's 788 ms / 355 ms prefill figures are the DFlash2-mode window values rounded (788.043 / 355.115 ms); the nospec-mode windows are 786.831 / 354.110 ms.",
+    "The audit doc's steady 2.27 ms gate/up figure is the DFlash2 steady window (2.268 ms, 40 calls); the same window's down value is 1.171 ms (40 calls) and was not used in the doc's gate/up saving estimate.",
+    "Prefill share is about 93% for gate/up in both modes (92.92% DFlash2, 93.48% nospec) and 92.32-92.76% for down."
+  ]
+}
