@@ -41,6 +41,8 @@ The Quadro RTX 6000 stand used CUDA 12.8.1, driver 620.73.04 and Nsight Systems 
 | Linear DFlash2 | Decode tok/s | 143.02 (142.9–143.2) | 141.77 (141.7–141.9) | 0.991 |
 | Linear DFlash2 | Mean accepted | 2.067 | 2.067 | 1.000 |
 
+Per-run measurements behind this table (both builds, both run orders), the aggregate means/ratios, parity hash, memcheck and STACK/LOCAL checks, and Q5_K SK4 kernel totals are recorded in [qsa-ple-s8tc-pipe-ab.json](../../benchmarks/sm75/qsa-ple-s8tc-pipe-ab.json).
+
 Each timing cell has six post-warm-up measurements across the original and reversed orders. Decode throughput fell by 0.82–0.89% in the reversed repeat, in the same direction as the original run. Generated IDs matched across the tested builds.
 
 Whole-trace totals for BF16-output `k_s8tc_packed_16r_sk4<Q5_K, BT, false>`:

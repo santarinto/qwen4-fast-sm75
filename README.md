@@ -62,6 +62,7 @@ For scale only — different hardware and protocol, not a head-to-head: upstream
 - [Turing sm_75 port research and staged plan](docs/REPORT-sm75.md)
 - [Turing architecture opportunities audit (ranked experiments + stand protocol)](docs/research/SM75-ARCH-OPPORTUNITIES.md)
 - [Q4SM-32: IQ4_XS repack study for sm_75 — recipes, measured fit/speed/quality](docs/research/SM75-REPACK-IQ4XS.md)
+- [Turing QSA/PLE and packed S8TC study, incl. the rejected Q5_K lookahead A/B](docs/research/SM75-QSA-PLE-S8TC.md)
 - [VRAM fit calculator for .q4iq packs](tools/iq_pack_budget.py)
 - [Saved sm_75 run records](benchmarks/sm75/)
 - [Archived upstream README](docs/UPSTREAM_README.md)
