@@ -2,28 +2,68 @@
 
 A fork of [chenwainuo/qwen4_fast](https://github.com/chenwainuo/qwen4_fast), licensed under the [Apache License 2.0](LICENSE). Thanks to **chenwainuo** for the original inference engines, kernels, documentation, and benchmark work. Upstream attribution and the license are retained.
 
-The goal of this fork is to explore and implement a port of the inference engine to **NVIDIA Turing, compute capability sm_75**: GeForce RTX 20xx, Quadro RTX, and TITAN RTX GPUs. Multi-GPU support is a longer-term goal.
+## Focus and Target Models
 
-> **Preliminary S1: first end-to-end decode on a single Quadro RTX 6000 (sm_75).**
->
-> `nospec`, B=1, BF16 KV, temp=0: **104.2 tok/s**, 10-token prompt / 32 output tokens, SHA `4553ca0`. See the [first measured run](benchmarks/sm75/s1-first-decode-4553ca0.json). Correctness/repeatability and the 2051 boundary are still being verified; long-context speed has not been measured yet.
->
-> This is a preliminary source-build result, not a release qualification. The upstream installers and prebuilt binaries do not provide sm_75 support; multi-GPU inference is not implemented.
+This fork optimizes the inference engine for **NVIDIA Turing (compute capability sm_75)**: GeForce RTX 20xx, Quadro RTX, and TITAN RTX GPUs. The work covers Turing kernels, quantization-recipe selection for 24 GiB cards, and long-context serving on a single card first; multi-GPU support (including NVLink) is the next step after the single-card path.
 
-Apart from the explicitly linked Turing measurements above, benchmark figures in the inherited documentation and web dashboard are **upstream results**. NVIDIA results were obtained on **Ampere or newer architectures**; separate Apple Silicon results use Metal. Those upstream results have not been verified on Turing and must not be used as sm_75 performance or compatibility claims.
+Priority target models, in order:
 
-The original upstream README, including its feature descriptions, benchmark tables, and setup instructions, is preserved in [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md). Promotional media has been removed and relative links adjusted. Those setup instructions describe supported upstream hardware, not the unfinished Turing port.
+1. **Qwen4 (Qwen4-35B-A3B)** — active. We select quantization recipes for sm_75 and publish measured per-quantization sm_75 speeds with saved run records in [benchmarks/sm75/](benchmarks/sm75/), compared against official/upstream figures where the hardware and protocol allow a meaningful contrast.
+2. **GLM-5.3-Flash** — planned target for sm_75 optimization. No sm_75 bring-up or measurements yet.
+3. **HY4-Flash** — planned target for sm_75 optimization. No sm_75 bring-up or measurements yet.
+
+Apart from the explicitly linked Turing measurements below, benchmark figures in the inherited documentation and web dashboard are **upstream results**. NVIDIA upstream results were obtained on **Ampere or newer architectures**; separate Apple Silicon results use Metal. Those upstream results have not been verified on Turing and must not be used as sm_75 performance or compatibility claims.
+
+The original upstream README, including its feature descriptions, benchmark tables, and setup instructions, is preserved in [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md). Promotional media has been removed and relative links adjusted. Those setup instructions describe supported upstream hardware, not the Turing port.
+
+## Progress and Measured sm_75 Results
+
+All sm_75 numbers below were measured on a single Quadro RTX 6000 (sm_75) and link to their saved run records. This is bring-up and research evidence, not a release qualification.
+
+| Stage | Result (record) |
+|---|---|
+| S1 first end-to-end decode (`4553ca0`, nospec B=1, BF16 KV, temp=0) | **104.2 tok/s** decode, 10-token prompt / 32 output tokens ([record](benchmarks/sm75/s1-first-decode-4553ca0.json)) |
+| S1 repeatability suite (`4553ca0`) | 480 output IDs over 5 prompts; 320 reset/fresh-process comparisons, zero mismatches ([record](benchmarks/sm75/s1-nospec-4553ca0.json)) |
+| S1 GSM8K-200 baseline (`0c0bf6a`) | **195/200 (97.5 %)**, greedy, thinking off ([record](benchmarks/sm75/s1-review-0c0bf6a.json)) |
+| Linear DFlash2 verify on sm_75 (Phase 1) and suffix/hybrid decoding (Phase 2a) | Merged to `main` (PR #13, PR #15). Saved paired runs show nospec vs DFlash2 token equality; full hardware parity and sanitizer checks remain open in the phase guides. No throughput numbers are claimed here because no paired speed record for hybrid is saved under `benchmarks/sm75/` yet. |
+
+Quantization comparison on sm_75 (Q4SM-32, paired greedy runs, BF16 KV at max_seq 4096 unless noted; [pack/fit record](benchmarks/sm75/q4sm32-pack-and-fit.json), [speed record](benchmarks/sm75/q4sm32-speed-paired.json), [GSM8K record](benchmarks/sm75/q4sm32-gsm8k200.json), [KLD record](benchmarks/sm75/q4sm32-kld-pairwise.json)):
+
+| Metric | GSQ-RCO-IQ3_XXS (current) | UD-IQ4_XS (candidate) |
+|---|---:|---:|
+| `.q4iq` file size | 14.008 GiB | 19.170 GiB |
+| Routed experts in VRAM | 11.277 GiB (3.01 bpw) | 16.250 GiB (4.33 bpw) |
+| Fit @65536 INT8 KV | 15.15 GiB used, 100 % experts resident | 19.35 GiB used, 100 % experts resident |
+| Decode @2116-token prompt (nospec) | 102.7 tok/s | 105.3 tok/s (+2.5 %) |
+| Prefill @2116 tokens | 1068 tok/s | 1348 tok/s (+26 %) |
+| DFlash2 decode @2116 tokens | 184.4 tok/s | 201.7 tok/s (+9.4 %, avg. accept 2.91 both) |
+| GSM8K-200 | 195/200 | 197/200 |
+
+Quality/KLD notes from the same records: pairwise KL(current ‖ candidate) is 0.054 (assistant) / 0.206 (WikiText-2) with candidate perplexity closer to the BF16 reference on both tracks. Against BF16 itself, only the current pack has a saved measurement (mean KLD 0.054 / 0.184 in [benchmarks/quality/kld_vs_bf16.json](benchmarks/quality/kld_vs_bf16.json)); a BF16-reference KLD for UD-IQ4_XS is still pending a BF16-capable stand. Gate A parity (nospec vs DFlash2 token equality) held with 0 mismatches for both packs in the paired runs.
+
+For scale only — different hardware and protocol, not a head-to-head: upstream measured UD-IQ4_XS hybrid decoding on an **RTX 3090 (Ampere sm_86, 24 GB)** at 380.6 tok/s short decode and 5,913 tok/s 4K prefill (64K context, INT8 KV; see [docs/BENCHMARKS.md](docs/BENCHMARKS.md), section 2.1). The sm_75 figures above use single-card nospec/linear-DFlash2 greedy protocols (verify width capped at 8 rows on sm_75), so the two sets describe different operating points.
+
+## Reference Hardware / Test Bench
+
+- 2× Quadro RTX 6000 (24 GB VRAM each, sm_75); current measured runs use a single Quadro RTX 6000, and multi-GPU is next.
+- **System RAM:** upgrading to 256 GB (additional DIMMs on hand, to be installed alongside the NVLink bridge).
 
 ## Current work
 
-- The [sm_75 research report](docs/REPORT-sm75.md) is complete; [S0 compile-only checks](docs/SM75_BUILD.md) document the first implementation step.
-- Preserve the project's speculative parity, accuracy, and memory verification requirements throughout implementation.
+- Qwen4 on sm_75: UD-IQ4_XS is characterized (fit, speed, quality) as the 24 GiB candidate default in [docs/research/SM75-REPACK-IQ4XS.md](docs/research/SM75-REPACK-IQ4XS.md); the GSQ-IQ3 mixed pack remains the regression baseline and the ≤16 GiB option.
+- Next single-card work follows the ranked experiments in [docs/research/SM75-ARCH-OPPORTUNITIES.md](docs/research/SM75-ARCH-OPPORTUNITIES.md), with the standalone probes in [benchmarks/sm75_arch_probe/](benchmarks/sm75_arch_probe/).
+- GLM-5.3-Flash and HY4-Flash sm_75 bring-up (planned targets above).
+- Preserve the project's speculative parity, accuracy, and memory verification requirements throughout implementation (see [AGENTS.md](AGENTS.md)).
 - Evaluate multi-GPU options separately after establishing a viable Turing path.
 
 ## Documentation
 
 - [S0 compile-only build checks and remaining runtime work](docs/SM75_BUILD.md)
 - [Turing sm_75 port research and staged plan](docs/REPORT-sm75.md)
+- [Turing architecture opportunities audit (ranked experiments + stand protocol)](docs/research/SM75-ARCH-OPPORTUNITIES.md)
+- [Q4SM-32: IQ4_XS repack study for sm_75 — recipes, measured fit/speed/quality](docs/research/SM75-REPACK-IQ4XS.md)
+- [VRAM fit calculator for .q4iq packs](tools/iq_pack_budget.py)
+- [Saved sm_75 run records](benchmarks/sm75/)
 - [Archived upstream README](docs/UPSTREAM_README.md)
 - [Upstream benchmark methodology and results](docs/BENCHMARKS.md)
 - [Historical upstream engineering report](BENCHMARK_REPORT.md)
