@@ -8,7 +8,7 @@ This fork optimizes the inference engine for **NVIDIA Turing (compute capability
 
 ### Supported now
 
-- **Qwen4-35B-A3B on sm_75 (1× Quadro RTX 6000)** — nospec + linear DFlash2 decoding. Hot-resident packs fit fully in VRAM (UD-IQ2_XS, GSQ-RCO-IQ3_XXS, UD-IQ4_XS; Cyber-Q4_K_M is a different fine-tune, also hot-resident). Heavy packs (UD-Q4_K_XL, UD-Q5_K_XL, UD-Q6_K) run with UVA RAM offload of cold experts. UD-IQ4_XS is the characterized 24 GiB candidate default ([study](docs/research/SM75-REPACK-IQ4XS.md)); GSQ-RCO-IQ3_XXS remains the ≤16 GiB option.
+- **Qwen4-35B-A3B on sm_75 (1× Quadro RTX 6000)** — nospec + linear DFlash2 decoding. Hot-resident packs fit fully in VRAM (UD-IQ2_XS, GSQ-RCO-IQ3_XXS, UD-IQ4_XS; Cyber-Q4_K_M is a different fine-tune, also hot-resident). Heavy packs (UD-Q4_K_XL, UD-Q5_K_XL, UD-Q6_K) run with UVA RAM offload of cold experts. UD-IQ4_XS is the characterized 24 GiB candidate default; GSQ-RCO-IQ3_XXS remains the ≤16 GiB option.
 
 ### Planned
 
@@ -41,17 +41,13 @@ Prefill/Decode are tok/s means across the 2K and 4K cells (32 generated tokens, 
 
 ## Current work
 
-- Next single-card work follows the ranked experiments in [docs/research/SM75-ARCH-OPPORTUNITIES.md](docs/research/SM75-ARCH-OPPORTUNITIES.md), with the standalone probes in [benchmarks/sm75_arch_probe/](benchmarks/sm75_arch_probe/).
+- Next single-card work follows the ranked internal experiment list, with the standalone probes in [benchmarks/sm75_arch_probe/](benchmarks/sm75_arch_probe/).
 - Preserve the project's speculative parity, accuracy, and memory verification requirements throughout implementation (see [AGENTS.md](AGENTS.md)).
 
 ## Documentation
 
 - [sm_75 benchmark records and methodology (full tables, protocol, quality suites)](docs/BENCHMARKS-SM75.md)
 - [S0 compile-only build checks and remaining runtime work](docs/SM75_BUILD.md)
-- [Turing sm_75 port research and staged plan](docs/REPORT-sm75.md)
-- [Turing architecture opportunities audit (ranked experiments + stand protocol)](docs/research/SM75-ARCH-OPPORTUNITIES.md)
-- [Q4SM-32: IQ4_XS repack study for sm_75 — recipes, measured fit/speed/quality](docs/research/SM75-REPACK-IQ4XS.md)
-- [Turing QSA/PLE and packed S8TC study, incl. the rejected Q5_K lookahead A/B](docs/research/SM75-QSA-PLE-S8TC.md)
 - [VRAM fit calculator for .q4iq packs](tools/iq_pack_budget.py)
 - [Saved sm_75 run records](benchmarks/sm75/)
 - [Archived upstream README](docs/UPSTREAM_README.md)
