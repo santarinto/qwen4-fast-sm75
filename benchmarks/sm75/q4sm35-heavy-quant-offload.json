@@ -1,0 +1,1416 @@
+{
+  "task": "Q4SM-35",
+  "date": "2026-12-12",
+  "gpu": "Quadro RTX 6000 (sm_75, 23040 MiB)",
+  "cuda": "12.8.1",
+  "driver": "620.73.04",
+  "kind": "single-gpu-heavy-quant-offload-sweep",
+  "protocol": "greedy temp=0, INT8 KV, max_seq 65536, 32 generated tokens, embed UVA, matmul s8tc, prefill chunk 64; synthetic prompts of 2048 and 4096 tokens (id[i] = 198 + 31*i % 8192), one warm-up plus three measured requests per cell; modes nospec and linear DFlash2 (--no-tree); cold experts offloaded to UVA RAM; engine built from commit 61e86ec82ccd046cbb833f1eba08a3c255575895 with STACK/LOCAL=0 across 693 entries and zero ptxas spills",
+  "power_limit_w": 250,
+  "clock_locked": false,
+  "load_clock_mhz_range": [
+    1275,
+    1620
+  ],
+  "generated_tokens": 32,
+  "max_seq": 65536,
+  "kv": "int8",
+  "embed_uva": true,
+  "matmul": "s8tc",
+  "prefill_chunk": 64,
+  "engine_commit": "61e86ec82ccd046cbb833f1eba08a3c255575895",
+  "dflash_weights": {
+    "file": "dflash2_q4.q4iq",
+    "source": "RadixArk/Qwen4-35B-A3B-Dflash2 drafter pack",
+    "sha256": "315ed661c82d1be9ca05885bb631689ac075f2e732137939a26d355168d4d208",
+    "bytes": 421546496
+  },
+  "packs": {
+    "ud_q4_k_xl": {
+      "label": "UD-Q4_K_XL",
+      "source": "UD-Q4_K_XL GGUF shard 1 (MTP shard stripped by the packer)",
+      "status": "measured",
+      "pack_bytes": 24849726784,
+      "file_gib": 23.143,
+      "experts_gib": 19.922,
+      "experts_bpw_effective": 5.31,
+      "dense_s8tc_packed_gib": 2.151,
+      "cells": {
+        "2048": {
+          "nospec": {
+            "experts_resident": 9386,
+            "experts_total": 10240,
+            "experts_resident_percent": 91.7,
+            "experts_vram_gib": 18.26,
+            "ready_gib": 21.62,
+            "rows": [
+              {
+                "rep": 1,
+                "warmup": true,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 597.0,
+                "decode_tokens_per_s": 61.6,
+                "avg_accept": null,
+                "ttft_s": 3.431
+              },
+              {
+                "rep": 2,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 601.5,
+                "decode_tokens_per_s": 61.6,
+                "avg_accept": null,
+                "ttft_s": 3.405
+              },
+              {
+                "rep": 3,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 600.2,
+                "decode_tokens_per_s": 61.6,
+                "avg_accept": null,
+                "ttft_s": 3.412
+              },
+              {
+                "rep": 4,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 600.1,
+                "decode_tokens_per_s": 61.6,
+                "avg_accept": null,
+                "ttft_s": 3.413
+              }
+            ],
+            "measured_aggregate": {
+              "prefill_tokens_per_s": {
+                "mean": 600.6,
+                "min": 600.1,
+                "max": 601.5,
+                "n": 3
+              },
+              "decode_tokens_per_s": {
+                "mean": 61.6,
+                "min": 61.6,
+                "max": 61.6,
+                "n": 3
+              }
+            }
+          },
+          "dflash2": {
+            "experts_resident": 9242,
+            "experts_total": 10240,
+            "experts_resident_percent": 90.3,
+            "experts_vram_gib": 17.98,
+            "ready_gib": 21.62,
+            "rows": [
+              {
+                "rep": 1,
+                "warmup": true,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 544.6,
+                "decode_tokens_per_s": 59.2,
+                "avg_accept": 2.067,
+                "ttft_s": 3.76
+              },
+              {
+                "rep": 2,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 541.6,
+                "decode_tokens_per_s": 58.9,
+                "avg_accept": 2.067,
+                "ttft_s": 3.781
+              },
+              {
+                "rep": 3,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 544.1,
+                "decode_tokens_per_s": 58.9,
+                "avg_accept": 2.067,
+                "ttft_s": 3.764
+              },
+              {
+                "rep": 4,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 543.4,
+                "decode_tokens_per_s": 58.9,
+                "avg_accept": 2.067,
+                "ttft_s": 3.769
+              }
+            ],
+            "measured_aggregate": {
+              "prefill_tokens_per_s": {
+                "mean": 543.03,
+                "min": 541.6,
+                "max": 544.1,
+                "n": 3
+              },
+              "decode_tokens_per_s": {
+                "mean": 58.9,
+                "min": 58.9,
+                "max": 58.9,
+                "n": 3
+              },
+              "avg_accept": {
+                "mean": 2.07,
+                "min": 2.067,
+                "max": 2.067,
+                "n": 3
+              }
+            }
+          }
+        },
+        "4096": {
+          "nospec": {
+            "experts_resident": 9386,
+            "experts_total": 10240,
+            "experts_resident_percent": 91.7,
+            "experts_vram_gib": 18.26,
+            "ready_gib": 21.62,
+            "rows": [
+              {
+                "rep": 1,
+                "warmup": true,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 588.4,
+                "decode_tokens_per_s": 61.1,
+                "avg_accept": null,
+                "ttft_s": 6.961
+              },
+              {
+                "rep": 2,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 589.6,
+                "decode_tokens_per_s": 61.0,
+                "avg_accept": null,
+                "ttft_s": 6.947
+              },
+              {
+                "rep": 3,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 590.3,
+                "decode_tokens_per_s": 61.0,
+                "avg_accept": null,
+                "ttft_s": 6.939
+              },
+              {
+                "rep": 4,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 591.3,
+                "decode_tokens_per_s": 61.0,
+                "avg_accept": null,
+                "ttft_s": 6.928
+              }
+            ],
+            "measured_aggregate": {
+              "prefill_tokens_per_s": {
+                "mean": 590.4,
+                "min": 589.6,
+                "max": 591.3,
+                "n": 3
+              },
+              "decode_tokens_per_s": {
+                "mean": 61.0,
+                "min": 61.0,
+                "max": 61.0,
+                "n": 3
+              }
+            }
+          },
+          "dflash2": {
+            "experts_resident": 9242,
+            "experts_total": 10240,
+            "experts_resident_percent": 90.3,
+            "experts_vram_gib": 17.98,
+            "ready_gib": 21.62,
+            "rows": [
+              {
+                "rep": 1,
+                "warmup": true,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 544.4,
+                "decode_tokens_per_s": 68.1,
+                "avg_accept": 2.385,
+                "ttft_s": 7.524
+              },
+              {
+                "rep": 2,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 546.6,
+                "decode_tokens_per_s": 68.3,
+                "avg_accept": 2.385,
+                "ttft_s": 7.493
+              },
+              {
+                "rep": 3,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 546.0,
+                "decode_tokens_per_s": 68.2,
+                "avg_accept": 2.385,
+                "ttft_s": 7.502
+              },
+              {
+                "rep": 4,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 546.4,
+                "decode_tokens_per_s": 68.3,
+                "avg_accept": 2.385,
+                "ttft_s": 7.497
+              }
+            ],
+            "measured_aggregate": {
+              "prefill_tokens_per_s": {
+                "mean": 546.33,
+                "min": 546.0,
+                "max": 546.6,
+                "n": 3
+              },
+              "decode_tokens_per_s": {
+                "mean": 68.27,
+                "min": 68.2,
+                "max": 68.3,
+                "n": 3
+              },
+              "avg_accept": {
+                "mean": 2.38,
+                "min": 2.385,
+                "max": 2.385,
+                "n": 3
+              }
+            }
+          }
+        }
+      }
+    },
+    "ud_q5_k_xl": {
+      "label": "UD-Q5_K_XL",
+      "source": "UD-Q5_K_XL GGUF shard 1 (MTP shard stripped by the packer)",
+      "status": "measured",
+      "pack_bytes": 27724356928,
+      "file_gib": 25.82,
+      "experts_gib": 22.484,
+      "experts_bpw_effective": 6.0,
+      "dense_s8tc_packed_gib": 2.24,
+      "cells": {
+        "2048": {
+          "nospec": {
+            "experts_resident": 8275,
+            "experts_total": 10240,
+            "experts_resident_percent": 80.8,
+            "experts_vram_gib": 18.17,
+            "ready_gib": 21.62,
+            "rows": [
+              {
+                "rep": 1,
+                "warmup": true,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 252.5,
+                "decode_tokens_per_s": 31.4,
+                "avg_accept": null,
+                "ttft_s": 8.11
+              },
+              {
+                "rep": 2,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 253.1,
+                "decode_tokens_per_s": 31.5,
+                "avg_accept": null,
+                "ttft_s": 8.091
+              },
+              {
+                "rep": 3,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 253.1,
+                "decode_tokens_per_s": 31.5,
+                "avg_accept": null,
+                "ttft_s": 8.09
+              },
+              {
+                "rep": 4,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 253.5,
+                "decode_tokens_per_s": 31.5,
+                "avg_accept": null,
+                "ttft_s": 8.079
+              }
+            ],
+            "measured_aggregate": {
+              "prefill_tokens_per_s": {
+                "mean": 253.23,
+                "min": 253.1,
+                "max": 253.5,
+                "n": 3
+              },
+              "decode_tokens_per_s": {
+                "mean": 31.5,
+                "min": 31.5,
+                "max": 31.5,
+                "n": 3
+              }
+            }
+          },
+          "dflash2": {
+            "experts_resident": 8149,
+            "experts_total": 10240,
+            "experts_resident_percent": 79.6,
+            "experts_vram_gib": 17.89,
+            "ready_gib": 21.62,
+            "rows": [
+              {
+                "rep": 1,
+                "warmup": true,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 245.5,
+                "decode_tokens_per_s": 50.8,
+                "avg_accept": 3.444,
+                "ttft_s": 8.342
+              },
+              {
+                "rep": 2,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 246.5,
+                "decode_tokens_per_s": 50.8,
+                "avg_accept": 3.444,
+                "ttft_s": 8.309
+              },
+              {
+                "rep": 3,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 246.5,
+                "decode_tokens_per_s": 50.8,
+                "avg_accept": 3.444,
+                "ttft_s": 8.308
+              },
+              {
+                "rep": 4,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 246.5,
+                "decode_tokens_per_s": 50.9,
+                "avg_accept": 3.444,
+                "ttft_s": 8.31
+              }
+            ],
+            "measured_aggregate": {
+              "prefill_tokens_per_s": {
+                "mean": 246.5,
+                "min": 246.5,
+                "max": 246.5,
+                "n": 3
+              },
+              "decode_tokens_per_s": {
+                "mean": 50.83,
+                "min": 50.8,
+                "max": 50.9,
+                "n": 3
+              },
+              "avg_accept": {
+                "mean": 3.44,
+                "min": 3.444,
+                "max": 3.444,
+                "n": 3
+              }
+            }
+          }
+        },
+        "4096": {
+          "nospec": {
+            "experts_resident": 8275,
+            "experts_total": 10240,
+            "experts_resident_percent": 80.8,
+            "experts_vram_gib": 18.17,
+            "ready_gib": 21.62,
+            "rows": [
+              {
+                "rep": 1,
+                "warmup": true,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 257.1,
+                "decode_tokens_per_s": 33.1,
+                "avg_accept": null,
+                "ttft_s": 15.931
+              },
+              {
+                "rep": 2,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 252.7,
+                "decode_tokens_per_s": 32.7,
+                "avg_accept": null,
+                "ttft_s": 16.21
+              },
+              {
+                "rep": 3,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 252.6,
+                "decode_tokens_per_s": 32.7,
+                "avg_accept": null,
+                "ttft_s": 16.214
+              },
+              {
+                "rep": 4,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 252.9,
+                "decode_tokens_per_s": 32.7,
+                "avg_accept": null,
+                "ttft_s": 16.198
+              }
+            ],
+            "measured_aggregate": {
+              "prefill_tokens_per_s": {
+                "mean": 252.73,
+                "min": 252.6,
+                "max": 252.9,
+                "n": 3
+              },
+              "decode_tokens_per_s": {
+                "mean": 32.7,
+                "min": 32.7,
+                "max": 32.7,
+                "n": 3
+              }
+            }
+          },
+          "dflash2": {
+            "experts_resident": 8149,
+            "experts_total": 10240,
+            "experts_resident_percent": 79.6,
+            "experts_vram_gib": 17.89,
+            "ready_gib": 21.62,
+            "rows": [
+              {
+                "rep": 1,
+                "warmup": true,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 245.0,
+                "decode_tokens_per_s": 29.7,
+                "avg_accept": 2.067,
+                "ttft_s": 16.721
+              },
+              {
+                "rep": 2,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 245.8,
+                "decode_tokens_per_s": 29.7,
+                "avg_accept": 2.067,
+                "ttft_s": 16.666
+              },
+              {
+                "rep": 3,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 245.8,
+                "decode_tokens_per_s": 29.7,
+                "avg_accept": 2.067,
+                "ttft_s": 16.666
+              },
+              {
+                "rep": 4,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 245.8,
+                "decode_tokens_per_s": 29.8,
+                "avg_accept": 2.067,
+                "ttft_s": 16.661
+              }
+            ],
+            "measured_aggregate": {
+              "prefill_tokens_per_s": {
+                "mean": 245.8,
+                "min": 245.8,
+                "max": 245.8,
+                "n": 3
+              },
+              "decode_tokens_per_s": {
+                "mean": 29.73,
+                "min": 29.7,
+                "max": 29.8,
+                "n": 3
+              },
+              "avg_accept": {
+                "mean": 2.07,
+                "min": 2.067,
+                "max": 2.067,
+                "n": 3
+              }
+            }
+          }
+        }
+      }
+    },
+    "ud_q6_k": {
+      "label": "UD-Q6_K",
+      "source": "UD-Q6_K GGUF shard 1 (MTP shard stripped by the packer)",
+      "status": "measured",
+      "pack_bytes": 28865207616,
+      "file_gib": 26.883,
+      "experts_gib": 23.547,
+      "experts_bpw_effective": 6.28,
+      "dense_s8tc_packed_gib": 2.24,
+      "cells": {
+        "2048": {
+          "nospec": {
+            "experts_resident": 7902,
+            "experts_total": 10240,
+            "experts_resident_percent": 77.2,
+            "experts_vram_gib": 18.17,
+            "ready_gib": 21.62,
+            "rows": [
+              {
+                "rep": 1,
+                "warmup": true,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 215.0,
+                "decode_tokens_per_s": 28.1,
+                "avg_accept": null,
+                "ttft_s": 9.523
+              },
+              {
+                "rep": 2,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 215.4,
+                "decode_tokens_per_s": 28.1,
+                "avg_accept": null,
+                "ttft_s": 9.508
+              },
+              {
+                "rep": 3,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 215.3,
+                "decode_tokens_per_s": 28.1,
+                "avg_accept": null,
+                "ttft_s": 9.511
+              },
+              {
+                "rep": 4,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 215.5,
+                "decode_tokens_per_s": 28.1,
+                "avg_accept": null,
+                "ttft_s": 9.505
+              }
+            ],
+            "measured_aggregate": {
+              "prefill_tokens_per_s": {
+                "mean": 215.4,
+                "min": 215.3,
+                "max": 215.5,
+                "n": 3
+              },
+              "decode_tokens_per_s": {
+                "mean": 28.1,
+                "min": 28.1,
+                "max": 28.1,
+                "n": 3
+              }
+            }
+          },
+          "dflash2": {
+            "experts_resident": 7781,
+            "experts_total": 10240,
+            "experts_resident_percent": 76.0,
+            "experts_vram_gib": 17.89,
+            "ready_gib": 21.62,
+            "rows": [
+              {
+                "rep": 1,
+                "warmup": true,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 205.4,
+                "decode_tokens_per_s": 28.6,
+                "avg_accept": 2.385,
+                "ttft_s": 9.97
+              },
+              {
+                "rep": 2,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 206.5,
+                "decode_tokens_per_s": 28.6,
+                "avg_accept": 2.385,
+                "ttft_s": 9.918
+              },
+              {
+                "rep": 3,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 206.5,
+                "decode_tokens_per_s": 28.6,
+                "avg_accept": 2.385,
+                "ttft_s": 9.919
+              },
+              {
+                "rep": 4,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 206.5,
+                "decode_tokens_per_s": 28.6,
+                "avg_accept": 2.385,
+                "ttft_s": 9.917
+              }
+            ],
+            "measured_aggregate": {
+              "prefill_tokens_per_s": {
+                "mean": 206.5,
+                "min": 206.5,
+                "max": 206.5,
+                "n": 3
+              },
+              "decode_tokens_per_s": {
+                "mean": 28.6,
+                "min": 28.6,
+                "max": 28.6,
+                "n": 3
+              },
+              "avg_accept": {
+                "mean": 2.38,
+                "min": 2.385,
+                "max": 2.385,
+                "n": 3
+              }
+            }
+          }
+        },
+        "4096": {
+          "nospec": {
+            "experts_resident": 7902,
+            "experts_total": 10240,
+            "experts_resident_percent": 77.2,
+            "experts_vram_gib": 18.17,
+            "ready_gib": 21.62,
+            "rows": [
+              {
+                "rep": 1,
+                "warmup": true,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 211.3,
+                "decode_tokens_per_s": 28.3,
+                "avg_accept": null,
+                "ttft_s": 19.386
+              },
+              {
+                "rep": 2,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 211.5,
+                "decode_tokens_per_s": 28.2,
+                "avg_accept": null,
+                "ttft_s": 19.37
+              },
+              {
+                "rep": 3,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 211.1,
+                "decode_tokens_per_s": 28.3,
+                "avg_accept": null,
+                "ttft_s": 19.405
+              },
+              {
+                "rep": 4,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 211.5,
+                "decode_tokens_per_s": 28.3,
+                "avg_accept": null,
+                "ttft_s": 19.363
+              }
+            ],
+            "measured_aggregate": {
+              "prefill_tokens_per_s": {
+                "mean": 211.37,
+                "min": 211.1,
+                "max": 211.5,
+                "n": 3
+              },
+              "decode_tokens_per_s": {
+                "mean": 28.27,
+                "min": 28.2,
+                "max": 28.3,
+                "n": 3
+              }
+            }
+          },
+          "dflash2": {
+            "experts_resident": 7781,
+            "experts_total": 10240,
+            "experts_resident_percent": 76.0,
+            "experts_vram_gib": 17.89,
+            "ready_gib": 21.62,
+            "rows": [
+              {
+                "rep": 1,
+                "warmup": true,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 204.0,
+                "decode_tokens_per_s": 35.8,
+                "avg_accept": 2.583,
+                "ttft_s": 20.077
+              },
+              {
+                "rep": 2,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 205.3,
+                "decode_tokens_per_s": 35.7,
+                "avg_accept": 2.583,
+                "ttft_s": 19.947
+              },
+              {
+                "rep": 3,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 205.3,
+                "decode_tokens_per_s": 35.9,
+                "avg_accept": 2.583,
+                "ttft_s": 19.949
+              },
+              {
+                "rep": 4,
+                "warmup": false,
+                "generate_tokens": 32,
+                "prefill_tokens_per_s": 205.3,
+                "decode_tokens_per_s": 35.8,
+                "avg_accept": 2.583,
+                "ttft_s": 19.951
+              }
+            ],
+            "measured_aggregate": {
+              "prefill_tokens_per_s": {
+                "mean": 205.3,
+                "min": 205.3,
+                "max": 205.3,
+                "n": 3
+              },
+              "decode_tokens_per_s": {
+                "mean": 35.8,
+                "min": 35.7,
+                "max": 35.9,
+                "n": 3
+              },
+              "avg_accept": {
+                "mean": 2.58,
+                "min": 2.583,
+                "max": 2.583,
+                "n": 3
+              }
+            }
+          }
+        }
+      }
+    },
+    "uncensored_q8_0": {
+      "label": "Uncensored-Q8_0 (fine-tune)",
+      "source": "kitaniai Uncensored-Q8_0 GGUF (different fine-tune; split by layers across two shards)",
+      "status": "pack_failed",
+      "pack_error": {
+        "rc": 1,
+        "reason": "pack_gguf_iq.py raised KeyError: 'blk.18.hc_attn_norm.weight': this GGUF is split by layers across two shards (shard 1 covers layers up to 18), while the packer expects a single-file GGUF whose first shard contains all layers; no bench cells were run and no packer code was changed"
+      },
+      "cells": {}
+    }
+  },
+  "timing_rows": [
+    {
+      "pack": "ud_q4_k_xl",
+      "context_tokens": 2048,
+      "mode": "nospec",
+      "rep": 1,
+      "warmup": true,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 597.0,
+      "decode_tokens_per_s": 61.6,
+      "avg_accept": null,
+      "ttft_s": 3.431
+    },
+    {
+      "pack": "ud_q4_k_xl",
+      "context_tokens": 2048,
+      "mode": "nospec",
+      "rep": 2,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 601.5,
+      "decode_tokens_per_s": 61.6,
+      "avg_accept": null,
+      "ttft_s": 3.405
+    },
+    {
+      "pack": "ud_q4_k_xl",
+      "context_tokens": 2048,
+      "mode": "nospec",
+      "rep": 3,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 600.2,
+      "decode_tokens_per_s": 61.6,
+      "avg_accept": null,
+      "ttft_s": 3.412
+    },
+    {
+      "pack": "ud_q4_k_xl",
+      "context_tokens": 2048,
+      "mode": "nospec",
+      "rep": 4,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 600.1,
+      "decode_tokens_per_s": 61.6,
+      "avg_accept": null,
+      "ttft_s": 3.413
+    },
+    {
+      "pack": "ud_q4_k_xl",
+      "context_tokens": 2048,
+      "mode": "dflash2",
+      "rep": 1,
+      "warmup": true,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 544.6,
+      "decode_tokens_per_s": 59.2,
+      "avg_accept": 2.067,
+      "ttft_s": 3.76
+    },
+    {
+      "pack": "ud_q4_k_xl",
+      "context_tokens": 2048,
+      "mode": "dflash2",
+      "rep": 2,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 541.6,
+      "decode_tokens_per_s": 58.9,
+      "avg_accept": 2.067,
+      "ttft_s": 3.781
+    },
+    {
+      "pack": "ud_q4_k_xl",
+      "context_tokens": 2048,
+      "mode": "dflash2",
+      "rep": 3,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 544.1,
+      "decode_tokens_per_s": 58.9,
+      "avg_accept": 2.067,
+      "ttft_s": 3.764
+    },
+    {
+      "pack": "ud_q4_k_xl",
+      "context_tokens": 2048,
+      "mode": "dflash2",
+      "rep": 4,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 543.4,
+      "decode_tokens_per_s": 58.9,
+      "avg_accept": 2.067,
+      "ttft_s": 3.769
+    },
+    {
+      "pack": "ud_q4_k_xl",
+      "context_tokens": 4096,
+      "mode": "nospec",
+      "rep": 1,
+      "warmup": true,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 588.4,
+      "decode_tokens_per_s": 61.1,
+      "avg_accept": null,
+      "ttft_s": 6.961
+    },
+    {
+      "pack": "ud_q4_k_xl",
+      "context_tokens": 4096,
+      "mode": "nospec",
+      "rep": 2,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 589.6,
+      "decode_tokens_per_s": 61.0,
+      "avg_accept": null,
+      "ttft_s": 6.947
+    },
+    {
+      "pack": "ud_q4_k_xl",
+      "context_tokens": 4096,
+      "mode": "nospec",
+      "rep": 3,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 590.3,
+      "decode_tokens_per_s": 61.0,
+      "avg_accept": null,
+      "ttft_s": 6.939
+    },
+    {
+      "pack": "ud_q4_k_xl",
+      "context_tokens": 4096,
+      "mode": "nospec",
+      "rep": 4,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 591.3,
+      "decode_tokens_per_s": 61.0,
+      "avg_accept": null,
+      "ttft_s": 6.928
+    },
+    {
+      "pack": "ud_q4_k_xl",
+      "context_tokens": 4096,
+      "mode": "dflash2",
+      "rep": 1,
+      "warmup": true,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 544.4,
+      "decode_tokens_per_s": 68.1,
+      "avg_accept": 2.385,
+      "ttft_s": 7.524
+    },
+    {
+      "pack": "ud_q4_k_xl",
+      "context_tokens": 4096,
+      "mode": "dflash2",
+      "rep": 2,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 546.6,
+      "decode_tokens_per_s": 68.3,
+      "avg_accept": 2.385,
+      "ttft_s": 7.493
+    },
+    {
+      "pack": "ud_q4_k_xl",
+      "context_tokens": 4096,
+      "mode": "dflash2",
+      "rep": 3,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 546.0,
+      "decode_tokens_per_s": 68.2,
+      "avg_accept": 2.385,
+      "ttft_s": 7.502
+    },
+    {
+      "pack": "ud_q4_k_xl",
+      "context_tokens": 4096,
+      "mode": "dflash2",
+      "rep": 4,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 546.4,
+      "decode_tokens_per_s": 68.3,
+      "avg_accept": 2.385,
+      "ttft_s": 7.497
+    },
+    {
+      "pack": "ud_q5_k_xl",
+      "context_tokens": 2048,
+      "mode": "nospec",
+      "rep": 1,
+      "warmup": true,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 252.5,
+      "decode_tokens_per_s": 31.4,
+      "avg_accept": null,
+      "ttft_s": 8.11
+    },
+    {
+      "pack": "ud_q5_k_xl",
+      "context_tokens": 2048,
+      "mode": "nospec",
+      "rep": 2,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 253.1,
+      "decode_tokens_per_s": 31.5,
+      "avg_accept": null,
+      "ttft_s": 8.091
+    },
+    {
+      "pack": "ud_q5_k_xl",
+      "context_tokens": 2048,
+      "mode": "nospec",
+      "rep": 3,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 253.1,
+      "decode_tokens_per_s": 31.5,
+      "avg_accept": null,
+      "ttft_s": 8.09
+    },
+    {
+      "pack": "ud_q5_k_xl",
+      "context_tokens": 2048,
+      "mode": "nospec",
+      "rep": 4,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 253.5,
+      "decode_tokens_per_s": 31.5,
+      "avg_accept": null,
+      "ttft_s": 8.079
+    },
+    {
+      "pack": "ud_q5_k_xl",
+      "context_tokens": 2048,
+      "mode": "dflash2",
+      "rep": 1,
+      "warmup": true,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 245.5,
+      "decode_tokens_per_s": 50.8,
+      "avg_accept": 3.444,
+      "ttft_s": 8.342
+    },
+    {
+      "pack": "ud_q5_k_xl",
+      "context_tokens": 2048,
+      "mode": "dflash2",
+      "rep": 2,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 246.5,
+      "decode_tokens_per_s": 50.8,
+      "avg_accept": 3.444,
+      "ttft_s": 8.309
+    },
+    {
+      "pack": "ud_q5_k_xl",
+      "context_tokens": 2048,
+      "mode": "dflash2",
+      "rep": 3,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 246.5,
+      "decode_tokens_per_s": 50.8,
+      "avg_accept": 3.444,
+      "ttft_s": 8.308
+    },
+    {
+      "pack": "ud_q5_k_xl",
+      "context_tokens": 2048,
+      "mode": "dflash2",
+      "rep": 4,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 246.5,
+      "decode_tokens_per_s": 50.9,
+      "avg_accept": 3.444,
+      "ttft_s": 8.31
+    },
+    {
+      "pack": "ud_q5_k_xl",
+      "context_tokens": 4096,
+      "mode": "nospec",
+      "rep": 1,
+      "warmup": true,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 257.1,
+      "decode_tokens_per_s": 33.1,
+      "avg_accept": null,
+      "ttft_s": 15.931
+    },
+    {
+      "pack": "ud_q5_k_xl",
+      "context_tokens": 4096,
+      "mode": "nospec",
+      "rep": 2,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 252.7,
+      "decode_tokens_per_s": 32.7,
+      "avg_accept": null,
+      "ttft_s": 16.21
+    },
+    {
+      "pack": "ud_q5_k_xl",
+      "context_tokens": 4096,
+      "mode": "nospec",
+      "rep": 3,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 252.6,
+      "decode_tokens_per_s": 32.7,
+      "avg_accept": null,
+      "ttft_s": 16.214
+    },
+    {
+      "pack": "ud_q5_k_xl",
+      "context_tokens": 4096,
+      "mode": "nospec",
+      "rep": 4,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 252.9,
+      "decode_tokens_per_s": 32.7,
+      "avg_accept": null,
+      "ttft_s": 16.198
+    },
+    {
+      "pack": "ud_q5_k_xl",
+      "context_tokens": 4096,
+      "mode": "dflash2",
+      "rep": 1,
+      "warmup": true,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 245.0,
+      "decode_tokens_per_s": 29.7,
+      "avg_accept": 2.067,
+      "ttft_s": 16.721
+    },
+    {
+      "pack": "ud_q5_k_xl",
+      "context_tokens": 4096,
+      "mode": "dflash2",
+      "rep": 2,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 245.8,
+      "decode_tokens_per_s": 29.7,
+      "avg_accept": 2.067,
+      "ttft_s": 16.666
+    },
+    {
+      "pack": "ud_q5_k_xl",
+      "context_tokens": 4096,
+      "mode": "dflash2",
+      "rep": 3,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 245.8,
+      "decode_tokens_per_s": 29.7,
+      "avg_accept": 2.067,
+      "ttft_s": 16.666
+    },
+    {
+      "pack": "ud_q5_k_xl",
+      "context_tokens": 4096,
+      "mode": "dflash2",
+      "rep": 4,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 245.8,
+      "decode_tokens_per_s": 29.8,
+      "avg_accept": 2.067,
+      "ttft_s": 16.661
+    },
+    {
+      "pack": "ud_q6_k",
+      "context_tokens": 2048,
+      "mode": "nospec",
+      "rep": 1,
+      "warmup": true,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 215.0,
+      "decode_tokens_per_s": 28.1,
+      "avg_accept": null,
+      "ttft_s": 9.523
+    },
+    {
+      "pack": "ud_q6_k",
+      "context_tokens": 2048,
+      "mode": "nospec",
+      "rep": 2,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 215.4,
+      "decode_tokens_per_s": 28.1,
+      "avg_accept": null,
+      "ttft_s": 9.508
+    },
+    {
+      "pack": "ud_q6_k",
+      "context_tokens": 2048,
+      "mode": "nospec",
+      "rep": 3,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 215.3,
+      "decode_tokens_per_s": 28.1,
+      "avg_accept": null,
+      "ttft_s": 9.511
+    },
+    {
+      "pack": "ud_q6_k",
+      "context_tokens": 2048,
+      "mode": "nospec",
+      "rep": 4,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 215.5,
+      "decode_tokens_per_s": 28.1,
+      "avg_accept": null,
+      "ttft_s": 9.505
+    },
+    {
+      "pack": "ud_q6_k",
+      "context_tokens": 2048,
+      "mode": "dflash2",
+      "rep": 1,
+      "warmup": true,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 205.4,
+      "decode_tokens_per_s": 28.6,
+      "avg_accept": 2.385,
+      "ttft_s": 9.97
+    },
+    {
+      "pack": "ud_q6_k",
+      "context_tokens": 2048,
+      "mode": "dflash2",
+      "rep": 2,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 206.5,
+      "decode_tokens_per_s": 28.6,
+      "avg_accept": 2.385,
+      "ttft_s": 9.918
+    },
+    {
+      "pack": "ud_q6_k",
+      "context_tokens": 2048,
+      "mode": "dflash2",
+      "rep": 3,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 206.5,
+      "decode_tokens_per_s": 28.6,
+      "avg_accept": 2.385,
+      "ttft_s": 9.919
+    },
+    {
+      "pack": "ud_q6_k",
+      "context_tokens": 2048,
+      "mode": "dflash2",
+      "rep": 4,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 206.5,
+      "decode_tokens_per_s": 28.6,
+      "avg_accept": 2.385,
+      "ttft_s": 9.917
+    },
+    {
+      "pack": "ud_q6_k",
+      "context_tokens": 4096,
+      "mode": "nospec",
+      "rep": 1,
+      "warmup": true,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 211.3,
+      "decode_tokens_per_s": 28.3,
+      "avg_accept": null,
+      "ttft_s": 19.386
+    },
+    {
+      "pack": "ud_q6_k",
+      "context_tokens": 4096,
+      "mode": "nospec",
+      "rep": 2,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 211.5,
+      "decode_tokens_per_s": 28.2,
+      "avg_accept": null,
+      "ttft_s": 19.37
+    },
+    {
+      "pack": "ud_q6_k",
+      "context_tokens": 4096,
+      "mode": "nospec",
+      "rep": 3,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 211.1,
+      "decode_tokens_per_s": 28.3,
+      "avg_accept": null,
+      "ttft_s": 19.405
+    },
+    {
+      "pack": "ud_q6_k",
+      "context_tokens": 4096,
+      "mode": "nospec",
+      "rep": 4,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 211.5,
+      "decode_tokens_per_s": 28.3,
+      "avg_accept": null,
+      "ttft_s": 19.363
+    },
+    {
+      "pack": "ud_q6_k",
+      "context_tokens": 4096,
+      "mode": "dflash2",
+      "rep": 1,
+      "warmup": true,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 204.0,
+      "decode_tokens_per_s": 35.8,
+      "avg_accept": 2.583,
+      "ttft_s": 20.077
+    },
+    {
+      "pack": "ud_q6_k",
+      "context_tokens": 4096,
+      "mode": "dflash2",
+      "rep": 2,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 205.3,
+      "decode_tokens_per_s": 35.7,
+      "avg_accept": 2.583,
+      "ttft_s": 19.947
+    },
+    {
+      "pack": "ud_q6_k",
+      "context_tokens": 4096,
+      "mode": "dflash2",
+      "rep": 3,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 205.3,
+      "decode_tokens_per_s": 35.9,
+      "avg_accept": 2.583,
+      "ttft_s": 19.949
+    },
+    {
+      "pack": "ud_q6_k",
+      "context_tokens": 4096,
+      "mode": "dflash2",
+      "rep": 4,
+      "warmup": false,
+      "generate_tokens": 32,
+      "prefill_tokens_per_s": 205.3,
+      "decode_tokens_per_s": 35.8,
+      "avg_accept": 2.583,
+      "ttft_s": 19.951
+    }
+  ],
+  "notes": [
+    "Baseline single-GPU measurements taken before any 2x GPU / NVLink optimization; cold experts spill to UVA RAM, so expert residency is below 100% for the heavy packs.",
+    "README prefill columns are per-mode averages across the 2K/4K cells: nospec-run prefill in Ours before and DFlash2-run prefill in Ours after (per-cell rows are in this record).",
+    "Uncensored-Q8_0 is a different fine-tune and could not be packed (layer-split GGUF shards vs single-file packer expectation); it was not measured.",
+    "Temporary .q4iq packs were deleted after each quant's cells to bound disk use; pack budgets are recorded per pack above."
+  ]
+}

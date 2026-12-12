@@ -1,7 +1,7 @@
 # sm_75 measurements
 
 Q4SM-7 is an S1 bring-up, not a release qualification. Store directly measured,
-sanitized artifacts here using the protocol in [SM75-S1.md](../../docs/SM75-S1.md).
+sanitized artifacts here using the S1 measurement protocol.
 A build or a skipped GPU run is not an inference result. The first real model
 measurement is preliminary; long-context performance and release quality
 qualification remain unmeasured or unvalidated.

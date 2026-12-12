@@ -95,3 +95,8 @@ cd web && npm ci && npm run build
 
 - Pull request titles and descriptions, commit messages, and comments on pull requests must be written only in English because this repository is public.
 - Communication with Ilya and tracker tasks and logs remain in Russian.
+
+## 6. Внутренние исследования (локально, вне git)
+
+- Внутренние исследования, аудиты, спеки и рабочие отчёты этапов лежат локально в `.research/` (в `.gitignore`, в репозиторий не коммитятся, в публичные доки на них ссылок не ставить).
+- Публичная документация форка остаётся в git: `README.md`, `docs/BENCHMARKS-SM75.md`, `docs/SM75_BUILD.md` и JSON-рекорды в `benchmarks/`.

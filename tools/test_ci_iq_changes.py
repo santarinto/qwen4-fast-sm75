@@ -31,7 +31,7 @@ class ChangeTests(unittest.TestCase):
                 self.assertTrue(affects_cuda_build(path))
 
     def test_docs_benchmarks_web_and_config_skip_ampere(self):
-        for path in ['README.md', 'AGENTS.md', 'docs/REPORT-sm75.md', '.coderabbit.yaml',
+        for path in ['README.md', 'AGENTS.md', 'docs/SM75_BUILD.md', '.coderabbit.yaml',
                      'benchmarks/sm75/result.json', 'web/src/App.tsx', 'web/package-lock.json',
                      'tools/serve.py']:
             with self.subTest(path=path):
