@@ -20,7 +20,7 @@ Earlier records used different protocols and are labelled as such where they app
 Fresh unified runs on 1× Quadro RTX 6000 for four hot-resident `.q4iq` packs ([record](../benchmarks/sm75/q4sm33-quant-sweep.json)). All packs kept 10,240/10,240 experts resident (100 % expert residency) in every cell.
 
 | Pack (`.q4iq` file) | Prefill @2K | Prefill @4K | Decode nospec @2K | Decode nospec @4K | Decode DFlash2 @2K | Decode DFlash2 @4K | DFlash2 vs nospec decode (@2K / @4K) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
+|---|---:|---:|---:|---:|---:|---:|---:|
 | UD-IQ2_XS (12.286 GiB) | 1091.0 | 1071.3 | 100.9 | 100.7 | 120.4 (accept 1.82) | 139.8 (accept 2.21) | +19% (1.19×) / +39% (1.39×) |
 | GSQ-RCO-IQ3_XXS (14.008 GiB) | 1075.4 | 1052.8 | 103.2 | 102.9 | 152.1 (accept 2.38) | 246.1 (accept 3.88) | +47% (1.47×) / +139% (2.39×) |
 | UD-IQ4_XS (19.170 GiB) | 1363.4 | 1328.2 | 105.8 | 105.4 | 133.8 (accept 1.94) | 143.0 (accept 2.07) | +26% (1.26×) / +36% (1.36×) |

@@ -1409,7 +1409,7 @@
   ],
   "notes": [
     "Baseline single-GPU measurements taken before any 2x GPU / NVLink optimization; cold experts spill to UVA RAM, so expert residency is below 100% for the heavy packs.",
-    "Prefill columns in the README table show nospec-run aggregates (DFlash2-run prefill rows are in the per-cell rows).",
+    "README prefill columns are per-mode averages across the 2K/4K cells: nospec-run prefill in Ours before and DFlash2-run prefill in Ours after (per-cell rows are in this record).",
     "Uncensored-Q8_0 is a different fine-tune and could not be packed (layer-split GGUF shards vs single-file packer expectation); it was not measured.",
     "Temporary .q4iq packs were deleted after each quant's cells to bound disk use; pack budgets are recorded per pack above."
   ]
