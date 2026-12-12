@@ -22,6 +22,7 @@ class ChangeTests(unittest.TestCase):
                      'tests/sm75_isa_probe.cu', 'include/kernel.cuh', 'CMakeLists.txt',
                      'native/CMakeLists.txt', 'cmake/config.in', 'native/options.cmake',
                      'Makefile.metal', 'install.sh', 'deploy.ps1', '.github/workflows/ci.yml',
+                     '.github/workflows/compile-iq-sm75.yml',
                      '.github/actions/cuda/action.yml', 'tools/ci_compile_iq.sh',
                      'tools/ci_iq_changes.py', 'tools/test_ci_iq_changes.py',
                      'tools/check_sm75_build.sh', 'windows/project.vcxproj']:
@@ -40,10 +41,20 @@ class ChangeTests(unittest.TestCase):
         self.assertFalse(ampere_required('pull_request', PR, reader)[0])
         reader.assert_called_once_with(BASE, HEAD, merge_base=True)
 
-    def test_push_uses_before_and_after(self):
-        reader = Mock(return_value=['csrc/deleted.cuh'])
-        self.assertTrue(ampere_required('push', {'before': BASE, 'after': HEAD}, reader)[0])
-        reader.assert_called_once_with(BASE, HEAD, merge_base=False)
+    def test_push_to_main_always_builds_without_diff(self):
+        # Pushes land on main: full builds run even for docs-only pushes,
+        # without needing diff endpoints. Only PRs may skip via the diff.
+        for event in [{'before': BASE, 'after': HEAD}, {'before': '0' * 40, 'after': HEAD}, {}]:
+            with self.subTest(event=event):
+                reader = Mock(return_value=['README.md'])
+                self.assertTrue(ampere_required('push', event, reader)[0])
+                reader.assert_not_called()
+
+    def test_workflow_change_on_pr_builds(self):
+        # Changes to this workflow itself must trigger the full CUDA builds.
+        self.assertTrue(ampere_required(
+            'pull_request', PR,
+            Mock(return_value=['.github/workflows/compile-iq-sm75.yml']))[0])
 
     def test_mixed_change_still_builds(self):
         self.assertTrue(ampere_required('pull_request', PR,
