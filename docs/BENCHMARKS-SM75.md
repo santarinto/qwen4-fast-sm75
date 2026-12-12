@@ -49,6 +49,8 @@ llama.cpp 1.1.1-dev commit `4066b9d` via llama-server + `/completion` (`cache_pr
 
 | Quant | Prefill @2K | Prefill @4K | Decode @2K | Decode @4K |
 |---|---:|---:|---:|---:|
+| UD-IQ2_XS | 1852.3 | 1900.3 | 69.6 | 68.4 |
+| UD-IQ4_XS | 2172.9 | 2249.4 | 72.8 | 71.5 |
 | Cyber-Q4_K_M | 2037.9 | 2152.6 | 67.8 | 67.3 |
 | UD-Q4_K_XL | 1367.4 | 1449.6 | 53.2 | 53.2 |
 | UD-Q5_K_XL | 1010.3 | 1064.5 | 47.3 | 46.8 |
@@ -65,13 +67,16 @@ llama.cpp 1.1.1-dev commit `4066b9d` via llama-server + `/completion` (`cache_pr
 | UD-Q6_K | 2335.1 | 2637.2 | 67.2 | 66.1 |
 | Uncensored-Q8_0 | 2218.0 | 2589.0 | 65.6 | 65.5 |
 | GLM-5.3-Flash-Q2_K_S | 100.0 | 117.7 | 10.7 | 10.7 |
+| DeepSeek-V4.1-Flash-UD-IQ1_S | 89.7 | 93.9 | 8.9 | 8.9 |
+| DeepSeek-V4.1-Flash-UD-IQ1_M | 87.2 | 92.9 | 8.2 | 8.7 |
+| HY4-IQ2_S (project-maya) | 389.1 | 538.1 | 35.3 | 35.8 |
+| Maya-M-IQ2_S (project-maya) | 353.1 | 421.6 | 23.9 | 27.6 |
 
-GLM-5.3-Flash-Q2_K_S 1× prefill @2K runs were widely spread (13.8 / 80.1 / 80.4 tok/s); the table shows their recorded mean (58.1 tok/s), with per-run rows in the record.
+The HY4 and Maya-M rows were measured with project-maya v1.1.85 (TTFT-based prefill) on 2× RTX 6000; all other rows in both tables are llama.cpp. GLM-5.3-Flash-Q2_K_S 1× prefill @2K runs were widely spread (13.8 / 80.1 / 80.4 tok/s); the 1× table shows their recorded mean (58.1 tok/s), with per-run rows in the record.
 
 Skipped / blocked cells (from the same record):
 
-- UD-IQ2_XS and UD-IQ4_XS (llama.cpp, 1×): **skipped** — only GGUF shard 1 is present on the stand; llama.cpp cannot load the model without shard 2. (Our `.q4iq` packer strips the MTP shard, which is why shard 1 alone suffices for our engine; these rows therefore remain TBD in the README baseline column.)
-- IQ3_XXS (llama.cpp): **skipped** — GGUF not found on the stand. HY4-Flash: **skipped** — incomplete shard set.
+- DeepSeek-V4.1-Flash Maya pack: **blocked** — no DeepSeek Maya pack on disk (only fixtures and vLLM profiles); the Maya-XS-v2-IQ1_S GGUF is present but llama.cpp does not load it. The official UD-IQ1_S/UD-IQ1_M GGUF sets were measured with llama.cpp on 2× instead (rows above).
 - Strata Balanced / Ultra (1×): **blocked** — a pack without `native_experts.txt` is read as canonical Q2_0, whose CPU kernel requires AVX-512; the Xeon E5-2690 v4 provides AVX2 only.
 - GLM-5.3-Flash Maya-M (Strata): **blocked** — `native_experts.txt` is present, but the engine refused to run: "native experts: expert geometry is not whole blocks".
 

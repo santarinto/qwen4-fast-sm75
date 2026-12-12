@@ -1,9 +1,10 @@
 {
   "created": "2026-12-12T19:36:39+0300",
-  "updated": "2026-12-12T20:57:18+0300",
+  "updated": "2026-12-13T00:49:00+0300",
   "engine_builds": {
     "llama.cpp": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
-    "strata": "not run (see blocked cells)"
+    "strata": "not run (see blocked cells)",
+    "project-maya": "Project Maya v1.1.85"
   },
   "protocol": {
     "prompts": [
@@ -17,11 +18,12 @@
     "warmup": 1,
     "stat": "mean of the 3 measured runs",
     "context": 65536,
-    "flags_sanitized": "-c 65536 -ctk q8_0 -ctv q8_0 -fa on -fitt 1024 (1 GPU) / 1024,1024 (2 GPUs), --numa distribute, single sequence, greedy",
+    "flags_sanitized": "llama.cpp: -c 65536 -ctk q8_0 -ctv q8_0 -fa on -fitt 1024 (1 GPU) / 1024,1024 (2 GPUs), --numa distribute, single sequence, greedy; project-maya: greedy, 32 tokens, unique prompt prefix",
     "notes": [
       "llama.cpp via llama-server + /completion, cache_prompt=false, -c 65536, -ctk q8_0 -ctv q8_0, -fa on, -fitt 1024 (single GPU) / 1024,1024 (two GPUs), one sequence.",
+      "project-maya via its OpenAI API, greedy, 32 tokens; prefill from TTFT, decode from the remainder; unique prompt prefix so prompt cache is not measured.",
       "Strata was not run: see the blocked cells for reasons.",
-      "Prompts are synthetic with the same lengths for both engines, but token ids differ by engine (llama-server generates its own); compare by length, not by prompt text.",
+      "Prompts are synthetic with the same lengths for both engines, but token ids differ by engine; compare by length, not by prompt text.",
       "1 warm-up + 3 measured runs; reported rates are means of the 3 measured runs."
     ]
   },
@@ -465,24 +467,6 @@
       "prefill_tps": 2152.572,
       "decode_tps": 67.272,
       "status": "ok"
-    },
-    {
-      "model": "Qwen4-35B-A3B-UD-IQ2_XS",
-      "quant": "UD-IQ2_XS",
-      "engine": "llama.cpp",
-      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
-      "gpu_count": 1,
-      "status": "skipped",
-      "error": "only shard 1 present on disk; shard 2 missing, llama.cpp cannot load the model"
-    },
-    {
-      "model": "Qwen4-35B-A3B-UD-IQ4_XS",
-      "quant": "UD-IQ4_XS",
-      "engine": "llama.cpp",
-      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
-      "gpu_count": 1,
-      "status": "skipped",
-      "error": "only shard 1 present on disk; shard 2 missing, llama.cpp cannot load the model"
     },
     {
       "model": "Qwen4-35B-A3B-UD-Q4_K_XL",
@@ -1013,22 +997,6 @@
       "status": "ok"
     },
     {
-      "model": "Qwen4-35B-A3B-IQ3_XXS",
-      "quant": "IQ3_XXS",
-      "engine": "llama.cpp",
-      "gpu_count": 1,
-      "status": "skipped",
-      "error": "GGUF not found on the stand"
-    },
-    {
-      "model": "HY4-Flash",
-      "quant": "HY4-Flash-IQ2",
-      "engine": "llama.cpp",
-      "gpu_count": 1,
-      "status": "skipped",
-      "error": "incomplete shard set (IQ2_S shard 1 + IQ2_XXS shard 2 + MTP BF16 required)"
-    },
-    {
       "model": "Qwen4-35B-A3B-Strata-Balanced",
       "quant": "Strata-Balanced (~4.85 bpw)",
       "engine": "Strata",
@@ -1051,6 +1019,562 @@
       "gpu_count": 1,
       "status": "blocked",
       "error": "native_experts.txt present, but engine refused: 'native experts: expert geometry is not whole blocks'"
+    },
+    {
+      "model": "Qwen4-35B-A3B-UD-IQ2_XS",
+      "quant": "UD-IQ2_XS",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 1,
+      "prompt": 2048,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 2048,
+        "predicted_n": 32,
+        "prefill_tps": 1510.469,
+        "decode_tps": 67.555,
+        "wall_s": 1.8
+      },
+      "runs": [
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 1848.933,
+          "decode_tps": 69.576,
+          "wall_s": 1.6
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 1854.563,
+          "decode_tps": 69.604,
+          "wall_s": 1.6
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 1853.291,
+          "decode_tps": 69.729,
+          "wall_s": 1.6
+        }
+      ],
+      "prefill_tps": 1852.262,
+      "decode_tps": 69.636,
+      "status": "ok"
+    },
+    {
+      "model": "Qwen4-35B-A3B-UD-IQ2_XS",
+      "quant": "UD-IQ2_XS",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 1,
+      "prompt": 4096,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 4096,
+        "predicted_n": 32,
+        "prefill_tps": 1903.955,
+        "decode_tps": 68.187,
+        "wall_s": 2.6
+      },
+      "runs": [
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 1895.469,
+          "decode_tps": 68.297,
+          "wall_s": 2.6
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 1902.478,
+          "decode_tps": 68.466,
+          "wall_s": 2.6
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 1902.811,
+          "decode_tps": 68.38,
+          "wall_s": 2.6
+        }
+      ],
+      "prefill_tps": 1900.253,
+      "decode_tps": 68.381,
+      "status": "ok"
+    },
+    {
+      "model": "Qwen4-35B-A3B-UD-IQ4_XS",
+      "quant": "UD-IQ4_XS",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 1,
+      "prompt": 2048,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 2048,
+        "predicted_n": 32,
+        "prefill_tps": 1870.258,
+        "decode_tps": 70.588,
+        "wall_s": 1.5
+      },
+      "runs": [
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 2188.401,
+          "decode_tps": 72.706,
+          "wall_s": 1.4
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 2178.278,
+          "decode_tps": 72.813,
+          "wall_s": 1.4
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 2152.126,
+          "decode_tps": 72.77,
+          "wall_s": 1.4
+        }
+      ],
+      "prefill_tps": 2172.935,
+      "decode_tps": 72.763,
+      "status": "ok"
+    },
+    {
+      "model": "Qwen4-35B-A3B-UD-IQ4_XS",
+      "quant": "UD-IQ4_XS",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 1,
+      "prompt": 4096,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 4096,
+        "predicted_n": 32,
+        "prefill_tps": 2255.636,
+        "decode_tps": 71.376,
+        "wall_s": 2.3
+      },
+      "runs": [
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 2258.382,
+          "decode_tps": 71.441,
+          "wall_s": 2.3
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 2238.133,
+          "decode_tps": 71.544,
+          "wall_s": 2.3
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 2251.821,
+          "decode_tps": 71.519,
+          "wall_s": 2.3
+        }
+      ],
+      "prefill_tps": 2249.445,
+      "decode_tps": 71.501,
+      "status": "ok"
+    },
+    {
+      "model": "HY4-Flash-Maya-S",
+      "quant": "HY4-IQ2_S",
+      "engine": "project-maya",
+      "engine_build": "Project Maya v1.1.85 (pack's own tokenizer)",
+      "gpu_count": 2,
+      "prompt": 2048,
+      "prompt_tokens_measured": 2069,
+      "gen": 32,
+      "kv": "engine default (auto)",
+      "note": "project-maya OpenAI API via the OpenAI API; TTFT-based prefill; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_tokens": 2070,
+        "completion_tokens": 32,
+        "ttft_s": 5.313,
+        "total_s": 6.301,
+        "prefill_tps": 389.584,
+        "decode_tps": 31.387
+      },
+      "runs": [
+        {
+          "prompt_tokens": 2070,
+          "completion_tokens": 32,
+          "ttft_s": 5.316,
+          "total_s": 6.241,
+          "prefill_tps": 389.418,
+          "decode_tps": 33.491
+        },
+        {
+          "prompt_tokens": 2069,
+          "completion_tokens": 32,
+          "ttft_s": 5.291,
+          "total_s": 6.115,
+          "prefill_tps": 391.008,
+          "decode_tps": 37.636
+        },
+        {
+          "prompt_tokens": 2069,
+          "completion_tokens": 32,
+          "ttft_s": 5.348,
+          "total_s": 6.241,
+          "prefill_tps": 386.89,
+          "decode_tps": 34.715
+        }
+      ],
+      "prefill_tps": 389.105,
+      "decode_tps": 35.281,
+      "status": "ok"
+    },
+    {
+      "model": "HY4-Flash-Maya-S",
+      "quant": "HY4-IQ2_S",
+      "engine": "project-maya",
+      "engine_build": "Project Maya v1.1.85 (pack's own tokenizer)",
+      "gpu_count": 2,
+      "prompt": 4096,
+      "prompt_tokens_measured": 4110,
+      "gen": 32,
+      "kv": "engine default (auto)",
+      "note": "project-maya OpenAI API via the OpenAI API; TTFT-based prefill; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_tokens": 4107,
+        "completion_tokens": 32,
+        "ttft_s": 7.624,
+        "total_s": 8.499,
+        "prefill_tps": 538.686,
+        "decode_tps": 35.417
+      },
+      "runs": [
+        {
+          "prompt_tokens": 4108,
+          "completion_tokens": 32,
+          "ttft_s": 7.672,
+          "total_s": 8.708,
+          "prefill_tps": 535.427,
+          "decode_tps": 29.921
+        },
+        {
+          "prompt_tokens": 4108,
+          "completion_tokens": 32,
+          "ttft_s": 7.623,
+          "total_s": 8.482,
+          "prefill_tps": 538.919,
+          "decode_tps": 36.077
+        },
+        {
+          "prompt_tokens": 4108,
+          "completion_tokens": 32,
+          "ttft_s": 7.609,
+          "total_s": 8.36,
+          "prefill_tps": 539.855,
+          "decode_tps": 41.31
+        }
+      ],
+      "prefill_tps": 538.067,
+      "decode_tps": 35.769,
+      "status": "ok"
+    },
+    {
+      "model": "GLM-5.3-Flash-Maya-M",
+      "quant": "Maya-M-IQ2_S",
+      "engine": "project-maya",
+      "engine_build": "Project Maya v1.1.85 (pack's own tokenizer)",
+      "gpu_count": 2,
+      "prompt": 2048,
+      "prompt_tokens_measured": 2064,
+      "gen": 32,
+      "kv": "engine default (auto)",
+      "note": "project-maya OpenAI API via the OpenAI API; TTFT-based prefill; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_tokens": 2065,
+        "completion_tokens": 32,
+        "ttft_s": 5.568,
+        "total_s": 7.168,
+        "prefill_tps": 370.882,
+        "decode_tps": 19.376
+      },
+      "runs": [
+        {
+          "prompt_tokens": 2064,
+          "completion_tokens": 32,
+          "ttft_s": 5.842,
+          "total_s": 7.289,
+          "prefill_tps": 353.334,
+          "decode_tps": 21.419
+        },
+        {
+          "prompt_tokens": 2064,
+          "completion_tokens": 32,
+          "ttft_s": 5.852,
+          "total_s": 7.16,
+          "prefill_tps": 352.727,
+          "decode_tps": 23.687
+        },
+        {
+          "prompt_tokens": 2065,
+          "completion_tokens": 32,
+          "ttft_s": 5.847,
+          "total_s": 7.016,
+          "prefill_tps": 353.2,
+          "decode_tps": 26.516
+        }
+      ],
+      "prefill_tps": 353.087,
+      "decode_tps": 23.874,
+      "status": "ok"
+    },
+    {
+      "model": "GLM-5.3-Flash-Maya-M",
+      "quant": "Maya-M-IQ2_S",
+      "engine": "project-maya",
+      "engine_build": "Project Maya v1.1.85 (pack's own tokenizer)",
+      "gpu_count": 2,
+      "prompt": 4096,
+      "prompt_tokens_measured": 4105,
+      "gen": 32,
+      "kv": "engine default (auto)",
+      "note": "project-maya OpenAI API via the OpenAI API; TTFT-based prefill; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_tokens": 4106,
+        "completion_tokens": 32,
+        "ttft_s": 8.415,
+        "total_s": 9.686,
+        "prefill_tps": 487.951,
+        "decode_tps": 24.39
+      },
+      "runs": [
+        {
+          "prompt_tokens": 4105,
+          "completion_tokens": 32,
+          "ttft_s": 8.442,
+          "total_s": 9.529,
+          "prefill_tps": 486.276,
+          "decode_tps": 28.52
+        },
+        {
+          "prompt_tokens": 4105,
+          "completion_tokens": 32,
+          "ttft_s": 8.46,
+          "total_s": 9.58,
+          "prefill_tps": 485.237,
+          "decode_tps": 27.667
+        },
+        {
+          "prompt_tokens": 4105,
+          "completion_tokens": 32,
+          "ttft_s": 14.0,
+          "total_s": 15.17,
+          "prefill_tps": 293.211,
+          "decode_tps": 26.506
+        }
+      ],
+      "prefill_tps": 421.575,
+      "decode_tps": 27.564,
+      "status": "ok"
+    },
+    {
+      "model": "DeepSeek-V4.1-Flash",
+      "quant": "DeepSeek-V4.1-Flash (Maya-пак)",
+      "engine": "project-maya",
+      "gpu_count": 2,
+      "status": "blocked",
+      "error": "no DeepSeek Maya pack on disk (only fixtures and vLLM profiles); the Maya-XS-v2-IQ1_S GGUF is present but llama.cpp does not load it; lightest official GGUF set noted by the operator: UD-IQ1_S (233 GB), UD-IQ1_M (250 GB), UD-IQ2_XXS (300 GB)"
+    },
+    {
+      "model": "DeepSeek-V4.1-Flash-UD-IQ1_S",
+      "quant": "DS-V4.1-UD-IQ1_S",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 2,
+      "prompt": 2048,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 2048,
+        "predicted_n": 32,
+        "prefill_tps": 5.259,
+        "decode_tps": 4.056,
+        "wall_s": 397.1
+      },
+      "runs": [
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 82.534,
+          "decode_tps": 8.809,
+          "wall_s": 28.3
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 93.07,
+          "decode_tps": 8.919,
+          "wall_s": 25.5
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 93.398,
+          "decode_tps": 9.048,
+          "wall_s": 25.4
+        }
+      ],
+      "prefill_tps": 89.667,
+      "decode_tps": 8.925,
+      "status": "ok"
+    },
+    {
+      "model": "DeepSeek-V4.1-Flash-UD-IQ1_S",
+      "quant": "DS-V4.1-UD-IQ1_S",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 2,
+      "prompt": 4096,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 4096,
+        "predicted_n": 32,
+        "prefill_tps": 60.264,
+        "decode_tps": 6.507,
+        "wall_s": 72.7
+      },
+      "runs": [
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 94.246,
+          "decode_tps": 8.913,
+          "wall_s": 46.9
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 93.16,
+          "decode_tps": 8.807,
+          "wall_s": 47.5
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 94.214,
+          "decode_tps": 8.981,
+          "wall_s": 46.9
+        }
+      ],
+      "prefill_tps": 93.873,
+      "decode_tps": 8.9,
+      "status": "ok"
+    },
+    {
+      "model": "DeepSeek-V4.1-Flash-UD-IQ1_M",
+      "quant": "DS-V4.1-UD-IQ1_M",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 2,
+      "prompt": 2048,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 2048,
+        "predicted_n": 32,
+        "prefill_tps": 5.343,
+        "decode_tps": 5.17,
+        "wall_s": 389.3
+      },
+      "runs": [
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 78.748,
+          "decode_tps": 8.396,
+          "wall_s": 29.7
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 91.367,
+          "decode_tps": 8.106,
+          "wall_s": 26.2
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 91.634,
+          "decode_tps": 8.153,
+          "wall_s": 26.2
+        }
+      ],
+      "prefill_tps": 87.25,
+      "decode_tps": 8.218,
+      "status": "ok"
+    },
+    {
+      "model": "DeepSeek-V4.1-Flash-UD-IQ1_M",
+      "quant": "DS-V4.1-UD-IQ1_M",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 2,
+      "prompt": 4096,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 4096,
+        "predicted_n": 32,
+        "prefill_tps": 55.719,
+        "decode_tps": 7.976,
+        "wall_s": 77.4
+      },
+      "runs": [
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 92.953,
+          "decode_tps": 8.802,
+          "wall_s": 47.6
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 92.922,
+          "decode_tps": 8.709,
+          "wall_s": 47.6
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 92.849,
+          "decode_tps": 8.733,
+          "wall_s": 47.7
+        }
+      ],
+      "prefill_tps": 92.908,
+      "decode_tps": 8.748,
+      "status": "ok"
     }
   ]
 }
