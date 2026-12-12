@@ -31,7 +31,6 @@ only the lm_head slab entry.
 import argparse
 import struct
 import sys
-from pathlib import Path
 
 GIB = 1024 ** 3
 MIB = 1024 ** 2
@@ -75,8 +74,13 @@ def align256(x):
 
 
 def parse_q4iq(path):
-    data = Path(path).read_bytes()[:512 * 1024]
+    # Read only the 512 KiB header reserve; a pack is ~19 GiB and the
+    # tensor payloads are never needed for budget math.
+    with open(path, "rb") as f:
+        data = f.read(512 * 1024)
     magic, _ver, n, _data_start, total = struct.unpack_from("<QIIQQ", data, 0)
+    if len(data) < 32 + n * ENTRY_SIZE:
+        raise ValueError(f"truncated .q4iq header in {path}")
     if magic != Q4IQ_MAGIC:
         raise ValueError(f"not a .q4iq file: {path}")
     entries = []
@@ -215,8 +219,11 @@ def fit_row(b, vram_bytes, tokens, kv_mode, dflash_mib=0, dflash_lm_mib=0,
     room = max(0, vram_bytes - fixed)
     resident = min(b["experts_bytes"], room)
     pct = 100.0 * resident / b["experts_bytes"] if b["experts_bytes"] else 100.0
+    # Fixed allocations (dense + KV + allowances) alone exceeding VRAM is
+    # an OOM configuration, not a "0 % resident" offload: flag it so
+    # callers do not read it as a successful fit.
     return {"fixed_bytes": fixed, "experts_resident_bytes": resident,
-            "experts_resident_pct": pct}
+            "experts_resident_pct": pct, "exceeds_vram": fixed > vram_bytes}
 
 
 def uniform_experts_bytes(gtype_name):
@@ -290,8 +297,9 @@ def main(argv=None):
         for mode in ("bf16", "int8", "int4"):
             r = fit_row(b, vram, tokens, mode, args.dflash_mib,
                         args.dflash_lm_mib, args.scratch_mib)
+            pct_str = "EXCEEDS" if r["exceeds_vram"] else f"{r['experts_resident_pct']:.1f}%"
             print(f"{tokens:>10} {mode:>5} {kv_bytes(tokens, mode) / GIB:>8.3f}G "
-                  f"{r['experts_resident_bytes'] / GIB:>16.3f}G {r['experts_resident_pct']:>6.1f}%")
+                  f"{r['experts_resident_bytes'] / GIB:>16.3f}G {pct_str:>7}")
     return 0
 
 

@@ -1,0 +1,33 @@
+{
+  "task": "Q4SM-32",
+  "date": "2026-12-12",
+  "gpu": "Quadro RTX 6000 (sm_75, 23040 MiB)",
+  "cuda": "12.8.1",
+  "driver": "620.73.04",
+  "kind": "kld-pairwise",
+  "protocol": "teacher-forced FP16 logits dumps from both packs on sm_75 (S2 serial protocol, BF16 KV, max_seq 4096), corpus benchmarks/quality/kld_v2 (6503 tokens, 5961 evaluated positions); tools/eval_kld.py compare with reference = current pack dump. Pairwise KL, not BF16-reference KLD (no BF16 dump in repo).",
+  "results": {
+    "assistant_chat": {
+      "n_positions": 1873,
+      "ref_ppl_current_pack": 1.9552,
+      "candidate_ppl": 1.9866,
+      "delta_ppl": 0.0314,
+      "mean_kld_cur_to_candidate": 0.0539,
+      "median_kld": 0.00055,
+      "p99_kld": 0.64105,
+      "top1_match_pct": 95.46,
+      "top5_match_pct": 99.73
+    },
+    "wikitext2_raw": {
+      "n_positions": 4088,
+      "ref_ppl_current_pack": 9.3039,
+      "candidate_ppl": 9.1025,
+      "delta_ppl": -0.2014,
+      "mean_kld_cur_to_candidate": 0.20571,
+      "median_kld": 0.06747,
+      "p99_kld": 2.46366,
+      "top1_match_pct": 82.36,
+      "top5_match_pct": 97.77
+    }
+  }
+}

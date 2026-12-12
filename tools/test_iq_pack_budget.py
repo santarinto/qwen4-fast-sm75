@@ -35,6 +35,22 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(pack["entries"][0]["shape"], (8192, 2048))
         Path(path).unlink()
 
+    def test_reads_header_only_not_whole_pack(self):
+        # A real pack is ~19 GiB; parsing must stay in the 512 KiB header
+        # reserve. A sparse 256 MiB file would blow up peak memory if
+        # the reader loaded the payload (the old read_bytes() bug).
+        import tracemalloc
+        path = write_pack([("embed_tokens", 1017118720, 30, 2, (248320, 2048))])
+        with open(path, "r+b") as f:
+            f.truncate(256 * 1024 * 1024)
+        tracemalloc.start()
+        pack = budget.parse_q4iq(path)
+        _current, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        self.assertEqual(pack["entries"][0]["name"], "embed_tokens")
+        self.assertLess(peak, 16 * 1024 * 1024)
+        Path(path).unlink()
+
 
 class DenseSlabTests(unittest.TestCase):
     def test_iq4xs_dense_tile_math(self):
@@ -206,6 +222,26 @@ class KvAndFitTests(unittest.TestCase):
         self.assertEqual(budget.kv_bytes(4096, "int4"), 4096 * 5760 + 1024 * 1320)
         # Non-multiple-of-4 contexts round the index groups up.
         self.assertEqual(budget.kv_bytes(4097, "int4"), 4097 * 5760 + 1025 * 1320)
+
+    def test_fit_row_marks_exceeds_vram(self):
+        # Fixed allocations alone exceeding VRAM must be flagged as OOM,
+        # not reported as a benign 0% resident offload.
+        b = {"dense_raw_bytes": 23 * GIB, "dense_packed_bytes": 0,
+             "embed_gpu_bytes": 0, "experts_bytes": int(2 * GIB)}
+        r = budget.fit_row(b, int(22.5 * GIB), 4096, "bf16")
+        self.assertTrue(r["exceeds_vram"])
+        self.assertEqual(r["experts_resident_bytes"], 0)
+
+    def test_fit_row_exact_fit_is_not_exceeds(self):
+        # fixed == VRAM exactly: fits on paper with 0 experts resident.
+        b = {"dense_raw_bytes": 0, "dense_packed_bytes": 0,
+             "embed_gpu_bytes": 0, "experts_bytes": int(2 * GIB)}
+        r = budget.fit_row(b, 384 * budget.MIB, 0, "bf16", reserve_mib=384)
+        self.assertFalse(r["exceeds_vram"])
+        self.assertEqual(r["experts_resident_bytes"], 0)
+        self.assertEqual(r["experts_resident_pct"], 0.0)
+        r = budget.fit_row(b, int(22.5 * GIB), 4096, "bf16")
+        self.assertFalse(r["exceeds_vram"])
 
     def test_fit_row_allowances(self):
         b = {"dense_raw_bytes": 0, "dense_packed_bytes": 0, "embed_gpu_bytes": 0,

@@ -137,11 +137,14 @@ raw 0.156 GiB — 18.35 GiB of weights, essentially identical to R1's
 18.31 GiB, so the fit verdict at 64K is the same.
 Repo BF16-reference KLD for the Q4_K_XL-class quant is the best
 measured (`benchmarks/quality/kld_vs_bf16.json`: assistant 0.021 /
-wikitext 0.061 mean vs GSQ-IQ3 0.054 / 0.184), but there is no sm_75
-speed data for Q4_K experts: they take the stile path (not the IQ4_XS
-packed-tile path), so prefill/verify gains are **not** expected to
-match R1. **Verdict: quality-first alternative if a future packer
-quantizer appears; not the speed recipe.**
+wikitext 0.061 mean vs GSQ-IQ3 0.054 / 0.184). On dispatch there is
+no expected disadvantage: Q4_K dense tensors take the same packed
+s8tc tile path as IQ4_XS (§1 table), and Q4_K experts take the same
+stile/s8tc MoE path as IQ4_XS (`gtype_supports_moe_stile` covers
+both). Speed on sm_75 is nevertheless **unmeasured** — no Q4_K pack
+was run on the stand in this study. **Verdict: quality-first
+alternative on repo KLD evidence; any speed claim must wait for a
+stand run with an actual Q4_K pack.**
 
 ### R4 — Uniform Q6_K (the 48 GiB direction, analytic)
 
@@ -177,23 +180,25 @@ logit dumps 6.5 GB) stayed under the ~60 GB budget.
 
 Protocol: same engine binary (sm_75, CUDA 12.8.1, zero spills in the
 ptxas log), same card, greedy (`temp=0`), BF16 KV, max_seq 4096, the
-three S1 board prompts (10/16/64 tokens) + one synthetic 2116-token
+three S1 board prompts (10/17/16 tokens) + one synthetic 2116-token
 prompt, max_new 33; 3 paired repetitions of nospec and linear
 DFlash2 per pack, plus `Q4SM_IQ_MATMUL_MODE=dp4a` isolation runs for
 R1. All runs under the stand-wide GPU lock. Greedy decode is
 deterministic: the 2116-token prompt's decode rate repeats to
 ±0.1 tok/s across repetitions. Each cell is the mean over the 3
 repetitions; percentages are ratios of prompt-averaged means.
+Saved run records: `benchmarks/sm75/q4sm32-speed-paired.json` and
+`benchmarks/sm75/q4sm32-pack-and-fit.json`.
 
 | Prompt | Mode | CUR decode | R1 decode | Δ | CUR prefill | R1 prefill | Δ |
 |---:|---|---:|---:|---:|---:|---:|---:|
 | 10 tok | nospec | 103.1 | 106.7 | +3.5 % | 507 | 607 | +20 % |
-| 16 tok | nospec | 108.3 | 111.3 | +2.8 % | 689 | 764 | +11 % |
-| 64 tok | nospec | 108.3 | 111.3 | +2.8 % | 722 | 838 | +16 % |
+| 17 tok | nospec | 108.3 | 111.3 | +2.8 % | 689 | 764 | +11 % |
+| 16 tok | nospec | 108.3 | 111.3 | +2.8 % | 722 | 838 | +16 % |
 | 2116 tok | nospec | 102.7 | 105.3 | +2.5 % | 1068 | 1348 | **+26 %** |
 | 10 tok | dflash2 | 296.0 | 287.8 | −2.8 % | 501 | 596 | +19 % |
-| 16 tok | dflash2 | 274.7 | 347.3 | +26 % | 627 | 704 | +12 % |
-| 64 tok | dflash2 | 214.6 | 229.9 | +7.1 % | 713 | 830 | +16 % |
+| 17 tok | dflash2 | 274.7 | 347.3 | +26 % | 627 | 704 | +12 % |
+| 16 tok | dflash2 | 214.6 | 229.9 | +7.1 % | 713 | 830 | +16 % |
 | 2116 tok | dflash2 | 184.4 | 201.7 | +9.4 % | 1063 | 1335 | **+26 %** |
 
 (tok/s; prefill on the short prompts includes fixed launch overhead,
@@ -226,6 +231,9 @@ resident — the calculator's no-allowance prediction (19.37 GiB)
 matches to 0.02 GiB.
 
 ## 6. Quality (measured)
+
+Saved run records: `benchmarks/sm75/q4sm32-gsm8k200.json` and
+`benchmarks/sm75/q4sm32-kld-pairwise.json`.
 
 - GSM8K-200 (PR #9/#12 protocol: CUSTOM, nospec, greedy, thinking off,
   max_new 512, BF16 KV, max_seq 4096, pinned subset from the stand

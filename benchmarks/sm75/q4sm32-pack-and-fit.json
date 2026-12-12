@@ -1,0 +1,33 @@
+{
+  "task": "Q4SM-32",
+  "date": "2026-12-12",
+  "gpu": "Quadro RTX 6000 (sm_75, 23040 MiB)",
+  "cuda": "12.8.1",
+  "driver": "620.73.04",
+  "kind": "pack-and-fit",
+  "protocol": "stock tools/pack_gguf_iq.py (byte-exact GGUF->q4iq); fit via tools/iq_pack_budget.py (21.99 GiB usable, 22.5 GiB card tier, reserve 384 MiB, drafter 165+108 MiB) and engine fit probe @65536 INT8 nospec without drafter",
+  "packs": {
+    "current_GSQ_RCO_IQ3_XXS": {
+      "file_gib": 14.008,
+      "embed_in_uva": false,
+      "dense_raw_gib": 0.202,
+      "dense_s8tc_packed_gib": 1.675,
+      "experts_gib": 11.277,
+      "experts_bpw_effective": 3.01,
+      "fit_65536_int8_experts_resident_pct": 100.0,
+      "fit_65536_int8_exceeds_vram": false,
+      "measured_ready_gib_65536_int8_nospec_no_drafter": 15.15
+    },
+    "candidate_UD_IQ4_XS": {
+      "file_gib": 19.17,
+      "embed_in_uva": true,
+      "dense_raw_gib": 0.156,
+      "dense_s8tc_packed_gib": 1.902,
+      "experts_gib": 16.25,
+      "experts_bpw_effective": 4.33,
+      "fit_65536_int8_experts_resident_pct": 100.0,
+      "fit_65536_int8_exceeds_vram": false,
+      "measured_ready_gib_65536_int8_nospec_no_drafter": 19.35
+    }
+  }
+}
