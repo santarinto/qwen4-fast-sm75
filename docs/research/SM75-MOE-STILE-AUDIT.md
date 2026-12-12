@@ -9,10 +9,10 @@
 | Stand observation | Gate + up + SiLU | Down projection |
 |---|---:|---:|
 | Total kernel time across the profiled run (range across modes) | 842–848 ms | 382–385 ms |
-| Approximate prefill window | 788 ms | 355 ms |
+| Approximate prefill window (DFlash2 trace) | 788 ms | 355 ms |
 | One steady DFlash2 window (14.51 ms wall) | 2.27 ms | Not separately reported |
 
-The [stand receipt](https://github.com/santarinto/qwen4-fast-sm75/blob/217b19f3c9ab0b8a6a737adfedf558702ff3e25c/benchmarks/sm75/qsa-ple-s8tc-4k-int8.json) gives the totals; the per-kernel window cuts are from the stand operator. About 93% of each total falls in prefill. Consecutive PLE lookups straddle forwards, so the steady figure is an attribution estimate. Even cutting gate/up **duration** by 10% would save at most 0.227 ms, or 1.56% of that wall interval, assuming all saved work lies on its critical path. There is no corresponding steady down measurement to add to it.
+The [stand receipt](https://github.com/santarinto/qwen4-fast-sm75/blob/217b19f3c9ab0b8a6a737adfedf558702ff3e25c/benchmarks/sm75/qsa-ple-s8tc-4k-int8.json) gives the totals; the per-kernel window cuts behind the 788 ms / 355 ms prefill figures, the 2.27 ms steady gate/up value, and the derived ~93% / 1.56% figures are saved in [sm75-moe-stile-audit-timing-cuts.json](../../benchmarks/sm75/sm75-moe-stile-audit-timing-cuts.json). About 93% of each total falls in prefill. Consecutive PLE lookups straddle forwards, so the steady figure is an attribution estimate. Even cutting gate/up **duration** by 10% would save at most 0.227 ms, or 1.56% of that wall interval, assuming all saved work lies on its critical path. The corresponding steady down value in the same DFlash2 window (1.171 ms, 40 calls) is recorded in the cuts JSON but was not added to this gate/up-only estimate.
 
 ## Which kernels actually run
 
