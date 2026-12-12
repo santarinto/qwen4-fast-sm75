@@ -187,8 +187,19 @@ R1. All runs under the stand-wide GPU lock. Greedy decode is
 deterministic: the 2116-token prompt's decode rate repeats to
 ±0.1 tok/s across repetitions. Each cell is the mean over the 3
 repetitions; percentages are ratios of prompt-averaged means.
-Saved run records: `benchmarks/sm75/q4sm32-speed-paired.json` and
-`benchmarks/sm75/q4sm32-pack-and-fit.json`.
+Saved run records for the whole study (packaging/fit, this section's
+paired speed runs, and the §6 quality results):
+`benchmarks/sm75/q4sm32-pack-and-fit.json`,
+`benchmarks/sm75/q4sm32-speed-paired.json`,
+`benchmarks/sm75/q4sm32-gsm8k200.json`, and
+`benchmarks/sm75/q4sm32-kld-pairwise.json`. The exact prompt inputs
+are recorded in those files: the three board prompts are the token-id
+lists from `tests/sm75_s1_prompts.json` (10/17/16 tokens, ids listed
+verbatim in the speed record) plus the synthetic 2116-token prompt
+(`198 + (31*i + 2116) % 8192`); GSM8K prompts are the first 200 rows
+of the pinned test split; the KLD corpus is
+`benchmarks/quality/kld_v2.ids` (per-sequence token counts listed in
+the KLD record).
 
 | Prompt | Mode | CUR decode | R1 decode | Δ | CUR prefill | R1 prefill | Δ |
 |---:|---|---:|---:|---:|---:|---:|---:|
@@ -204,7 +215,8 @@ Saved run records: `benchmarks/sm75/q4sm32-speed-paired.json` and
 (tok/s; prefill on the short prompts includes fixed launch overhead,
 so the 2116-token rows are the clean prefill/verify measures. DFlash2
 acceptance is pack-dependent — prompt 0: CUR 5.33 vs R1 4.57 tokens/
-step, prompt 1: CUR 4.57 vs R1 5.33, prompt 64/2116: 3.56/2.91 both —
+step, prompt 1: CUR 4.57 vs R1 5.33, prompts 2/3 (16/2116 tok):
+3.56/2.91 both —
 so per-prompt verify rates are confounded by acceptance; the
 2116-token row has identical acceptance on both packs.)
 

@@ -219,11 +219,16 @@ def fit_row(b, vram_bytes, tokens, kv_mode, dflash_mib=0, dflash_lm_mib=0,
     room = max(0, vram_bytes - fixed)
     resident = min(b["experts_bytes"], room)
     pct = 100.0 * resident / b["experts_bytes"] if b["experts_bytes"] else 100.0
-    # Fixed allocations (dense + KV + allowances) alone exceeding VRAM is
-    # an OOM configuration, not a "0 % resident" offload: flag it so
-    # callers do not read it as a successful fit.
+    # Mandatory allocations (dense + KV + dflash/scratch allowances)
+    # alone exceeding VRAM is an OOM configuration, not a "0 % resident"
+    # offload: flag it so callers do not read it as a successful fit.
+    # The expert reserve is NOT mandatory in that sense: when less than
+    # the reserve remains, the engine simply leaves 0 experts in VRAM
+    # and keeps them in host RAM. The reserve therefore stays in the
+    # resident-bytes computation above but out of the OOM check.
+    mandatory_bytes = fixed - reserve_mib * MIB
     return {"fixed_bytes": fixed, "experts_resident_bytes": resident,
-            "experts_resident_pct": pct, "exceeds_vram": fixed > vram_bytes}
+            "experts_resident_pct": pct, "exceeds_vram": mandatory_bytes > vram_bytes}
 
 
 def uniform_experts_bytes(gtype_name):

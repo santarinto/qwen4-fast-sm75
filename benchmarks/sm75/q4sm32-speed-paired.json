@@ -237,5 +237,69 @@
   "gate_a_token_equality": {
     "current_nospec_vs_dflash2": true,
     "candidate_nospec_vs_dflash2": true
+  },
+  "prompt_inputs": {
+    "board_prompts_source": "tests/sm75_s1_prompts.json",
+    "board_prompt_token_ids": [
+      [
+        248045,
+        846,
+        198,
+        9419,
+        0,
+        248046,
+        198,
+        248045,
+        74455,
+        198
+      ],
+      [
+        248045,
+        846,
+        198,
+        7734,
+        264,
+        12654,
+        709,
+        421,
+        11039,
+        1330,
+        4947,
+        13,
+        248046,
+        198,
+        248045,
+        74455,
+        198
+      ],
+      [
+        248045,
+        846,
+        198,
+        5423,
+        4566,
+        440,
+        6679,
+        803,
+        321,
+        1698,
+        13,
+        248046,
+        198,
+        248045,
+        74455,
+        198
+      ]
+    ],
+    "synthetic_prompt": {
+      "tokens": 2116,
+      "generator": "id[i] = 198 + (31*i + 2116) % 8192 for i in 0..2115"
+    },
+    "generation": {
+      "max_new": 33,
+      "temperature": 0,
+      "kv": "bf16",
+      "max_seq": 4096
+    }
   }
 }

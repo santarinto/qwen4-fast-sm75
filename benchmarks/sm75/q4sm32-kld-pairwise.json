@@ -29,5 +29,72 @@
       "top1_match_pct": 82.36,
       "top5_match_pct": 97.77
     }
+  },
+  "prompt_inputs": {
+    "corpus_ids": "benchmarks/quality/kld_v2.ids",
+    "corpus_meta": "benchmarks/quality/kld_v2.meta.json",
+    "total_tokens": 6503,
+    "sequences": [
+      {
+        "name": "coding_algo",
+        "track": "assistant_chat",
+        "tokens": 708
+      },
+      {
+        "name": "agent_toolcall",
+        "track": "assistant_chat",
+        "tokens": 656
+      },
+      {
+        "name": "cuda_systems",
+        "track": "assistant_chat",
+        "tokens": 599
+      },
+      {
+        "name": "science_reasoning",
+        "track": "assistant_chat",
+        "tokens": 444
+      },
+      {
+        "name": "wikitext2_0",
+        "track": "wikitext2_raw",
+        "tokens": 512
+      },
+      {
+        "name": "wikitext2_1",
+        "track": "wikitext2_raw",
+        "tokens": 512
+      },
+      {
+        "name": "wikitext2_2",
+        "track": "wikitext2_raw",
+        "tokens": 512
+      },
+      {
+        "name": "wikitext2_3",
+        "track": "wikitext2_raw",
+        "tokens": 512
+      },
+      {
+        "name": "wikitext2_4",
+        "track": "wikitext2_raw",
+        "tokens": 512
+      },
+      {
+        "name": "wikitext2_5",
+        "track": "wikitext2_raw",
+        "tokens": 512
+      },
+      {
+        "name": "wikitext2_6",
+        "track": "wikitext2_raw",
+        "tokens": 512
+      },
+      {
+        "name": "wikitext2_7",
+        "track": "wikitext2_raw",
+        "tokens": 512
+      }
+    ]
   }
 }

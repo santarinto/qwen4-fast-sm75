@@ -29,5 +29,6 @@
       "fit_65536_int8_exceeds_vram": false,
       "measured_ready_gib_65536_int8_nospec_no_drafter": 19.35
     }
-  }
+  },
+  "prompt_inputs": "none (packaging and VRAM fit only; prompt sets are recorded in q4sm32-speed-paired.json)"
 }

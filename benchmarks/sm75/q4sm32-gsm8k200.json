@@ -35,5 +35,16 @@
       ],
       "mode": "nospec"
     }
+  },
+  "prompt_inputs": {
+    "dataset": "openai/grade-school-math test split, first 200 rows",
+    "raw_test_sha256": "3730d312f6e3440559ace48831e51066acaca737f6eabec99bccb9e4b3c39d14",
+    "chat_format": "chat template with reasoning/thinking disabled",
+    "generation": {
+      "max_new": 512,
+      "temperature": 0,
+      "kv": "bf16",
+      "max_seq": 4096
+    }
   }
 }

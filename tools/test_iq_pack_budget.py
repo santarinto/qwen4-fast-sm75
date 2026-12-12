@@ -232,6 +232,25 @@ class KvAndFitTests(unittest.TestCase):
         self.assertTrue(r["exceeds_vram"])
         self.assertEqual(r["experts_resident_bytes"], 0)
 
+    def test_fit_row_reserve_is_not_mandatory(self):
+        # Dense+KV+scratch fit exactly, less than the 384 MiB reserve
+        # remains: engine would leave 0 experts resident (host RAM),
+        # which is a valid offload fit, NOT an OOM. The reserve must
+        # not flip exceeds_vram.
+        vram = int(22.5 * GIB)
+        kv = budget.kv_bytes(4096, "bf16")
+        dense = vram - kv - 200 * budget.MIB
+        b = {"dense_raw_bytes": dense, "dense_packed_bytes": 0,
+             "embed_gpu_bytes": 0, "experts_bytes": int(2 * GIB)}
+        r = budget.fit_row(b, vram, 4096, "bf16", scratch_mib=200)
+        self.assertFalse(r["exceeds_vram"])
+        self.assertEqual(r["experts_resident_bytes"], 0)
+        self.assertEqual(r["experts_resident_pct"], 0.0)
+        # One MiB more mandatory allocation crosses into real OOM.
+        b["dense_raw_bytes"] += budget.MIB
+        r = budget.fit_row(b, vram, 4096, "bf16", scratch_mib=200)
+        self.assertTrue(r["exceeds_vram"])
+
     def test_fit_row_exact_fit_is_not_exceeds(self):
         # fixed == VRAM exactly: fits on paper with 0 experts resident.
         b = {"dense_raw_bytes": 0, "dense_packed_bytes": 0,
