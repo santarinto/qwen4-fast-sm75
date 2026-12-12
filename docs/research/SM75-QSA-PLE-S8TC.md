@@ -1,5 +1,9 @@
 <!-- coderabbit-ai-generated:v1 -->
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:5f98bf37e3185d7d2d8a457f9fdb4563e0377af019518faa4f8524e0ef196d76 -->
+
 # Turing long context and packed S8TC study
 
 ## What the 4K trace established
@@ -23,11 +27,36 @@ Raw MMQ S8TC had zero calls. The packed SK4 family was the largest packed contri
 - `k_embed_widen_iq` needs the token row to begin target computation. PLE looks up 16 mapped IQ4_NL rows from token IDs and two history tokens, then downstream projections and gating consume the result before layer 1. Only the lookup is independent of layer 0 output. The nospec trace summed 1.85 ms of embedding widen and 2.74 ms of PLE lookup across the request; steady lookup medians were 4.1 us nospec and 7.1 us DFlash2. The preceding layer-0 kernel alone took about 4 us; it does not measure the full overlap window. Those small lookup times do not justify implementing stream staging from the 4K receipt.
 - A later overlap experiment should time from current IDs and committed history readiness to the first PLE consumer. Prefill publishes IDs per chunk; verify consumes drafted IDs and must respect the accepted history after rejection. Moving the lookup to a second stream needs producer/consumer events in eager and captured graphs, and protection against reuse of IDs, history and output scratch. Embedding widen has no comparable same-forward window. Test larger contexts first; if lookup stays small, leave the current stream schedule alone.
 
-## Track 2 experiment
+## Packed Q5_K S8TC lookahead: rejected
 
-Build with `-DQ4SM_SM75_S8TC_PIPE=1` to enable the experiment on sm_75 only. Omit the flag or pass 0 for the baseline. The experiment covers only Q5_K packed SK4 at BT=1 and BT=4. After the last activation subtile has consumed the current weight codes, prepare the next split-K tile's codes before accumulating the current FP32 result. Only four decoded words are carried forward; current tile scales and activation loads keep their original roles. The next read is predicated on another tile remaining in the current warp's K loop. In the standalone CUDA 12.8.1 build, next-tile loads issue before FP32 scaling for BT=4 BF16 output; the byte permutation still follows accumulation. This is a load lookahead with extra address and predicate work, so it needs a timing comparison. No new shared-memory traffic, tile layout or MMA instruction is needed.
+The experiment at `f735ea5` tested `Q4SM_SM75_S8TC_PIPE=0/1` for packed Q5_K SK4 (BT=1 and BT=4) on sm_75. The candidate issued next-tile weight loads before current FP32 scaling, while byte permutation still followed accumulation. The register probe's PRMT/FFMA overlap did not establish that this kernel could hide the additional address and predicate work.
 
-The architecture probe establishes overlap for independent PRMT and FFMA, with no engine speedup implied. Q5_K has real byte permutation and code preparation; Q8_0 is already byte packed. The near tie for LDS versus LDSM on an already resident tile provides no case for staging global codes through shared memory and adding a barrier. Reconsider only if a real kernel profile identifies avoidable layout costs. Compile receipts are required before GPU tests; SASS scheduling, eligible warps, register pressure and total duration decide whether the lookahead actually helps.
+The Quadro RTX 6000 stand used CUDA 12.8.1, driver 620.73.04 and Nsight Systems 2025.3.1.90, with a 250 W limit and unlocked SM clocks sampled at 1275–1620 MHz under load. Both builds used the same synthetic 4096-token prompt, generated 32 tokens, and used UD-IQ4_XS, 65,536 INT8 KV slots, UVA token embedding, chunk 64, and forced S8TC. All 10,240 experts were resident.
+
+| Mode | Metric | Flag 0: mean (range) | Flag 1: mean (range) | Ratio (1/0) |
+|---|---|---:|---:|---:|
+| Nospec | Prefill tok/s | 1329.3 (1326.2–1330.9) | 1327.0 (1325.7–1328.2) | 0.998 |
+| Nospec | Decode tok/s | 105.47 (105.4–105.5) | 104.48 (104.4–104.6) | 0.991 |
+| Linear DFlash2 | Prefill tok/s | 1325.4 (1323.4–1327.1) | 1321.3 (1319.8–1322.8) | 0.997 |
+| Linear DFlash2 | Decode tok/s | 143.02 (142.9–143.2) | 141.77 (141.7–141.9) | 0.991 |
+| Linear DFlash2 | Mean accepted | 2.067 | 2.067 | 1.000 |
+
+Each timing cell has six post-warm-up measurements across the original and reversed orders. Decode throughput fell by 0.82–0.89% in the reversed repeat, in the same direction as the original run. Generated IDs matched across the tested builds.
+
+Whole-trace totals for BF16-output `k_s8tc_packed_16r_sk4<Q5_K, BT, false>`:
+
+| Mode | BT | Calls per build | Flag 0 (ms) | Flag 1 (ms) | Duration change |
+|---|---:|---:|---:|---:|---:|
+| Nospec | 4 | 1920 | 380.94 | 387.94 | +1.8% |
+| Nospec | 1 | 990 | 40.80 | 43.96 | +7.7% |
+| Linear DFlash2 | 4 | 1920 | 379.59 | 388.13 | +2.3% |
+| Linear DFlash2 | 1 | 510 | 23.22 | 25.35 | +9.2% |
+
+The reported timeline windows showed the same direction. Before the 65th PLE lookup, BT=4 took 369.58 → 376.19 ms for nospec (+1.8%) and 368.31 → 376.53 ms for DFlash2 (+2.2%), at 1861 calls each. In the subsequent window, BT=1 took 38.27 → 41.24 ms for nospec (+7.7%, 930 calls) and 20.69 → 22.62 ms for DFlash2 (+9.3%, 450 calls). Between PLE lookups 70 and 71, BT=1 took 1.236 → 1.331 ms (+7.7%) and 1.385 → 1.513 ms (+9.2%), respectively, at 30 calls each. These approximate windows have the boundary limitations described above; the whole-trace comparison uses matched call counts.
+
+Both standalone tests exited with zero memcheck errors and produced identical output bytes (23,630 bytes; SHA-256 `51195d1442f7e8883d8ce264fdb5d99cb4fd48ee1dd63b5b8c320eb92c21e5df`). The sm_80 flag builds were byte-identical. Both sm_75 engine builds reported zero stack, local memory and spills across all 693 entries. For BF16 output, BT=4 held at 96 registers and BT=1 went from 50 to 48 registers; shared memory stayed at 2048 bytes.
+
+**Decision:** Remove this lookahead and keep the existing schedule. Passing parity and resource checks did not translate to a speedup: the targeted kernels slowed down at matched call counts, and request throughput fell in both modes. These measurements reject this implementation; they do not isolate the cost of each added instruction. There is also no measured case for adding shared-memory staging solely to use `ldmatrix`: the architecture probe found LDS and LDSM effectively tied on a resident tile.
 
 ## Stand protocol
 
@@ -51,58 +80,5 @@ The script uses 65,536 slots by default, leaves 64 slots for generation at 64K, 
 
 In Nsight Systems, use target `k_embed_widen_iq` and graph node/launch correlation to bracket target forwards. For the transition controls compare the last prefill chunk and the first two decode forwards. Report prefill and steady decode separately: KV store and index tail commit, score variants, top-k, fused GQA gather/attention, split merge, token embedding, and PLE lookup (duration and count). Record the full layer-0 overlap window and PLE median and tail durations separately. If fused attention dominates, collect kernel duration, DRAM read bytes, L2 read sectors/hit rate and relevant shared bank conflicts with the installed profiler and report padded/tail work; do not estimate gather-only time from a fused total. Keep traces private; report only aggregate timings and resource counts. A cross-format speed result does not establish model quality; use BF16 and the repo accuracy/KLD checks before changing KV selection.
 
-### Flag comparison
 
-Use the same toolkit for both `sm_80` cubins and compare the complete files:
-
-```bash
-for flag in 0 1; do
-  nvcc -O3 -std=c++17 --use_fast_math -Icsrc -arch=sm_80 --cubin \
-    -DQ4SM_SM75_S8TC_PIPE="$flag" csrc/engine_iq.cu -o "sm80-$flag.cubin"
-done
-cmp sm80-0.cubin sm80-1.cubin
-```
-
-Build both `sm_75` executables with the same compiler and flags:
-
-```bash
-for flag in 0 1; do
-  nvcc -O3 -std=c++17 --use_fast_math -Icsrc -arch=sm_75 \
-    -DQ4SM_SM75_S8TC_PIPE="$flag" -Xptxas=-v csrc/engine_iq.cu \
-    -lcublas -o "iq-pipe-$flag" 2>"ptxas-$flag.log"
-  python3 tools/check_ptxas_spills.py "ptxas-$flag.log"
-  cuobjdump --dump-resource-usage "iq-pipe-$flag" >"resources-$flag.txt"
-  nvcc -O3 -std=c++17 --use_fast_math -Icsrc -arch=sm_75 \
-    -DQ4SM_SM75_S8TC_PIPE="$flag" tests/sm75_s8tc_pipe_test.cu -o "pipe-test-$flag"
-  compute-sanitizer --tool memcheck --error-exitcode 1 --log-file "memcheck-$flag.txt" \
-    "./pipe-test-$flag" >"output-$flag.bin"
-done
-cmp output-0.bin output-1.bin
-```
-
-Check zero STACK and LOCAL in both resource reports. Run the existing prefill, linear and hybrid parity gates:
-
-```bash
-export Q4SM_IQ_MATMUL_MODE=s8tc Q4SM_PF_CHUNK=64
-for flag in 0 1; do
-  bash tools/verify_sm75_s3_prefill.sh "./iq-pipe-$flag" "$MODEL" "$PLE"
-  bash tools/verify_sm75_s4_linear.sh "./iq-pipe-$flag" "$MODEL" "$PLE" "$DFLASH"
-  bash tools/verify_sm75_s4_tree.sh "./iq-pipe-$flag" "$MODEL" "$PLE" "$DFLASH"
-done
-```
-
-Also compare exact generated IDs between builds at matching mode and KV format, including long prompts and a rejection case. For the synthetic INT8 cells, compare the `ALL_*_IDS` lines in the private timing logs. Before any promotion, require the repository quality/KLD gate as applicable and separate timings for prefill and committed decode. The paired build and benchmark are also useful if the candidate loses: they distinguish a scheduling change from a dispatch or residency change.
-
-Start with paired 4K INT8 cells:
-
-```bash
-for mode in nospec dflash2; do
-  for kind in time trace; do
-    for flag in 0 1; do
-      ENGINE="./iq-pipe-$flag" bash tools/bench_sm75_qsa_ple.sh 4096 int8 "$mode" "$kind"
-    done
-  done
-done
-```
-
-Reverse the flag order in a repeat. Confirm residency and clocks match. Compare the Q5_K SK4 specialization separately for BT=4 prefill and BT=1 target verify; do not aggregate draft, Q8_0, or routed stile kernels into the candidate result. Return total duration/count, timings and acceptance, and register usage for the targeted kernels. If the kernel result moves but request time is within the spread, keep the flag off.
+<!-- /coderabbit-ai-generated:v1 -->
