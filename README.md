@@ -45,7 +45,7 @@ For scale only — different hardware and protocol, not a head-to-head: upstream
 
 ## Reference Hardware / Test Bench
 
-- 2x Quadro RTX 6000 (24 GB VRAM each, sm_75) and 256 GB system RAM. RAM expansion to 256 GB and an NVLink bridge are in progress; current measured runs use a single Quadro RTX 6000, and multi-GPU is next.
+- 2× Quadro RTX 6000 (24 GB VRAM each, sm_75). A 256 GB system RAM upgrade and an NVLink bridge are in progress; current measured runs use a single Quadro RTX 6000, and multi-GPU is next.
 
 ## Current work
 
