@@ -12,7 +12,7 @@ This fork optimizes the inference engine for **NVIDIA Turing (compute capability
 
 ### Planned
 
-- **2× GPU / NVLink** — heavy quantizations fully resident across two cards.
+- **2× GPU / NVLink** — heavy quantizations fully resident across two cards. Reference points already measured with llama.cpp on 2× RTX 6000 at the matched protocol (prefill @2K/@4K, decode): UD-Q4_K_XL 2356.4/2663.9 tok/s, ~68/67 tok/s; UD-Q5_K_XL 2305.9/2646.1, ~67/67; UD-Q6_K 2335.1/2637.2, ~67/66; GLM-5.3-Flash-Q2_K_S 100.0/117.7, ~10.7 tok/s (full breakdown in [docs/BENCHMARKS-SM75.md](docs/BENCHMARKS-SM75.md)).
 - **GLM-5.3-Flash** and **HY4-Flash** — planned sm_75 targets; no bring-up or measurements yet.
 
 Apart from the explicitly linked Turing measurements below, benchmark figures in the inherited documentation and web dashboard are **upstream results** (Ampere or newer, or Apple Silicon/Metal) and must not be used as sm_75 claims. The original upstream README is preserved in [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md).
@@ -26,13 +26,13 @@ All qwen4-fast-sm75 numbers below were measured on a single Quadro RTX 6000 (sm_
 | UD-IQ2_XS (12.286 GiB, 1× VRAM) | — TBD | Prefill 1081.2 · Decode 100.8 | Prefill 1078.1 · Decode 130.1 (**+29% / 1.29×**) |
 | GSQ-RCO-IQ3_XXS (14.008 GiB, 1× VRAM) | — TBD | Prefill 1064.1 · Decode 103.1 | Prefill 1058.9 · Decode 199.1 (**+93% / 1.93×**) |
 | UD-IQ4_XS (19.170 GiB, 1× VRAM) | — TBD | Prefill 1345.8 · Decode 105.6 | Prefill 1338.7 · Decode 138.4 (**+31% / 1.31×**) |
-| Cyber-Q4_K_M (20.362 GiB, 1× VRAM, fine-tune) | — TBD | Prefill 882.1 · Decode 90.4 | Prefill 878.3 · Decode 193.3 (**+114% / 2.14×**) |
-| UD-Q4_K_XL (23.143 GiB, 1× RAM offload) | — TBD | Prefill 595.5 · Decode 61.3 | Prefill 544.7 · Decode 63.6 (**+4% / 1.04×**) |
-| UD-Q5_K_XL (25.820 GiB, 1× RAM offload) | — TBD | Prefill 253.0 · Decode 32.1 | Prefill 246.2 · Decode 40.3 (**+25% / 1.25×**) |
-| UD-Q6_K (26.883 GiB, 1× RAM offload) | — TBD | Prefill 213.4 · Decode 28.2 | Prefill 205.9 · Decode 32.2 (**+14% / 1.14×**) |
-| Uncensored-Q8_0 (fine-tune) | — TBD | — pack failed | — pack failed |
+| Cyber-Q4_K_M (20.362 GiB, 1× VRAM, fine-tune) | Prefill 2095.2 · Decode 67.5 (llama.cpp 1×) | Prefill 882.1 · Decode 90.4 | Prefill 878.3 · Decode 193.3 (**+114% / 2.14×**) |
+| UD-Q4_K_XL (23.143 GiB, 1× RAM offload) | Prefill 1408.5 · Decode 53.2 (llama.cpp 1×) | Prefill 595.5 · Decode 61.3 | Prefill 544.7 · Decode 63.6 (**+4% / 1.04×**) |
+| UD-Q5_K_XL (25.820 GiB, 1× RAM offload) | Prefill 1037.4 · Decode 47.1 (llama.cpp 1×) | Prefill 253.0 · Decode 32.1 | Prefill 246.2 · Decode 40.3 (**+25% / 1.25×**) |
+| UD-Q6_K (26.883 GiB, 1× RAM offload) | Prefill 902.4 · Decode 42.8 (llama.cpp 1×) | Prefill 213.4 · Decode 28.2 | Prefill 205.9 · Decode 32.2 (**+14% / 1.14×**) |
+| Uncensored-Q8_0 (fine-tune) | Prefill 461.6 · Decode 33.2 (llama.cpp 1×) | — pack failed | — pack failed |
 
-Prefill/Decode are tok/s means across the 2K and 4K cells (32 generated tokens, INT8 KV; each column's prefill is from its own mode's runs; speedup = DFlash2 decode ÷ nospec decode). Baseline: same-quant Strata/llama.cpp measurements at a matched protocol are pending (TBD) and will be filled in when they land; older cross-engine landscape figures (different quants/contexts/GPU counts) have moved to [docs/BENCHMARKS-SM75.md](docs/BENCHMARKS-SM75.md), together with the full per-context tables, acceptance/residency details, the exact speed protocol, and the quality suites (GSM8K-200, KLD, repeatability, Gate A parity) with links to every JSON record.
+Prefill/Decode are tok/s means across the 2K and 4K cells (32 generated tokens, INT8 KV; each column's prefill is from its own mode's runs; speedup = DFlash2 decode ÷ nospec decode). Baseline: llama.cpp on 1× RTX 6000 at the matched protocol where measured ([record](benchmarks/sm75/q4sm38-llamacpp-baseline.json)); UD-IQ2_XS / UD-IQ4_XS rows remain TBD (llama.cpp needs both GGUF shards — only shard 1 is on the stand for the IQ quants), and Strata is blocked on this host (see the benchmarks doc). Older cross-engine landscape figures (different quants/contexts/GPU counts) have moved to [docs/BENCHMARKS-SM75.md](docs/BENCHMARKS-SM75.md), together with the full per-context tables, acceptance/residency details, the exact speed protocol, and the quality suites (GSM8K-200, KLD, repeatability, Gate A parity) with links to every JSON record.
 
 ## Reference Hardware / Test Bench
 

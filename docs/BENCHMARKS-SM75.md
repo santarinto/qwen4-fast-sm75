@@ -41,6 +41,40 @@ Baseline measurements taken **before** any 2× GPU / NVLink optimization, same p
 
 The residency cliff is the baseline to beat with 2× GPU / NVLink: once roughly a fifth of the experts spill to UVA RAM, prefill falls ~2.4× (UD-Q5_K_XL) to ~2.8× (UD-Q6_K) vs UD-Q4_K_XL and decode roughly halves. Uncensored-Q8_0 is a different fine-tune; its GGUF is split by layers across two shards, which the single-file packer cannot consume (`KeyError` on a blk.18 tensor, rc=1 in the record), so it has no measured row here. In DFlash2 cells the expert residency is 1.2–1.4 percentage points lower than the nospec values above (90.3 % / 79.6 % / 76.0 %); per-cell residency and ready VRAM are in the record.
 
+## llama.cpp baseline at the matched protocol (Q4SM-38)
+
+llama.cpp 1.1.1-dev commit `4066b9d` via llama-server + `/completion` (`cache_prompt=false`, `-c 65536`, `-ctk q8_0 -ctv q8_0`, `-fa on`, `-fitt 1024` on one GPU / `1024,1024` on two, `--numa distribute`, single sequence), greedy, 32 generated tokens, 1 warm-up + 3 measured runs; cells below are means of the three measured runs ([record](../benchmarks/sm75/q4sm38-llamacpp-baseline.json)). Prompt token ids differ by engine (llama-server generates its own synthetic prompts; our engine uses generated ids), so compare by prompt length, not prompt text. Our engine's numbers at the same contexts are in the Q4SM-33/Q4SM-35 sections above.
+
+1× Quadro RTX 6000 (tok/s):
+
+| Quant | Prefill @2K | Prefill @4K | Decode @2K | Decode @4K |
+|---|---:|---:|---:|---:|
+| Cyber-Q4_K_M | 2037.9 | 2152.6 | 67.8 | 67.3 |
+| UD-Q4_K_XL | 1367.4 | 1449.6 | 53.2 | 53.2 |
+| UD-Q5_K_XL | 1010.3 | 1064.5 | 47.3 | 46.8 |
+| UD-Q6_K | 876.5 | 928.3 | 43.0 | 42.6 |
+| Uncensored-Q8_0 | 440.9 | 482.3 | 33.4 | 33.0 |
+| GLM-5.3-Flash-Q2_K_S | 58.1 | 92.1 | 8.1 | 8.2 |
+
+2× Quadro RTX 6000 (tok/s):
+
+| Quant | Prefill @2K | Prefill @4K | Decode @2K | Decode @4K |
+|---|---:|---:|---:|---:|
+| UD-Q4_K_XL | 2356.4 | 2663.9 | 68.4 | 66.9 |
+| UD-Q5_K_XL | 2305.9 | 2646.1 | 67.2 | 67.1 |
+| UD-Q6_K | 2335.1 | 2637.2 | 67.2 | 66.1 |
+| Uncensored-Q8_0 | 2218.0 | 2589.0 | 65.6 | 65.5 |
+| GLM-5.3-Flash-Q2_K_S | 100.0 | 117.7 | 10.7 | 10.7 |
+
+GLM-5.3-Flash-Q2_K_S 1× prefill @2K runs were widely spread (13.8 / 80.1 / 80.4 tok/s); the table shows their recorded mean (58.1 tok/s), with per-run rows in the record.
+
+Skipped / blocked cells (from the same record):
+
+- UD-IQ2_XS and UD-IQ4_XS (llama.cpp, 1×): **skipped** — only GGUF shard 1 is present on the stand; llama.cpp cannot load the model without shard 2. (Our `.q4iq` packer strips the MTP shard, which is why shard 1 alone suffices for our engine; these rows therefore remain TBD in the README baseline column.)
+- IQ3_XXS (llama.cpp): **skipped** — GGUF not found on the stand. HY4-Flash: **skipped** — incomplete shard set.
+- Strata Balanced / Ultra (1×): **blocked** — a pack without `native_experts.txt` is read as canonical Q2_0, whose CPU kernel requires AVX-512; the Xeon E5-2690 v4 provides AVX2 only.
+- GLM-5.3-Flash Maya-M (Strata): **blocked** — `native_experts.txt` is present, but the engine refused to run: "native experts: expert geometry is not whole blocks".
+
 ## Quantization comparison Q4SM-32 (@2116, BF16 KV)
 
 Paired greedy runs, BF16 KV at max_seq 4096 unless noted ([pack/fit record](../benchmarks/sm75/q4sm32-pack-and-fit.json), [speed record](../benchmarks/sm75/q4sm32-speed-paired.json), [GSM8K record](../benchmarks/sm75/q4sm32-gsm8k200.json), [KLD record](../benchmarks/sm75/q4sm32-kld-pairwise.json)):

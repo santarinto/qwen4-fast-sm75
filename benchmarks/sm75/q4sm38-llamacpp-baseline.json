@@ -1,0 +1,1056 @@
+{
+  "created": "2026-12-12T19:36:39+0300",
+  "updated": "2026-12-12T20:57:18+0300",
+  "engine_builds": {
+    "llama.cpp": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+    "strata": "not run (see blocked cells)"
+  },
+  "protocol": {
+    "prompts": [
+      2048,
+      4096
+    ],
+    "gen_tokens": 32,
+    "greedy": true,
+    "kv": "q8_0 (llama.cpp) / int8 (Strata)",
+    "reps": 3,
+    "warmup": 1,
+    "stat": "mean of the 3 measured runs",
+    "context": 65536,
+    "flags_sanitized": "-c 65536 -ctk q8_0 -ctv q8_0 -fa on -fitt 1024 (1 GPU) / 1024,1024 (2 GPUs), --numa distribute, single sequence, greedy",
+    "notes": [
+      "llama.cpp via llama-server + /completion, cache_prompt=false, -c 65536, -ctk q8_0 -ctv q8_0, -fa on, -fitt 1024 (single GPU) / 1024,1024 (two GPUs), one sequence.",
+      "Strata was not run: see the blocked cells for reasons.",
+      "Prompts are synthetic with the same lengths for both engines, but token ids differ by engine (llama-server generates its own); compare by length, not by prompt text.",
+      "1 warm-up + 3 measured runs; reported rates are means of the 3 measured runs."
+    ]
+  },
+  "cells": [
+    {
+      "model": "Qwen4-35B-A3B-UD-Q4_K_XL",
+      "quant": "UD-Q4_K_XL",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 1,
+      "prompt": 2048,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 2048,
+        "predicted_n": 32,
+        "prefill_tps": 1323.381,
+        "decode_tps": 51.663,
+        "wall_s": 2.2
+      },
+      "runs": [
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 1350.531,
+          "decode_tps": 51.871,
+          "wall_s": 2.1
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 1370.255,
+          "decode_tps": 53.927,
+          "wall_s": 2.1
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 1381.549,
+          "decode_tps": 53.752,
+          "wall_s": 2.1
+        }
+      ],
+      "prefill_tps": 1367.445,
+      "decode_tps": 53.183,
+      "status": "ok"
+    },
+    {
+      "model": "Qwen4-35B-A3B-UD-Q4_K_XL",
+      "quant": "UD-Q4_K_XL",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 1,
+      "prompt": 4096,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 4096,
+        "predicted_n": 32,
+        "prefill_tps": 1449.443,
+        "decode_tps": 53.356,
+        "wall_s": 3.4
+      },
+      "runs": [
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 1443.776,
+          "decode_tps": 53.374,
+          "wall_s": 3.4
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 1449.012,
+          "decode_tps": 53.088,
+          "wall_s": 3.4
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 1455.916,
+          "decode_tps": 53.07,
+          "wall_s": 3.4
+        }
+      ],
+      "prefill_tps": 1449.568,
+      "decode_tps": 53.177,
+      "status": "ok"
+    },
+    {
+      "model": "Qwen4-35B-A3B-UD-Q5_K_XL",
+      "quant": "UD-Q5_K_XL",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 1,
+      "prompt": 2048,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 2048,
+        "predicted_n": 32,
+        "prefill_tps": 43.7,
+        "decode_tps": 9.166,
+        "wall_s": 50.3
+      },
+      "runs": [
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 998.471,
+          "decode_tps": 47.433,
+          "wall_s": 2.7
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 1018.454,
+          "decode_tps": 47.469,
+          "wall_s": 2.7
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 1014.101,
+          "decode_tps": 47.095,
+          "wall_s": 2.7
+        }
+      ],
+      "prefill_tps": 1010.342,
+      "decode_tps": 47.332,
+      "status": "ok"
+    },
+    {
+      "model": "Qwen4-35B-A3B-UD-Q5_K_XL",
+      "quant": "UD-Q5_K_XL",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 1,
+      "prompt": 4096,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 4096,
+        "predicted_n": 32,
+        "prefill_tps": 655.204,
+        "decode_tps": 28.623,
+        "wall_s": 7.3
+      },
+      "runs": [
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 1058.953,
+          "decode_tps": 46.719,
+          "wall_s": 4.5
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 1067.748,
+          "decode_tps": 46.716,
+          "wall_s": 4.5
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 1066.719,
+          "decode_tps": 46.904,
+          "wall_s": 4.5
+        }
+      ],
+      "prefill_tps": 1064.473,
+      "decode_tps": 46.78,
+      "status": "ok"
+    },
+    {
+      "model": "Qwen4-35B-A3B-UD-Q6_K",
+      "quant": "UD-Q6_K",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 1,
+      "prompt": 2048,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 2048,
+        "predicted_n": 32,
+        "prefill_tps": 593.716,
+        "decode_tps": 37.273,
+        "wall_s": 4.3
+      },
+      "runs": [
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 885.265,
+          "decode_tps": 42.749,
+          "wall_s": 3.0
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 874.037,
+          "decode_tps": 43.021,
+          "wall_s": 3.1
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 870.142,
+          "decode_tps": 43.091,
+          "wall_s": 3.1
+        }
+      ],
+      "prefill_tps": 876.481,
+      "decode_tps": 42.954,
+      "status": "ok"
+    },
+    {
+      "model": "Qwen4-35B-A3B-UD-Q6_K",
+      "quant": "UD-Q6_K",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 1,
+      "prompt": 4096,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 4096,
+        "predicted_n": 32,
+        "prefill_tps": 921.786,
+        "decode_tps": 42.392,
+        "wall_s": 5.2
+      },
+      "runs": [
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 928.798,
+          "decode_tps": 42.627,
+          "wall_s": 5.1
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 927.419,
+          "decode_tps": 42.531,
+          "wall_s": 5.2
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 928.795,
+          "decode_tps": 42.573,
+          "wall_s": 5.1
+        }
+      ],
+      "prefill_tps": 928.337,
+      "decode_tps": 42.577,
+      "status": "ok"
+    },
+    {
+      "model": "Qwen4-35B-A3B-Uncensored-Q8_0",
+      "quant": "Uncensored-Q8_0",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 1,
+      "prompt": 2048,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 2048,
+        "predicted_n": 32,
+        "prefill_tps": 18.832,
+        "decode_tps": 4.827,
+        "wall_s": 115.2
+      },
+      "runs": [
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 436.955,
+          "decode_tps": 33.423,
+          "wall_s": 5.6
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 441.56,
+          "decode_tps": 33.408,
+          "wall_s": 5.6
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 444.292,
+          "decode_tps": 33.356,
+          "wall_s": 5.5
+        }
+      ],
+      "prefill_tps": 440.936,
+      "decode_tps": 33.396,
+      "status": "ok"
+    },
+    {
+      "model": "Qwen4-35B-A3B-Uncensored-Q8_0",
+      "quant": "Uncensored-Q8_0",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 1,
+      "prompt": 4096,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 4096,
+        "predicted_n": 32,
+        "prefill_tps": 285.589,
+        "decode_tps": 17.007,
+        "wall_s": 16.2
+      },
+      "runs": [
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 481.071,
+          "decode_tps": 33.142,
+          "wall_s": 9.5
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 482.567,
+          "decode_tps": 32.996,
+          "wall_s": 9.4
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 483.316,
+          "decode_tps": 32.796,
+          "wall_s": 9.4
+        }
+      ],
+      "prefill_tps": 482.318,
+      "decode_tps": 32.978,
+      "status": "ok"
+    },
+    {
+      "model": "Qwen4-35B-A3B-Cyber-Q4_K_M",
+      "quant": "Cyber-Q4_K_M",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 1,
+      "prompt": 2048,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 2048,
+        "predicted_n": 32,
+        "prefill_tps": 985.979,
+        "decode_tps": 64.236,
+        "wall_s": 2.6
+      },
+      "runs": [
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 2016.258,
+          "decode_tps": 66.77,
+          "wall_s": 1.5
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 2017.885,
+          "decode_tps": 68.051,
+          "wall_s": 1.5
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 2079.502,
+          "decode_tps": 68.572,
+          "wall_s": 1.4
+        }
+      ],
+      "prefill_tps": 2037.882,
+      "decode_tps": 67.798,
+      "status": "ok"
+    },
+    {
+      "model": "Qwen4-35B-A3B-Cyber-Q4_K_M",
+      "quant": "Cyber-Q4_K_M",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 1,
+      "prompt": 4096,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 4096,
+        "predicted_n": 32,
+        "prefill_tps": 2163.422,
+        "decode_tps": 66.309,
+        "wall_s": 2.4
+      },
+      "runs": [
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 2164.19,
+          "decode_tps": 67.071,
+          "wall_s": 2.4
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 2146.703,
+          "decode_tps": 67.124,
+          "wall_s": 2.4
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 2146.824,
+          "decode_tps": 67.622,
+          "wall_s": 2.4
+        }
+      ],
+      "prefill_tps": 2152.572,
+      "decode_tps": 67.272,
+      "status": "ok"
+    },
+    {
+      "model": "Qwen4-35B-A3B-UD-IQ2_XS",
+      "quant": "UD-IQ2_XS",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 1,
+      "status": "skipped",
+      "error": "only shard 1 present on disk; shard 2 missing, llama.cpp cannot load the model"
+    },
+    {
+      "model": "Qwen4-35B-A3B-UD-IQ4_XS",
+      "quant": "UD-IQ4_XS",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 1,
+      "status": "skipped",
+      "error": "only shard 1 present on disk; shard 2 missing, llama.cpp cannot load the model"
+    },
+    {
+      "model": "Qwen4-35B-A3B-UD-Q4_K_XL",
+      "quant": "UD-Q4_K_XL",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 2,
+      "prompt": 2048,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 2048,
+        "predicted_n": 32,
+        "prefill_tps": 1132.393,
+        "decode_tps": 64.336,
+        "wall_s": 2.3
+      },
+      "runs": [
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 2321.656,
+          "decode_tps": 68.174,
+          "wall_s": 1.3
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 2396.204,
+          "decode_tps": 68.41,
+          "wall_s": 1.3
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 2351.436,
+          "decode_tps": 68.48,
+          "wall_s": 1.3
+        }
+      ],
+      "prefill_tps": 2356.432,
+      "decode_tps": 68.355,
+      "status": "ok"
+    },
+    {
+      "model": "Qwen4-35B-A3B-UD-Q4_K_XL",
+      "quant": "UD-Q4_K_XL",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 2,
+      "prompt": 4096,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 4096,
+        "predicted_n": 32,
+        "prefill_tps": 2654.259,
+        "decode_tps": 66.481,
+        "wall_s": 2.0
+      },
+      "runs": [
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 2652.152,
+          "decode_tps": 66.916,
+          "wall_s": 2.0
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 2664.528,
+          "decode_tps": 66.662,
+          "wall_s": 2.0
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 2675.031,
+          "decode_tps": 67.085,
+          "wall_s": 2.0
+        }
+      ],
+      "prefill_tps": 2663.904,
+      "decode_tps": 66.888,
+      "status": "ok"
+    },
+    {
+      "model": "Qwen4-35B-A3B-UD-Q5_K_XL",
+      "quant": "UD-Q5_K_XL",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 2,
+      "prompt": 2048,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 2048,
+        "predicted_n": 32,
+        "prefill_tps": 1812.97,
+        "decode_tps": 62.842,
+        "wall_s": 1.6
+      },
+      "runs": [
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 2266.329,
+          "decode_tps": 66.156,
+          "wall_s": 1.4
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 2307.421,
+          "decode_tps": 67.666,
+          "wall_s": 1.4
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 2343.874,
+          "decode_tps": 67.671,
+          "wall_s": 1.3
+        }
+      ],
+      "prefill_tps": 2305.875,
+      "decode_tps": 67.164,
+      "status": "ok"
+    },
+    {
+      "model": "Qwen4-35B-A3B-UD-Q5_K_XL",
+      "quant": "UD-Q5_K_XL",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 2,
+      "prompt": 4096,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 4096,
+        "predicted_n": 32,
+        "prefill_tps": 2653.714,
+        "decode_tps": 66.435,
+        "wall_s": 2.0
+      },
+      "runs": [
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 2643.073,
+          "decode_tps": 66.887,
+          "wall_s": 2.0
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 2651.715,
+          "decode_tps": 67.296,
+          "wall_s": 2.0
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 2643.461,
+          "decode_tps": 67.039,
+          "wall_s": 2.0
+        }
+      ],
+      "prefill_tps": 2646.083,
+      "decode_tps": 67.074,
+      "status": "ok"
+    },
+    {
+      "model": "Qwen4-35B-A3B-UD-Q6_K",
+      "quant": "UD-Q6_K",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 2,
+      "prompt": 2048,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 2048,
+        "predicted_n": 32,
+        "prefill_tps": 1960.559,
+        "decode_tps": 62.357,
+        "wall_s": 1.5
+      },
+      "runs": [
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 2295.82,
+          "decode_tps": 66.704,
+          "wall_s": 1.4
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 2367.436,
+          "decode_tps": 67.43,
+          "wall_s": 1.3
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 2342.14,
+          "decode_tps": 67.408,
+          "wall_s": 1.3
+        }
+      ],
+      "prefill_tps": 2335.132,
+      "decode_tps": 67.181,
+      "status": "ok"
+    },
+    {
+      "model": "Qwen4-35B-A3B-UD-Q6_K",
+      "quant": "UD-Q6_K",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 2,
+      "prompt": 4096,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 4096,
+        "predicted_n": 32,
+        "prefill_tps": 2569.538,
+        "decode_tps": 64.963,
+        "wall_s": 2.1
+      },
+      "runs": [
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 2617.794,
+          "decode_tps": 65.991,
+          "wall_s": 2.0
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 2645.597,
+          "decode_tps": 66.22,
+          "wall_s": 2.0
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 2648.191,
+          "decode_tps": 66.101,
+          "wall_s": 2.0
+        }
+      ],
+      "prefill_tps": 2637.194,
+      "decode_tps": 66.104,
+      "status": "ok"
+    },
+    {
+      "model": "Qwen4-35B-A3B-Uncensored-Q8_0",
+      "quant": "Uncensored-Q8_0",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 2,
+      "prompt": 2048,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 2048,
+        "predicted_n": 32,
+        "prefill_tps": 1049.991,
+        "decode_tps": 61.048,
+        "wall_s": 2.5
+      },
+      "runs": [
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 2210.842,
+          "decode_tps": 65.486,
+          "wall_s": 1.4
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 2228.546,
+          "decode_tps": 66.19,
+          "wall_s": 1.4
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 2214.59,
+          "decode_tps": 65.058,
+          "wall_s": 1.4
+        }
+      ],
+      "prefill_tps": 2217.993,
+      "decode_tps": 65.578,
+      "status": "ok"
+    },
+    {
+      "model": "Qwen4-35B-A3B-Uncensored-Q8_0",
+      "quant": "Uncensored-Q8_0",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 2,
+      "prompt": 4096,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 4096,
+        "predicted_n": 32,
+        "prefill_tps": 2585.735,
+        "decode_tps": 64.78,
+        "wall_s": 2.1
+      },
+      "runs": [
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 2613.37,
+          "decode_tps": 65.489,
+          "wall_s": 2.0
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 2616.793,
+          "decode_tps": 65.0,
+          "wall_s": 2.1
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 2536.776,
+          "decode_tps": 65.982,
+          "wall_s": 2.1
+        }
+      ],
+      "prefill_tps": 2588.98,
+      "decode_tps": 65.49,
+      "status": "ok"
+    },
+    {
+      "model": "GLM-5.3-Flash-Q2_K_S",
+      "quant": "GLM-Q2_K_S",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 1,
+      "prompt": 2048,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 2048,
+        "predicted_n": 32,
+        "prefill_tps": 2.209,
+        "decode_tps": 3.824,
+        "wall_s": 935.4
+      },
+      "runs": [
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 13.835,
+          "decode_tps": 8.08,
+          "wall_s": 151.9
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 80.081,
+          "decode_tps": 8.148,
+          "wall_s": 29.4
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 80.403,
+          "decode_tps": 8.125,
+          "wall_s": 29.3
+        }
+      ],
+      "prefill_tps": 58.106,
+      "decode_tps": 8.118,
+      "status": "ok"
+    },
+    {
+      "model": "GLM-5.3-Flash-Q2_K_S",
+      "quant": "GLM-Q2_K_S",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 1,
+      "prompt": 4096,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 4096,
+        "predicted_n": 32,
+        "prefill_tps": 61.358,
+        "decode_tps": 4.862,
+        "wall_s": 73.1
+      },
+      "runs": [
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 90.936,
+          "decode_tps": 8.181,
+          "wall_s": 48.8
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 92.512,
+          "decode_tps": 8.131,
+          "wall_s": 48.1
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 92.851,
+          "decode_tps": 8.156,
+          "wall_s": 47.9
+        }
+      ],
+      "prefill_tps": 92.1,
+      "decode_tps": 8.156,
+      "status": "ok"
+    },
+    {
+      "model": "GLM-5.3-Flash-Q2_K_S",
+      "quant": "GLM-Q2_K_S",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 2,
+      "prompt": 2048,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 2048,
+        "predicted_n": 32,
+        "prefill_tps": 61.822,
+        "decode_tps": 10.667,
+        "wall_s": 36.0
+      },
+      "runs": [
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 98.883,
+          "decode_tps": 10.623,
+          "wall_s": 23.6
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 100.818,
+          "decode_tps": 10.691,
+          "wall_s": 23.2
+        },
+        {
+          "prompt_n": 2048,
+          "predicted_n": 32,
+          "prefill_tps": 100.228,
+          "decode_tps": 10.707,
+          "wall_s": 23.3
+        }
+      ],
+      "prefill_tps": 99.976,
+      "decode_tps": 10.674,
+      "status": "ok"
+    },
+    {
+      "model": "GLM-5.3-Flash-Q2_K_S",
+      "quant": "GLM-Q2_K_S",
+      "engine": "llama.cpp",
+      "engine_build": "llama.cpp 1.1.1-dev commit 4066b9d (latest build, 2026-12-09)",
+      "gpu_count": 2,
+      "prompt": 4096,
+      "gen": 32,
+      "kv": "q8_0/q8_0",
+      "note": "llama-server + /completion; cache_prompt=false; 1 warm-up + 3 runs; mean of the 3",
+      "warmup": {
+        "prompt_n": 4096,
+        "predicted_n": 32,
+        "prefill_tps": 114.243,
+        "decode_tps": 10.7,
+        "wall_s": 38.8
+      },
+      "runs": [
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 118.817,
+          "decode_tps": 10.723,
+          "wall_s": 37.4
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 118.533,
+          "decode_tps": 10.768,
+          "wall_s": 37.4
+        },
+        {
+          "prompt_n": 4096,
+          "predicted_n": 32,
+          "prefill_tps": 115.637,
+          "decode_tps": 10.734,
+          "wall_s": 38.3
+        }
+      ],
+      "prefill_tps": 117.662,
+      "decode_tps": 10.742,
+      "status": "ok"
+    },
+    {
+      "model": "Qwen4-35B-A3B-IQ3_XXS",
+      "quant": "IQ3_XXS",
+      "engine": "llama.cpp",
+      "gpu_count": 1,
+      "status": "skipped",
+      "error": "GGUF not found on the stand"
+    },
+    {
+      "model": "HY4-Flash",
+      "quant": "HY4-Flash-IQ2",
+      "engine": "llama.cpp",
+      "gpu_count": 1,
+      "status": "skipped",
+      "error": "incomplete shard set (IQ2_S shard 1 + IQ2_XXS shard 2 + MTP BF16 required)"
+    },
+    {
+      "model": "Qwen4-35B-A3B-Strata-Balanced",
+      "quant": "Strata-Balanced (~4.85 bpw)",
+      "engine": "Strata",
+      "gpu_count": 1,
+      "status": "blocked",
+      "error": "pack without native_experts.txt is read as canonical Q2_0; its CPU kernel requires AVX-512, while the Xeon E5-2690 v4 provides AVX2 only"
+    },
+    {
+      "model": "Qwen4-35B-A3B-Strata-Ultra",
+      "quant": "Strata-Ultra (~6.21 bpw)",
+      "engine": "Strata",
+      "gpu_count": 1,
+      "status": "blocked",
+      "error": "same: no native_experts.txt, AVX-512 required"
+    },
+    {
+      "model": "GLM-5.3-Flash-Maya-M",
+      "quant": "Maya-M (IQ2_S)",
+      "engine": "Strata",
+      "gpu_count": 1,
+      "status": "blocked",
+      "error": "native_experts.txt present, but engine refused: 'native experts: expert geometry is not whole blocks'"
+    }
+  ]
+}
