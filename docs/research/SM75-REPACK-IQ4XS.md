@@ -145,7 +145,7 @@ quantizer appears; not the speed recipe.**
 
 ### R4 — Uniform Q6_K (the 48 GiB direction, analytic)
 
-Experts 24.609 GiB (6.56 bpw) + dense packed 1.824 + raw 0.156 GiB
+Experts 24.609 GiB (6.56 bpw) + dense packed 1.845 + raw 0.156 GiB
 ≈ 26.6 GiB of weights — comfortably inside a single 48 GiB device at
 64K, but the IQ engine cannot span 2×24 GiB for one request today
 (§7). On one 24 GiB card it would run ~73–78 % experts resident at

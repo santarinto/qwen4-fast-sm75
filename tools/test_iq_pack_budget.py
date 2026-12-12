@@ -148,15 +148,23 @@ class SyntheticLmHeadTests(unittest.TestCase):
         Path(path).unlink()
 
     def test_dense_only_synthetic_keeps_experts(self):
-        # Regression: synthetic-dense alone must not reprice experts.
+        # Regression: synthetic-dense alone must not reprice experts in
+        # the file-size estimate either (the old code priced them as
+        # uniform IQ4_XS and flipped the embed decision below).
         blob = budget.align256(1048576) * 256
-        entries = [("L0.moe.blobs", blob, 23, 2, (256, blob)),
-                   ("L0.gdn.qkvz", 8192 * 2048 // 256 * 110, 21, 2, (8192, 2048))]
+        entries = [("embed_tokens", 1017118720, 30, 2, (248320, 2048)),
+                   ("L0.moe.blobs", blob, 23, 2, (256, blob)),
+                   ("L0.gdn.qkvz", 8192 * 2048 // 256 * 110, 21, 2, (8192, 2048)),
+                   ("filler", 2 * GIB, 30, 2, (16, 16))]
         path = write_pack(entries)
         pack = budget.parse_q4iq(path)
         base = budget.budget(pack, int(22.5 * GIB))
-        synth = budget.budget(pack, int(22.5 * GIB), synthetic_dense="IQ4_XS")
+        synth = budget.budget(pack, int(22.5 * GIB), synthetic_dense="Q6_K")
         self.assertEqual(synth["experts_bytes"], base["experts_bytes"])
+        expect_est = blob + 8192 * 2048 // 256 * 210 + 1017118720 + 2 * GIB
+        self.assertEqual(synth["file_bytes"], expect_est)
+        self.assertFalse(base["embed_in_uva"])
+        self.assertFalse(synth["embed_in_uva"])
         Path(path).unlink()
 
 
