@@ -5,7 +5,7 @@
   "cuda": "12.8.1",
   "driver": "620.73.04",
   "kind": "single-gpu-multi-quant-sweep",
-  "protocol": "greedy temp=0, INT8 KV, max_seq 65536, 32 generated tokens, embed UVA, matmul s8tc, prefill chunk 64; synthetic prompts of 2048 and 4096 tokens (id[i] = 198 + 31*i % 8192), one warm-up plus three measured requests per cell; modes nospec and linear DFlash2 (--no-tree); engine built from the branch base commit with STACK/LOCAL=0 across 693 entries and zero ptxas spills",
+  "protocol": "greedy temp=0, INT8 KV, max_seq 65536, 32 generated tokens, embed UVA, matmul s8tc, prefill chunk 64; synthetic prompts of 2048 and 4096 tokens (id[i] = 198 + 31*i % 8192), one warm-up plus three measured requests per cell; modes nospec and linear DFlash2 (--no-tree); engine built from commit d9cc1ed856c099d61021d447bec24556a8b440e2 with STACK/LOCAL=0 across 693 entries and zero ptxas spills",
   "power_limit_w": 250,
   "clock_locked": false,
   "load_clock_mhz_range": [
@@ -18,6 +18,13 @@
   "embed_uva": true,
   "matmul": "s8tc",
   "prefill_chunk": 64,
+  "engine_commit": "d9cc1ed856c099d61021d447bec24556a8b440e2",
+  "dflash_weights": {
+    "file": "dflash2_q4.q4iq",
+    "source": "RadixArk/Qwen4-35B-A3B-Dflash2 drafter pack",
+    "sha256": "315ed661c82d1be9ca05885bb631689ac075f2e732137939a26d355168d4d208",
+    "bytes": 421546496
+  },
   "packs": {
     "ud_iq2xs": {
       "label": "UD-IQ2_XS",
@@ -1793,7 +1800,7 @@
   "not_benched": [
     {
       "quant": "UD-IQ2_M",
-      "reason": "the IQ2_M tensor type is absent from the .q4iq packer type table (tools/pack_gguf_iq.py GGML_INFO), so the converter cannot pack it"
+      "reason": "not included in this sweep (no UD-IQ2_M pack was prepared for these runs)"
     },
     {
       "quant": "UD-Q5_K_M",

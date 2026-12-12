@@ -18,7 +18,7 @@ The original upstream README, including its feature descriptions, benchmark tabl
 
 ## Progress and Measured sm_75 Results
 
-All sm_75 numbers below were measured on a single Quadro RTX 6000 (sm_75) and link to their saved run records. This is bring-up and research evidence, not a release qualification.
+All qwen4-fast-sm75 numbers below were measured on a single Quadro RTX 6000 (sm_75) and link to their saved run records. (The cross-engine comparison further down also quotes llama.cpp and Strata measurements on 2× RTX 6000 and an external single-GPU post, labelled by source; those are not this fork's saved records.) This is bring-up and research evidence, not a release qualification.
 
 | Stage | Result (record) |
 |---|---|
@@ -71,7 +71,7 @@ Next step toward a 1-to-1 comparison: measure our engine with UD-IQ4_XS at 32K t
 
 #### Single-GPU multi-quant sweep on sm_75 (Q4SM-33, INT8 KV)
 
-Fresh unified runs on 1× Quadro RTX 6000 for four hot-resident `.q4iq` packs: synthetic 2048- and 4096-token prompts, 32 generated tokens, INT8 KV at max_seq 65536, chunk 64, forced S8TC, greedy; means of the three post-warm-up rows per cell ([record](benchmarks/sm75/q4sm33-quant-sweep.json)). Prefill columns show the nospec-run aggregates (DFlash2-run prefill rows are in the record). All packs kept 10,240/10,240 experts resident (100 % VRAM) in every cell. DFlash2 acceptance on these synthetic prompts is context-dependent and is shown per cell.
+Fresh unified runs on 1× Quadro RTX 6000 for four hot-resident `.q4iq` packs: synthetic 2048- and 4096-token prompts, 32 generated tokens, INT8 KV at max_seq 65536, chunk 64, forced S8TC, greedy; means of the three post-warm-up rows per cell ([record](benchmarks/sm75/q4sm33-quant-sweep.json)). Prefill columns show the nospec-run aggregates (DFlash2-run prefill rows are in the record). All packs kept 10,240/10,240 experts resident (100 % expert residency) in every cell. DFlash2 acceptance on these synthetic prompts is context-dependent and is shown per cell.
 
 | Pack (`.q4iq` file) | Prefill @2K | Prefill @4K | Decode nospec @2K | Decode nospec @4K | Decode DFlash2 @2K | Decode DFlash2 @4K | DFlash2 vs nospec decode (@2K / @4K) |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -80,7 +80,7 @@ Fresh unified runs on 1× Quadro RTX 6000 for four hot-resident `.q4iq` packs: s
 | UD-IQ4_XS (19.170 GiB) | 1363.4 | 1328.2 | 105.8 | 105.4 | 133.8 (accept 1.94) | 143.0 (accept 2.07) | +26% (1.26×) / +36% (1.36×) |
 | Cyber-Q4_K_M (20.362 GiB; different fine-tune) | 889.2 | 875.1 | 90.4 | 90.5 | 213.1 (accept 3.88) | 173.5 (accept 3.10) | +136% (2.36×) / +92% (1.92×) |
 
-Not in this hot-resident sweep: UD-IQ2_M (its `IQ2_M` tensor type is absent from the `.q4iq` packer type table) and UD-Q5_K_M (synthetic Q5_K experts estimate 20.625 GiB, only ~95.8 % resident at 4096 INT8 on a 24 GB card). See the record for per-row values and ready VRAM.
+Not in this hot-resident sweep: UD-IQ2_M (not included in this sweep; no pack was prepared for these runs) and UD-Q5_K_M (synthetic Q5_K experts estimate 20.625 GiB, only ~95.8 % resident at 4096 INT8 on a 24 GB card). See the record for per-row values and ready VRAM.
 
 ## Reference Hardware / Test Bench
 
