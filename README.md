@@ -25,7 +25,7 @@ All sm_75 numbers below were measured on a single Quadro RTX 6000 (sm_75) and li
 | S1 first end-to-end decode (`4553ca0`, nospec B=1, BF16 KV, temp=0) | **104.2 tok/s** decode, 10-token prompt / 32 output tokens ([record](benchmarks/sm75/s1-first-decode-4553ca0.json)) |
 | S1 repeatability suite (`4553ca0`) | 480 output IDs over 5 prompts; 320 reset/fresh-process comparisons, zero mismatches ([record](benchmarks/sm75/s1-nospec-4553ca0.json)) |
 | S1 GSM8K-200 baseline (`0c0bf6a`) | **195/200 (97.5 %)**, greedy, thinking off ([record](benchmarks/sm75/s1-review-0c0bf6a.json)) |
-| Linear DFlash2 verify on sm_75 (Phase 1) and suffix/hybrid decoding (Phase 2a) | Merged to `main` (PR #13, PR #15); the hardware parity/sanitizer gate for these modes remains open. Q4SM-32 verifies nospec vs linear DFlash2 for both packs, but no paired speed record for hybrid is saved under `benchmarks/sm75/` yet. |
+| Linear DFlash2 verify on sm_75 (Phase 1) and suffix/hybrid decoding (Phase 2a) | Merged to `main` (PR #13, PR #15). Saved paired runs show nospec vs DFlash2 token equality; full hardware parity and sanitizer checks remain open in the phase guides. No throughput numbers are claimed here because no paired speed record for hybrid is saved under `benchmarks/sm75/` yet. |
 
 Quantization comparison on sm_75 (Q4SM-32, paired greedy runs, BF16 KV at max_seq 4096 unless noted; [pack/fit record](benchmarks/sm75/q4sm32-pack-and-fit.json), [speed record](benchmarks/sm75/q4sm32-speed-paired.json), [GSM8K record](benchmarks/sm75/q4sm32-gsm8k200.json), [KLD record](benchmarks/sm75/q4sm32-kld-pairwise.json)):
 
@@ -45,7 +45,8 @@ For scale only — different hardware and protocol, not a head-to-head: upstream
 
 ## Reference Hardware / Test Bench
 
-- 2× Quadro RTX 6000 (24 GB VRAM each, sm_75). A 256 GB system RAM upgrade and an NVLink bridge are in progress; current measured runs use a single Quadro RTX 6000, and multi-GPU is next.
+- 2× Quadro RTX 6000 (24 GB VRAM each, sm_75); current measured runs use a single Quadro RTX 6000, and multi-GPU is next.
+- **System RAM:** upgrading to 256 GB (additional DIMMs on hand, to be installed alongside the NVLink bridge).
 
 ## Current work
 
