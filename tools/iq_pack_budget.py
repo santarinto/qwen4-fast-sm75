@@ -15,8 +15,9 @@ Mirrors the placement rules the IQ engine applies at load time
     1320 B of INT8 index keys per 4-token group.
 
 Usage:
-  python3 tools/iq_pack_budget.py PACK.q4iq [--vram-gib 22.5]
-      [--dflash-mib 165] [--scratch-mib N] [--force-mmq]
+  python3 tools/iq_pack_budget.py PACK.q4iq [--vram-gib 21.99 --card-gib 22.5]
+      [--dflash-mib 165] [--dflash-lm-mib 108] [--scratch-mib N]
+      [--dp4a] [--embed-uva] [--force-mmq]
       [--synthetic-experts IQ4_XS] [--synthetic-dense Q6_K]
       [--synthetic-lm-head Q6_K]
 
@@ -100,18 +101,41 @@ def raw_bytes(gtype_name, n):
     return (n // bs) * nb
 
 
-def budget(pack, vram_bytes, force_mmq=False, synthetic_experts=None,
+def _expert_file_bytes(gtype_name):
+    """On-disk bytes of one routed expert at a uniform type (3 segments)."""
+    bs, nb = BLOCK_BYTES[gtype_name]
+    seg = (512 * 2048 // bs) * nb
+    seg = (seg + 63) & ~63  # packer align64 between gate/up/down segments
+    return NUM_LAYERS * NUM_EXPERTS * 3 * seg
+
+
+def budget(pack, vram_bytes, card_bytes=None, force_mmq=False, dp4a=False,
+           embed_uva=False, synthetic_experts=None,
            synthetic_dense=None, synthetic_lm_head=None):
-    """Return the placement breakdown in bytes (mirrors engine init)."""
+    """Return the placement breakdown in bytes (mirrors engine init).
+
+    vram_bytes is usable VRAM (fit), card_bytes is the total card size
+    the engine compares in its embed/packing tier rules (they differ:
+    cudaMemGetInfo total vs free on a 23040 MiB card is 22.5 vs ~21.99
+    GiB). dp4a mirrors Q4SM_IQ_MATMUL_MODE=dp4a (no dense s8tc tiles);
+    packed tiles also require a >=7 GiB card unless force_mmq (the
+    sm_75 s8tc override) is set.
+    """
     entries = pack["entries"]
+    if card_bytes is None:
+        card_bytes = vram_bytes
     file_bytes = sum(e["nbytes"] for e in entries)
     if synthetic_experts or synthetic_dense or synthetic_lm_head:
         # Estimate the what-if file size so the embed UVA rule sees the
-        # synthetic recipe, not the base pack on disk.
-        bs, nb = BLOCK_BYTES[synthetic_experts or "IQ4_XS"]
-        est = NUM_LAYERS * NUM_EXPERTS * (3 * 2048 * 512 // bs * nb)
+        # synthetic recipe, not the base pack on disk. Only the parts a
+        # synthetic flag actually replaces change; experts stay as-is
+        # unless --synthetic-experts is given.
+        if synthetic_experts:
+            est = _expert_file_bytes(synthetic_experts)
+        else:
+            est = sum(e["nbytes"] for e in entries if ".moe.blobs" in e["name"])
         for e in entries:
-            if ".moe." in e["name"]:
+            if ".moe.blobs" in e["name"] or ".moe.meta" in e["name"]:
                 continue
             tname = TYPE_NAMES.get(e["gtype"], str(e["gtype"]))
             if e["name"] == "lm_head" and synthetic_lm_head:
@@ -124,7 +148,9 @@ def budget(pack, vram_bytes, force_mmq=False, synthetic_experts=None,
             else:
                 est += e["nbytes"]
         file_bytes = est
-    embed_in_uva = vram_bytes < (20 * GIB) or file_bytes + (5120 * MIB) > vram_bytes
+    embed_in_uva = (embed_uva or card_bytes < (20 * GIB)
+                    or file_bytes + (5120 * MIB) > card_bytes)
+    packed_enabled = (not dp4a) and (card_bytes >= (7 * GIB) or force_mmq)
     dense_raw = dense_packed = 0
     embed_gpu = 0
     by_type = {}
@@ -140,7 +166,7 @@ def budget(pack, vram_bytes, force_mmq=False, synthetic_experts=None,
             continue
         if e["name"] == "lm_head" and synthetic_lm_head:
             g = synthetic_lm_head
-            if g in S8TC_TILE_BYTES:
+            if g in S8TC_TILE_BYTES and packed_enabled:
                 dense_packed += packed_dense_bytes(g, LM_HEAD_N, LM_HEAD_K)
             else:
                 dense_raw += align256(raw_bytes(g, LM_HEAD_N * LM_HEAD_K))
@@ -154,7 +180,7 @@ def budget(pack, vram_bytes, force_mmq=False, synthetic_experts=None,
             for d in e["shape"][:e["ndim"]]:
                 numel *= d
             eff_nbytes = raw_bytes(eff_type, numel)
-        can_pack = (eff_type in S8TC_TILE_BYTES and e["ndim"] == 2
+        can_pack = (packed_enabled and eff_type in S8TC_TILE_BYTES and e["ndim"] == 2
                     and k_cols % 32 == 0 and (n_rows >= 16 or force_mmq))
         if can_pack:
             dense_packed += packed_dense_bytes(eff_type, n_rows, k_cols)
@@ -181,11 +207,11 @@ def kv_bytes(tokens, mode):
     return tokens * KV_BYTES_PER_TOKEN[mode] + ((tokens + 3) // 4) * INDEX_BYTES_PER_GROUP
 
 
-def fit_row(b, vram_bytes, tokens, kv_mode, dflash_mib=0, scratch_mib=0,
-            reserve_mib=384):
+def fit_row(b, vram_bytes, tokens, kv_mode, dflash_mib=0, dflash_lm_mib=0,
+            scratch_mib=0, reserve_mib=384):
     fixed = (b["dense_raw_bytes"] + b["dense_packed_bytes"] + b["embed_gpu_bytes"]
              + kv_bytes(tokens, kv_mode)
-             + (dflash_mib + scratch_mib + reserve_mib) * MIB)
+             + (dflash_mib + dflash_lm_mib + scratch_mib + reserve_mib) * MIB)
     room = max(0, vram_bytes - fixed)
     resident = min(b["experts_bytes"], room)
     pct = 100.0 * resident / b["experts_bytes"] if b["experts_bytes"] else 100.0
@@ -204,10 +230,19 @@ def main(argv=None):
     ap.add_argument("pack", help=".q4iq pack file")
     ap.add_argument("--vram-gib", type=float, default=22.5,
                     help="usable VRAM in GiB (default 22.5 = 23040 MiB card)")
+    ap.add_argument("--card-gib", type=float, default=None,
+                    help="total card VRAM for tier rules (default: --vram-gib; "
+                         "pass 22.5 with --vram-gib 21.99 on a 23040 MiB card)")
     ap.add_argument("--dflash-mib", type=float, default=0,
                     help="extra VRAM for the DFlash2 drafter slab")
+    ap.add_argument("--dflash-lm-mib", type=float, default=0,
+                    help="extra VRAM for the compact DF2 lm_head slab (~108 MiB)")
     ap.add_argument("--scratch-mib", type=float, default=0,
                     help="extra allowance for states/scratch/graphs")
+    ap.add_argument("--dp4a", action="store_true",
+                    help="mirror Q4SM_IQ_MATMUL_MODE=dp4a (no dense s8tc tiles)")
+    ap.add_argument("--embed-uva", action="store_true",
+                    help="force embed_tokens to UVA (engine --embed-uva/force flag)")
     ap.add_argument("--force-mmq", action="store_true",
                     help="mirror Q4SM_IQ_MATMUL_MODE=s8tc (pack N<16 rows too)")
     ap.add_argument("--synthetic-experts", choices=sorted(BLOCK_BYTES),
@@ -220,7 +255,9 @@ def main(argv=None):
 
     pack = parse_q4iq(args.pack)
     vram = int(args.vram_gib * GIB)
-    b = budget(pack, vram, force_mmq=args.force_mmq,
+    card = int(args.card_gib * GIB) if args.card_gib else vram
+    b = budget(pack, vram, card_bytes=card, force_mmq=args.force_mmq,
+               dp4a=args.dp4a, embed_uva=args.embed_uva,
                synthetic_experts=args.synthetic_experts,
                synthetic_dense=args.synthetic_dense,
                synthetic_lm_head=args.synthetic_lm_head)
@@ -246,12 +283,13 @@ def main(argv=None):
         f"{k}={v / GIB:.3f}" for k, v in sorted(b["by_type_bytes"].items(),
                                                 key=lambda kv: -kv[1])))
     print(f"\nfit in {args.vram_gib:.2f} GiB usable VRAM "
-          f"(reserve 384 MiB, dflash {args.dflash_mib:.0f} MiB, "
+          f"(reserve 384 MiB, dflash {args.dflash_mib:.0f}+{args.dflash_lm_mib:.0f} MiB, "
           f"scratch allowance {args.scratch_mib:.0f} MiB):")
     print(f"{'context':>10} {'kv':>5} {'KV+idx':>9} {'experts resident':>18} {'%':>7}")
     for tokens in (4096, 16384, 65536, 262144):
         for mode in ("bf16", "int8", "int4"):
-            r = fit_row(b, vram, tokens, mode, args.dflash_mib, args.scratch_mib)
+            r = fit_row(b, vram, tokens, mode, args.dflash_mib,
+                        args.dflash_lm_mib, args.scratch_mib)
             print(f"{tokens:>10} {mode:>5} {kv_bytes(tokens, mode) / GIB:>8.3f}G "
                   f"{r['experts_resident_bytes'] / GIB:>16.3f}G {r['experts_resident_pct']:>6.1f}%")
     return 0

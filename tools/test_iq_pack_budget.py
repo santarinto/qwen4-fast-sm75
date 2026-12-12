@@ -120,10 +120,94 @@ class SyntheticDenseTests(unittest.TestCase):
         Path(path).unlink()
 
 
+class SyntheticLmHeadTests(unittest.TestCase):
+    def _pack(self):
+        entries = [("lm_head", 248320 * 2048 // 256 * 110, 21, 2, (248320, 2048))]
+        return write_pack(entries)
+
+    def test_packed_branch(self):
+        path = self._pack()
+        b = budget.budget(budget.parse_q4iq(path), int(22.5 * GIB),
+                          synthetic_lm_head="Q6_K")
+        self.assertEqual(b["dense_packed_bytes"],
+                         budget.packed_dense_bytes("Q6_K", 248320, 2048))
+        self.assertEqual(b["dense_raw_bytes"], 0)
+        Path(path).unlink()
+
+    def test_raw_branch_and_dp4a(self):
+        path = self._pack()
+        pack = budget.parse_q4iq(path)
+        b = budget.budget(pack, int(22.5 * GIB), synthetic_lm_head="IQ3_S")
+        self.assertEqual(b["dense_packed_bytes"], 0)
+        self.assertEqual(b["dense_raw_bytes"],
+                         budget.align256(248320 * 2048 // 256 * 110))
+        b = budget.budget(pack, int(22.5 * GIB), synthetic_lm_head="Q6_K",
+                          dp4a=True)
+        self.assertEqual(b["dense_packed_bytes"], 0)
+        self.assertGreater(b["dense_raw_bytes"], 0)
+        Path(path).unlink()
+
+    def test_dense_only_synthetic_keeps_experts(self):
+        # Regression: synthetic-dense alone must not reprice experts.
+        blob = budget.align256(1048576) * 256
+        entries = [("L0.moe.blobs", blob, 23, 2, (256, blob)),
+                   ("L0.gdn.qkvz", 8192 * 2048 // 256 * 110, 21, 2, (8192, 2048))]
+        path = write_pack(entries)
+        pack = budget.parse_q4iq(path)
+        base = budget.budget(pack, int(22.5 * GIB))
+        synth = budget.budget(pack, int(22.5 * GIB), synthetic_dense="IQ4_XS")
+        self.assertEqual(synth["experts_bytes"], base["experts_bytes"])
+        Path(path).unlink()
+
+
+class TierGateTests(unittest.TestCase):
+    def test_small_card_disables_packing(self):
+        entries = [("L0.attn.q", 8192 * 2048 // 256 * 136, 23, 2, (8192, 2048))]
+        path = write_pack(entries)
+        pack = budget.parse_q4iq(path)
+        b = budget.budget(pack, 6 * GIB)
+        self.assertEqual(b["dense_packed_bytes"], 0)
+        b = budget.budget(pack, 6 * GIB, force_mmq=True)
+        self.assertGreater(b["dense_packed_bytes"], 0)
+        Path(path).unlink()
+
+    def test_embed_boundary_exact_fit_stays_on_gpu(self):
+        # file + 5 GiB == card -> NOT UVA (strict > in the engine rule).
+        card = int(22.5 * GIB)
+        filler = card - 5120 * budget.MIB - 1017118720
+        entries = [("embed_tokens", 1017118720, 30, 2, (248320, 2048)),
+                   ("filler", filler, 30, 2, (16, 16))]
+        path = write_pack(entries)
+        b = budget.budget(budget.parse_q4iq(path), card)
+        self.assertFalse(b["embed_in_uva"])
+        Path(path).unlink()
+
+    def test_embed_uva_override(self):
+        entries = [("embed_tokens", 1017118720, 30, 2, (248320, 2048))]
+        path = write_pack(entries)
+        b = budget.budget(budget.parse_q4iq(path), int(22.5 * GIB),
+                          embed_uva=True)
+        self.assertTrue(b["embed_in_uva"])
+        Path(path).unlink()
+
+
 class KvAndFitTests(unittest.TestCase):
     def test_kv_formula(self):
         self.assertEqual(budget.kv_bytes(4096, "bf16"), 4096 * 20480 + 1024 * 1320)
         self.assertEqual(budget.kv_bytes(65536, "int8"), 65536 * 10880 + 16384 * 1320)
+        self.assertEqual(budget.kv_bytes(4096, "int4"), 4096 * 5760 + 1024 * 1320)
+        # Non-multiple-of-4 contexts round the index groups up.
+        self.assertEqual(budget.kv_bytes(4097, "int4"), 4097 * 5760 + 1025 * 1320)
+
+    def test_fit_row_allowances(self):
+        b = {"dense_raw_bytes": 0, "dense_packed_bytes": 0, "embed_gpu_bytes": 0,
+             "experts_bytes": int(20 * GIB)}
+        r = budget.fit_row(b, int(22.5 * GIB), 4096, "bf16",
+                           dflash_mib=165, dflash_lm_mib=108, scratch_mib=100)
+        fixed = (budget.kv_bytes(4096, "bf16")
+                 + (165 + 108 + 100 + 384) * budget.MIB)
+        self.assertEqual(r["fixed_bytes"], fixed)
+        self.assertEqual(r["experts_resident_bytes"], int(20 * GIB))
 
     def test_fit_caps_at_experts_total(self):
         b = {"dense_raw_bytes": 0, "dense_packed_bytes": 0, "embed_gpu_bytes": 0,

@@ -26,8 +26,9 @@ All numbers measured on one reserved Quadro RTX 6000 (sm_75, CUDA
   KV pool). The honest 2×24 modes are two replicas (throughput) or a
   future layer/expert split in `csrc/` (§7). A Q6_K-uniform recipe
   (24.6 GiB experts) is the natural 48 GiB target *once that split
-  exists*; on one card today it runs ~74–79 % resident with the rest
-  in pinned host RAM via the hybrid expert cache.
+  exists*; on one card today it runs ~73–78 % resident at ≤64K with
+  the rest in pinned host RAM via the *static* UVA placement (Q6_K is
+  not in the hybrid-offload type set, so there is no DMA staging).
 
 ## 1. How packing works today (no re-quantization in this repo)
 
@@ -77,7 +78,9 @@ shapes, vs ~1.05–1.21× for IQ3_S/IQ2_XS register-packed MMQ).
 - File bytes by type (experts included): IQ3_S 5.773 GiB, IQ2_S
   2.330, IQ2_XXS 1.146, BF16 1.065 (embed 0.947), IQ2_XS 0.969,
   IQ3_XXS 0.885, Q8_0 0.459, Q6_K 0.446 (incl. lm_head 0.389), Q5_K
-  0.365, IQ4_XS 0.191, IQ1_M 0.174, Q4_K 0.119.
+  0.365, IQ4_XS 0.191, IQ1_M 0.174, Q4_K 0.119, F32 0.085 (norms etc.;
+  the remaining ~0.001 GiB is I64 metadata, the 512 KiB header reserve
+  and alignment padding).
 - VRAM slabs at load (auto mode): dense raw 0.202 GiB + s8tc-packed
   1.675 GiB + embed on GPU 0.947 GiB; lm_head Q6_K.
 - Stand baselines already on record: GSM8K-200 **195/200** (nospec,
@@ -88,8 +91,11 @@ shapes, vs ~1.05–1.21× for IQ3_S/IQ2_XS register-packed MMQ).
 
 All sizes below are computed with the included calculator
 (`tools/iq_pack_budget.py`, mirrors the placement rules in §1;
-usable VRAM 21.99 GiB = what `cudaMemGetInfo` reports on this card,
-reserve 384 MiB, drafter allowance 165 MiB included where noted).
+usable VRAM 21.99 GiB = free VRAM `cudaMemGetInfo` reports on this
+card, tier rules use the 22.5 GiB card total, reserve 384 MiB,
+drafter allowances 165 MiB slab + 108 MiB compact DF2 lm-head where
+noted; the hybrid-offload staging reserve (~0.1 GiB, only when expert
+offload engages) is not modelled — pass it via `--scratch-mib`).
 KV+index per token: BF16 20480+330 B, INT8 10880+330 B, INT4 5760+330 B.
 
 ### R1 — UD-IQ4_XS (packed and measured here) ★
@@ -108,7 +114,8 @@ Q6_K, shared expert Q8_0).
 - Experts **16.250 GiB (4.33 bpw)**, dense raw 0.156 + packed 1.902 GiB,
   embed → UVA. Weights in VRAM ≈ 18.31 GiB before KV/scratch.
 - Fit on 1×24 GiB: **100 % experts resident at 4K/16K/64K** (BF16 and
-  INT8 KV) and at 256K INT8/INT4; 256K BF16 drops to ~92 % (rest UVA).
+  INT8 KV) and at 256K INT8/INT4; 256K BF16 drops to ~87 % with the
+  drafter allowances above (rest UVA).
   Measured smoke @4K BF16: Ready 18.74/21.99 GiB, 10240/10240 resident.
 - This is the recipe carried into the speed/quality comparison (§5–§6).
 
@@ -116,7 +123,7 @@ Q6_K, shared expert Q8_0).
 
 Every quantized tensor IQ4_XS (experts + dense + lm_head): experts
 15.938 GiB (4.25 bpw), dense packed 1.186 + raw 0.156 GiB, embed UVA.
-~0.97 GiB lighter than R1 in VRAM; every dense tensor takes the packed
+1.03 GiB lighter than R1 in VRAM weights; every dense tensor takes the packed
 s8tc path (no Q5_K/Q6_K/Q8_0 tiles to fall back on). Attractive only
 if a uniform-IQ4_XS GGUF appears — R1 dominates it by being both
 available today and denser where UD chose Q4_K/Q5_K/Q6_K/Q8_0.
@@ -126,7 +133,8 @@ it over R1 unless R1's mixed downs regress quality (they should not).**
 ### R3 — Uniform Q4_K ("UD-Q4_K_XL"-class, analytic)
 
 Experts 16.875 GiB (4.50 bpw), dense packed (Q4_K tiles) 1.318 +
-raw 0.156 GiB. Fits 1×24 at 64K like R1 with ~0.5 GiB less slack.
+raw 0.156 GiB — 18.35 GiB of weights, essentially identical to R1's
+18.31 GiB, so the fit verdict at 64K is the same.
 Repo BF16-reference KLD for the Q4_K_XL-class quant is the best
 measured (`benchmarks/quality/kld_vs_bf16.json`: assistant 0.021 /
 wikitext 0.061 mean vs GSQ-IQ3 0.054 / 0.184), but there is no sm_75
@@ -137,11 +145,14 @@ quantizer appears; not the speed recipe.**
 
 ### R4 — Uniform Q6_K (the 48 GiB direction, analytic)
 
-Experts 24.609 GiB (6.56 bpw) + dense packed 1.824 GiB ≈ 26.6 GiB of
-weights — comfortably inside a single 48 GiB device at 64K, but the
-IQ engine cannot span 2×24 GiB for one request today (§7). On one
-24 GiB card it would run ~74–79 % experts resident (rest hybrid UVA,
-PCIe-bound cold path). Q8_0-uniform (31.875 GiB experts) is the
+Experts 24.609 GiB (6.56 bpw) + dense packed 1.824 + raw 0.156 GiB
+≈ 26.6 GiB of weights — comfortably inside a single 48 GiB device at
+64K, but the IQ engine cannot span 2×24 GiB for one request today
+(§7). On one 24 GiB card it would run ~73–78 % experts resident at
+≤64K (58–73 % at 256K); Q6_K is in neither the stile nor the
+hybrid-offload type sets, so the cold remainder sits in static
+zero-copy UVA host RAM on the PCIe path. Q8_0-uniform (31.875 GiB
+experts) is the
 ceiling of the same argument. **Verdict: needs a multi-GPU split in
 `csrc/` first; do not pack R4 for sm_75 until that exists.**
 
@@ -171,7 +182,8 @@ prompt, max_new 33; 3 paired repetitions of nospec and linear
 DFlash2 per pack, plus `Q4SM_IQ_MATMUL_MODE=dp4a` isolation runs for
 R1. All runs under the stand-wide GPU lock. Greedy decode is
 deterministic: the 2116-token prompt's decode rate repeats to
-±0.1 tok/s across repetitions. Means over the 3 repetitions:
+±0.1 tok/s across repetitions. Each cell is the mean over the 3
+repetitions; percentages are ratios of prompt-averaged means.
 
 | Prompt | Mode | CUR decode | R1 decode | Δ | CUR prefill | R1 prefill | Δ |
 |---:|---|---:|---:|---:|---:|---:|---:|
@@ -208,9 +220,10 @@ bound at this size.
 Gate A: in all 6 paired runs (3 per pack) the dflash2 token ids equal
 the nospec ids on every prompt — **0 mismatches** for both packs.
 
-Fit probe (@65536 INT8 KV, load + 4 tokens): CUR Ready 15.15 GiB,
-R1 Ready **19.35 GiB**, both 10240/10240 experts resident — the
-calculator's prediction (19.37 GiB) matches to 0.02 GiB.
+Fit probe (@65536 INT8 KV, nospec *without* drafter, load + 4 tokens):
+CUR Ready 15.15 GiB, R1 Ready **19.35 GiB**, both 10240/10240 experts
+resident — the calculator's no-allowance prediction (19.37 GiB)
+matches to 0.02 GiB.
 
 ## 6. Quality (measured)
 
@@ -313,7 +326,8 @@ Follow-ups worth filing (none done here, by design):
 
 ```bash
 # fit calculator (CPU only, header-only read of the .q4iq)
-python3 tools/iq_pack_budget.py <pack.q4iq> --vram-gib 21.99 --dflash-mib 165
+python3 tools/iq_pack_budget.py <pack.q4iq> --vram-gib 21.99 --card-gib 22.5 \
+  --dflash-mib 165 --dflash-lm-mib 108
 python3 tools/test_iq_pack_budget.py
 
 # engine: nvcc -O3 -std=c++17 --use_fast_math -Icsrc -arch=sm_75 \
