@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Select the optional Ampere CI build and verify its stable required-check gate."""
+"""Select the optional CUDA CI builds and verify their stable required-check gates."""
 import argparse
 import json
 import os
@@ -14,6 +14,7 @@ BUILD_NAMES = {
     "install.sh", "deploy.sh", "deploy.ps1",
 }
 BUILD_TOOLS = {
+    "tools/bench_sm75_dp4a_vs_s8tc.sh", "tools/check_ptxas_spills.py",
     "tools/check_sm75_build.sh", "tools/ci_compile_iq.sh",
     "tools/ci_iq_changes.py", "tools/test_ci_iq_changes.py",
 }
@@ -38,11 +39,13 @@ def changed_paths(base, head, cwd=None, *, merge_base=False):
 def ampere_required(event_name, event, reader=changed_paths):
     if event_name == "workflow_dispatch":
         return True, "manual validation"
+    if event_name == "push":
+        # Pushes land on main, so always run the full CUDA builds there;
+        # only pull requests may skip them for docs-only changes.
+        return True, "push to main: full validation"
     if event_name == "pull_request":
         pr = event.get("pull_request", {})
         base, head = pr.get("base", {}).get("sha", ""), pr.get("head", {}).get("sha", "")
-    elif event_name == "push":
-        base, head = event.get("before", ""), event.get("after", "")
     else:
         return True, "unrecognized event: conservative build"
     if any(not SHA.fullmatch(s) or s == "0" * 40 for s in (base, head)):
@@ -74,8 +77,8 @@ def main():
     if args.command == "gate":
         if not gate_passes(os.environ.get("FILTER_RESULT"), os.environ.get("COMPILE_REQUIRED"),
                            os.environ.get("BUILD_RESULT")):
-            ap.exit(1, "Ampere gate failed: detection or the required build did not succeed.\n")
-        print("Ampere gate passed (successful build or explicit no-change skip).")
+            ap.exit(1, "CUDA gate failed: detection or the required build did not succeed.\n")
+        print("CUDA gate passed (successful build or explicit no-change skip).")
         return
     if not args.event_name or not args.event_path:
         ap.error("An event name and event payload are required")

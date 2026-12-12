@@ -23,12 +23,14 @@ jobs:
           fetch-depth: 0
       - name: Test change detection and required-check gate (CPU only)
         run: python3 tools/test_ci_iq_changes.py
-      - name: Detect whether Ampere compilation is required
+      - name: Detect whether CUDA compilation is required
         id: detect
         run: python3 tools/ci_iq_changes.py detect
 
-  compile75:
-    name: compile (75)
+  build75:
+    name: Build sm_75 when CUDA/build changes
+    needs: changes
+    if: needs.changes.outputs.cuda_build_changed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     container:
@@ -50,6 +52,22 @@ jobs:
             build-isa/*.resources
             build-isa/*.sass
             build-isa/*.ptx
+
+  compile75:
+    # Stable ruleset check: it runs even when the optional CUDA job is skipped.
+    name: compile (75)
+    needs: [changes, build75]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require a successful build or an explicit no-change skip
+        env:
+          FILTER_RESULT: ${{ needs.changes.result }}
+          COMPILE_REQUIRED: ${{ needs.changes.outputs.cuda_build_changed }}
+          BUILD_RESULT: ${{ needs.build75.result }}
+        run: python3 tools/ci_iq_changes.py gate
 
   build80:
     name: Build sm_80 when CUDA/build changes

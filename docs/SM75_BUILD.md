@@ -46,17 +46,18 @@ The [local compilation receipt](../benchmarks/sm75/s0_compile_receipt.txt) recor
 ## CI cadence and required checks (Q4SM-18)
 
 `compile-iq-sm75.yml` runs for every PR targeting main, every push to main, and
-manual dispatch. It always reports `compile (75)` and the lightweight
-`compile (80)` gate. The expensive sm_80 CUDA job runs only for CUDA/build
-changes (or manual dispatch). Documentation, benchmark, dashboard and CodeRabbit
-configuration changes skip that CUDA job. Missing diff endpoints or an
-unavailable diff conservatively require the build.
+manual dispatch. It always reports the `compile (75)` and `compile (80)` gates.
+The expensive sm_75/sm_80 CUDA jobs run on PRs only for CUDA/build changes;
+pushes to main and manual dispatch always run them. Documentation, benchmark,
+dashboard and CodeRabbit configuration changes on a PR skip those CUDA jobs.
+Missing PR diff endpoints or an unavailable diff conservatively require the
+build.
 
 The detector covers `csrc/**`, CUDA source/headers anywhere, CMake/Make/native
-build files, installer build paths, the CI helpers and workflow/action files.
-PR paths are compared from the merge base; push paths use before/after. Renames
-include both old and new names, so moving a CUDA source into documentation does
-not bypass the guard.
+build files, installer build paths, the CI helpers and workflow/action files
+(including `compile-iq-sm75.yml` itself). PR paths are compared from the merge
+base. Renames include both old and new names, so moving a CUDA source into
+documentation does not bypass the guard.
 
 `compile-iq-extended.yml` contains sm_86/sm_89 only. It runs daily at 03:17 UTC
 and through workflow_dispatch; it does not run on PRs. All architecture builds
@@ -69,10 +70,11 @@ Configure the main ruleset to require these exact job names:
 - `compile (75)`
 - `compile (80)`
 
-The `compile (80)` gate runs after detection and the optional build, even if a
-dependency fails or is skipped. It passes only after a successful required build
-or an explicit no-CUDA-change skip. Do not require the optional
-`Build sm_80 when CUDA/build changes` job, the detector, or `compile (86)` and
-`compile (89)` on PRs. The stable gate propagates detection/build failures;
+Each `compile (75)` / `compile (80)` gate runs after detection and its optional
+build, even if a dependency fails or is skipped. It passes only after a
+successful required build or an explicit no-CUDA-change skip. Do not require
+the optional `Build sm_75 when CUDA/build changes` or
+`Build sm_80 when CUDA/build changes` jobs, the detector, or `compile (86)` and
+`compile (89)` on PRs. The stable gates propagate detection/build failures;
 conditional architecture jobs therefore cannot leave a required check waiting.
 Ruleset changes are left to the repository owner.
