@@ -14,6 +14,7 @@ BUILD_NAMES = {
     "install.sh", "deploy.sh", "deploy.ps1",
 }
 BUILD_TOOLS = {
+    "tools/bench_sm75_dp4a_vs_s8tc.sh", "tools/check_ptxas_spills.py",
     "tools/check_sm75_build.sh", "tools/ci_compile_iq.sh",
     "tools/ci_iq_changes.py", "tools/test_ci_iq_changes.py",
 }

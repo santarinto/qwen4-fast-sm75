@@ -25,6 +25,7 @@ class ChangeTests(unittest.TestCase):
                      '.github/workflows/compile-iq-sm75.yml',
                      '.github/actions/cuda/action.yml', 'tools/ci_compile_iq.sh',
                      'tools/ci_iq_changes.py', 'tools/test_ci_iq_changes.py',
+                     'tools/bench_sm75_dp4a_vs_s8tc.sh', 'tools/check_ptxas_spills.py',
                      'tools/check_sm75_build.sh', 'windows/project.vcxproj']:
             with self.subTest(path=path):
                 self.assertTrue(affects_cuda_build(path))
@@ -55,6 +56,11 @@ class ChangeTests(unittest.TestCase):
         self.assertTrue(ampere_required(
             'pull_request', PR,
             Mock(return_value=['.github/workflows/compile-iq-sm75.yml']))[0])
+
+    def test_sm75_helper_changes_on_pr_build(self):
+        for path in ['tools/bench_sm75_dp4a_vs_s8tc.sh', 'tools/check_ptxas_spills.py']:
+            with self.subTest(path=path):
+                self.assertTrue(ampere_required('pull_request', PR, Mock(return_value=[path]))[0])
 
     def test_mixed_change_still_builds(self):
         self.assertTrue(ampere_required('pull_request', PR,
