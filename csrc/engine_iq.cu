@@ -17,6 +17,7 @@
 #include <cstring>
 #include <cstdint>
 #include <cmath>
+#include <limits>
 #include <string>
 #include <vector>
 #include <array>
@@ -181,6 +182,112 @@ struct DFlashLayerIQ {
 // gone: it assumed IQ4_NL for every file and divided by a possibly-zero
 // block size for unknown types.
 
+// Host-RAM headroom for large pinned allocations (Q4SM-41 review): a
+// successful anonymous mmap reserves no physical pages, so the touch loop
+// below can still OOM-kill the process on a 20-38 GiB table. Compare the
+// page-rounded need plus a reserve against min(MemAvailable, cgroup v2
+// memory.max remaining) BEFORE any touch/register, and repeat the check
+// before the experts allocation (each check sees the previous pin already
+// reflected in MemAvailable, so sequential checks compose without double
+// counting). Unknown sources count as unbounded (exotic setups are not
+// blocked; the CUDA allocation error path remains as backstop).
+static inline uint64_t ple_page_round_up(uint64_t x) {
+    const uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    return (x > kMax - 4095ULL) ? kMax : ((x + 4095ULL) & ~4095ULL);
+}
+
+static inline uint64_t host_mem_available_bytes() {
+#if defined(__linux__)
+    FILE* f = std::fopen("/proc/meminfo", "r");
+    if (f) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), f)) {
+            if (std::strncmp(line, "MemAvailable:", 13) == 0) {
+                const unsigned long long kb = std::strtoull(line + 13, nullptr, 10);
+                std::fclose(f);
+                return kb * 1024ULL;
+            }
+        }
+        std::fclose(f);
+    }
+#endif
+    return std::numeric_limits<uint64_t>::max();
+}
+
+static inline uint64_t cgroup_mem_remaining_bytes() {
+#if defined(__linux__)
+    std::string path;
+    {
+        std::ifstream in("/proc/self/cgroup");
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.rfind("0::", 0) == 0) { path = line.substr(3); break; }
+        }
+    }
+    if (path.empty()) return std::numeric_limits<uint64_t>::max();
+    const auto read_dec = [](const std::string& p, uint64_t& v, bool& is_max) {
+        std::ifstream in(p);
+        if (!in) return false;
+        std::string s;
+        if (!(in >> s)) return false;
+        if (s == "max") { is_max = true; return true; }
+        if (s.empty() || s.find_first_not_of("0123456789") != std::string::npos) return false;
+        v = std::strtoull(s.c_str(), nullptr, 10);
+        return true;
+    };
+    uint64_t budget = std::numeric_limits<uint64_t>::max();
+    std::vector<std::string> parts;
+    {
+        std::stringstream ss(path);
+        std::string comp;
+        while (std::getline(ss, comp, '/'))
+            if (!comp.empty()) parts.push_back(comp);
+    }
+    std::string cur;
+    for (size_t level = 0; level <= parts.size(); ++level) {
+        if (level > 0) cur += "/" + parts[level - 1];
+        const std::string dir = "/sys/fs/cgroup" + cur;
+        uint64_t limit = 0, current = 0;
+        bool is_max = false;
+        if (!read_dec(dir + "/memory.max", limit, is_max) || is_max) continue;
+        bool dummy_max = false;
+        if (!read_dec(dir + "/memory.current", current, dummy_max)) current = 0;
+        const uint64_t remaining = (limit > current) ? (limit - current) : 0;
+        if (remaining < budget) budget = remaining;
+    }
+    return budget;
+#else
+    return std::numeric_limits<uint64_t>::max();
+#endif
+}
+
+static inline void fmt_gib(char* buf, size_t n, uint64_t v) {
+    if (v == std::numeric_limits<uint64_t>::max())
+        std::snprintf(buf, n, "no-limit");
+    else
+        std::snprintf(buf, n, "%.3f GiB", v / 1073741824.0);
+}
+
+static inline bool pinned_headroom_ok(uint64_t need_bytes, const char* context) {
+    constexpr uint64_t kReserveBytes = 4ULL << 30;
+    const uint64_t need = ple_page_round_up(need_bytes);
+    const uint64_t avail = host_mem_available_bytes();
+    const uint64_t cg = cgroup_mem_remaining_bytes();
+    const uint64_t budget = std::min(avail, cg);
+    const bool ok = need <= budget && (budget - need) >= kReserveBytes;
+    char need_s[32], reserve_s[32], budget_s[32], avail_s[32], cg_s[32];
+    fmt_gib(need_s, sizeof(need_s), need);
+    fmt_gib(reserve_s, sizeof(reserve_s), kReserveBytes);
+    fmt_gib(budget_s, sizeof(budget_s), budget);
+    fmt_gib(avail_s, sizeof(avail_s), avail);
+    fmt_gib(cg_s, sizeof(cg_s), cg);
+    std::fprintf(stderr,
+        "[memcheck] %s: need=%s (+%s reserve) budget=%s (MemAvailable=%s, cgroup=%s) -> %s\n",
+        context, need_s, reserve_s, budget_s, avail_s, cg_s,
+        ok ? "ok" : "INSUFFICIENT");
+    return ok;
+}
+
 static inline bool alloc_numa_interleaved_mapped(uint8_t** out_host, size_t bytes) {
 #if defined(__linux__)
     void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -209,11 +316,21 @@ static inline bool alloc_numa_interleaved_mapped(uint8_t** out_host, size_t byte
         }
         (void)chunk;
         for (auto& th : ths) th.join();
-        if (cudaHostRegister(p, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) {
+        const cudaError_t reg_err =
+            cudaHostRegister(p, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped);
+        if (reg_err == cudaSuccess) {
             *out_host = reinterpret_cast<uint8_t*>(p);
             return true;
         }
+        std::fprintf(stderr, "cudaHostRegister(%zu bytes) failed: %s\n",
+                     bytes, cudaGetErrorString(reg_err));
+        (void)cudaGetLastError();
         munmap(p, bytes);
+        if (reg_err == cudaErrorMemoryAllocation) {
+            // Do not retry the same size through cudaHostAlloc: it would be
+            // handed the same overcommit and fail the same way.
+            return false;
+        }
     }
 #endif
     return cudaHostAlloc(out_host, bytes, cudaHostAllocMapped) == cudaSuccess;
@@ -1293,6 +1410,12 @@ struct Qwen4IQEngine {
             }
             ple_desc = desc;
             const size_t ple_bytes = static_cast<size_t>(desc.bytes);
+            if (!pinned_headroom_ok(desc.bytes, "PLE table")) {
+                fprintf(stderr, "ERROR: Insufficient host RAM headroom for pinned PLE table (see [memcheck] above; refusing to touch %zu bytes)\n",
+                        ple_bytes);
+                fclose(pf);
+                std::exit(1);
+            }
             if (!alloc_numa_interleaved_mapped(&h_ple_uva, ple_bytes)) {
                 fprintf(stderr, "ERROR: Failed to allocate pinned PLE buffer (%.2f GiB)\n", ple_bytes / 1073741824.0);
                 fclose(pf);
@@ -1436,6 +1559,10 @@ struct Qwen4IQEngine {
         double te = now_sec();
         if (vram_exp_bytes > 0) CUDA_CHECK(cudaMalloc(&d_exp_vram, vram_exp_bytes));
 
+        if (want_hybrid && !pinned_headroom_ok(all_exp_aligned_bytes, "hybrid experts (all)")) {
+            fprintf(stderr, "Hybrid experts: insufficient host RAM headroom, falling back to static UVA\n");
+            want_hybrid = false;
+        }
         if (want_hybrid) {
             // NUMA-interleaved pinned host allocation for ALL experts (4x higher RAM BW on multi-NUMA EPYC, 0 D2H on eviction!)
             if (alloc_numa_interleaved_mapped(&h_exp_all, all_exp_aligned_bytes)) {
@@ -1450,6 +1577,10 @@ struct Qwen4IQEngine {
             }
         }
         if (!hybrid_offload && uva_exp_bytes > 0) {
+            if (!pinned_headroom_ok(uva_exp_bytes, "static UVA experts")) {
+                fprintf(stderr, "ERROR: Insufficient host RAM headroom for static UVA experts (see [memcheck] above)\n");
+                std::exit(1);
+            }
             CUDA_CHECK(cudaHostAlloc(&h_exp_uva, uva_exp_bytes, cudaHostAllocMapped));
             void* dp = nullptr;
             CUDA_CHECK(cudaHostGetDevicePointer(&dp, h_exp_uva, 0));
