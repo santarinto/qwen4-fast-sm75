@@ -470,7 +470,7 @@ struct Qwen4IQEngine {
     // slices processed pre-MoE slice-by-slice, then one merged GU/DN over
     // the concatenated lists, split plain (count <= thresh) / pf (>) per
     // projection. All buffers sized for W = merge_slices * 64 rows.
-    int merge_slices = 4; // Q4SM_MOE_MERGE slices per window (0 = off; sm_75 prefill default 4)
+    int merge_slices = 8; // Q4SM_MOE_MERGE slices per window (0/4/8; sm_75 prefill default 8, VRAM fallback to 4)
     int pf_gu_thresh = 16, pf_dn_thresh = 16;
     bool merged_stile_ok = false;
     int64_t* d_mg_tok_ids = nullptr;
@@ -962,8 +962,14 @@ struct Qwen4IQEngine {
                 return (int)n;
             };
             {
-                int v = env_int("Q4SM_MOE_MERGE", 0, 4, "Q4SM_MOE_MERGE (slices per merged MoE window, 0=off)");
-                if (v >= 0) merge_slices = v;
+                int v = env_int("Q4SM_MOE_MERGE", 0, 8, "Q4SM_MOE_MERGE (slices per merged MoE window: 0, 4 or 8)");
+                if (v >= 0) {
+                    if (v != 0 && v != 4 && v != 8) {
+                        fprintf(stderr, "Q4SM_MOE_MERGE must be 0, 4 or 8.\n");
+                        std::exit(1);
+                    }
+                    merge_slices = v;
+                }
                 v = env_int("Q4SM_PF_GU_THRESH", 0, 1024, "Q4SM_PF_GU_THRESH (pf GU iff expert count > value)");
                 if (v >= 0) pf_gu_thresh = v;
                 v = env_int("Q4SM_PF_DN_THRESH", 0, 1024, "Q4SM_PF_DN_THRESH (pf DN iff expert count > value)");
@@ -1720,13 +1726,47 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaMalloc(&d_tile_cnt,      PF_TILE_CAP * sizeof(int)));
         CUDA_CHECK(cudaMalloc(&d_n_tiles,       sizeof(int)));
 
-        // Q4SM-43/45 merged-slice arena (only when armed; window <= 4x64 rows).
+        // Q4SM-43/45 merged-slice arena (only when armed; window <= 8x64 rows).
+        // VRAM fallback: check free memory (KV/expert buffers above are
+        // already allocated) and gracefully drop 8 -> 4 -> off if tight.
         if (is_sm75 && merge_slices >= 2) {
+            auto mg_arena_bytes = [&](int slices) -> size_t {
+                const size_t W = (size_t)slices * 64;
+                size_t b = W * sizeof(int64_t)
+                    + 2 * W * HC_DIM * sizeof(__nv_bfloat16)
+                    + W * HIDDEN_SIZE * sizeof(__nv_bfloat16)
+                    + W * 64 * sizeof(block_q8_1) + W * 256 * sizeof(block_q8_1)
+                    + W * 8 * 16 * sizeof(block_q8_1)
+                    + W * 8 * HIDDEN_SIZE * sizeof(float)
+                    + W * 8 * sizeof(float) + W * sizeof(float) + W * 4 * sizeof(float)
+                    + (has_dflash ? W * 10240 * sizeof(__nv_bfloat16) : 0)
+                    + (size_t)slices * 257 * sizeof(int) + 2 * (size_t)slices * 512 * sizeof(int)
+                    + 257 * sizeof(int) + 2 * W * 8 * sizeof(int)
+                    + 2 * 256 * sizeof(int) + 2 * sizeof(int)
+                    + 6 * 4096 * sizeof(int) + 2 * sizeof(int);
+                return b;
+            };
+            {
+                size_t free_b = 0, total_b = 0;
+                CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+                const size_t margin = (size_t)256 << 20;
+                while (merge_slices > 4 && free_b < mg_arena_bytes(merge_slices) + margin) {
+                    printf("sm_75 merged-slice: free VRAM %zu MiB too tight for %d-slice arena (%zu MiB), falling back to 4 slices\n",
+                           free_b >> 20, merge_slices, mg_arena_bytes(merge_slices) >> 20);
+                    merge_slices = 4;
+                }
+                if (merge_slices == 4 && free_b < mg_arena_bytes(4) + margin) {
+                    printf("sm_75 merged-slice: free VRAM %zu MiB too tight for 4-slice arena (%zu MiB), disabling merged MoE\n",
+                           free_b >> 20, mg_arena_bytes(4) >> 20);
+                    merge_slices = 0;
+                }
+            }
             merged_stile_ok = true;
             for (int l = 0; l < NUM_LAYERS; ++l) {
                 if (!gtype_supports_moe_stile(layers[l].gu_type) ||
                     !gtype_supports_moe_stile(layers[l].dn_type)) merged_stile_ok = false;
             }
+            if (merge_slices >= 2) {
             const size_t W = (size_t)merge_slices * 64;
             CUDA_CHECK(cudaMalloc(&d_mg_tok_ids, W * sizeof(int64_t)));
             CUDA_CHECK(cudaMalloc(&d_mg_hyper,    W * HC_DIM * sizeof(__nv_bfloat16)));
@@ -1759,8 +1799,10 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMalloc(&d_mg_tile_start_d, TILECAP * sizeof(int)));
             CUDA_CHECK(cudaMalloc(&d_mg_tile_cnt_d,   TILECAP * sizeof(int)));
             CUDA_CHECK(cudaMalloc(&d_mg_n_tiles_d,    sizeof(int)));
-            printf("sm_75 merged-slice MoE: windows of up to %d slices, pf GU thresh>%d, pf DN thresh>%d, stile_ok=%d\n",
-                   merge_slices, pf_gu_thresh, pf_dn_thresh, (int)merged_stile_ok);
+            printf("sm_75 merged-slice MoE: windows of up to %d slices (W=%zu, arena %.1f MiB), pf GU thresh>%d, pf DN thresh>%d, stile_ok=%d\n",
+                   merge_slices, W, mg_arena_bytes(merge_slices) / 1048576.0,
+                   pf_gu_thresh, pf_dn_thresh, (int)merged_stile_ok);
+            }
         }
         CUDA_CHECK(cudaMalloc(&d_hc_part4,      (size_t)8 * exact_max_B * 260 * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_sk2_part,      (size_t)2 * exact_max_B * HIDDEN_SIZE * sizeof(float)));
@@ -2130,7 +2172,7 @@ struct Qwen4IQEngine {
             fprintf(stderr, "ERROR: sm_75 supports linear verify up to 8 rows and prefill within the configured chunk.\n");
             std::exit(1);
         }
-        if (merged && (!is_sm75 || is_verify || use_tree_spec || B < 1 || B > 256 || n_slices < 1 || n_slices > 4 || slice_rows_h == nullptr ||
+        if (merged && (!is_sm75 || is_verify || use_tree_spec || B < 1 || B > 512 || n_slices < 1 || n_slices > 8 || slice_rows_h == nullptr ||
                        !merged_stile_ok || hybrid_offload || d_mg_tok_ids == nullptr || n_slices > merge_slices)) {
             fprintf(stderr, "ERROR: merged-slice forward is sm_75 prefill-only (window <= 256 rows).\n");
             std::exit(1);
@@ -2142,7 +2184,7 @@ struct Qwen4IQEngine {
         bool need_dense_q8 = exact_path;
         const TreeSpecIQ* ts = (use_tree_spec && is_verify && B <= 8) ? d_tree_spec : nullptr;
         const int pos_base = pos_imm;
-        int slice_off_h[4] = {0, 0, 0, 0};
+        int slice_off_h[8] = {0, 0, 0, 0, 0, 0, 0, 0};
         if (merged) {
             int acc = 0;
             for (int s = 0; s < n_slices; ++s) {
@@ -2824,8 +2866,8 @@ struct Qwen4IQEngine {
                 }
                 k_moe_merge_split_lists<<<1, 256, 0, stream>>>(
                     d_mg_slice_off, d_mg_slice_tok, d_mg_slice_slot, n_slices,
-                    slice_off_h[0], slice_off_h[(n_slices > 1) ? 1 : 0],
-                    slice_off_h[(n_slices > 2) ? 2 : 0], slice_off_h[(n_slices > 3) ? 3 : 0],
+                    slice_off_h[0], slice_off_h[1], slice_off_h[2], slice_off_h[3],
+                    slice_off_h[4], slice_off_h[5], slice_off_h[6], slice_off_h[7],
                     pf_gu_thresh, pf_dn_thresh,
                     d_mg_win_off, d_mg_win_tok, d_mg_win_slot,
                     d_mg_plain_act_gu, d_mg_n_plain_gu,
@@ -3199,7 +3241,7 @@ struct Qwen4IQEngine {
             // slices (never crossing the 2051 dense/sparse boundary, which
             // prefill_rows already caps) into one merged-MoE window.
             if (is_sm75 && merge_slices >= 2 && merged_stile_ok && !hybrid_offload && d_mg_tok_ids != nullptr) {
-                int rows_h[4]; int ns = 0; int tmp = p;
+                int rows_h[8]; int ns = 0; int tmp = p;
                 while (ns < merge_slices && tmp < N) {
                     int r = prefill_rows(tmp, N, pf_chunk);
                     rows_h[ns++] = r;

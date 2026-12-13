@@ -3197,12 +3197,13 @@ __global__ void __launch_bounds__(256) k_moe_group_tokens_wl(
 // stably (slice order preserved => identical assignment order inside
 // each expert segment as the per-slice lists concatenated).
 // slice_tok/slice_slot are slice-local (<=512 assignments per slice);
-// window token ids are slice_tok + slice row base (base0..3 by slice).
+// window token ids are slice_tok + slice row base (base0..7 by slice, S<=8).
 __global__ void __launch_bounds__(256) k_moe_merge_split_lists(
     const int* __restrict__ slice_off,   // [S][257]
     const int* __restrict__ slice_tok,   // [S][512]
     const int* __restrict__ slice_slot,  // [S][512]
     int S, int base0, int base1, int base2, int base3,
+    int base4, int base5, int base6, int base7,
     int thr_gu, int thr_dn,
     int* __restrict__ win_off,           // [257]
     int* __restrict__ win_tok,           // [8*W]
@@ -3214,8 +3215,8 @@ __global__ void __launch_bounds__(256) k_moe_merge_split_lists(
     int* __restrict__ tile_exp_d, int* __restrict__ tile_start_d, int* __restrict__ tile_cnt_d,
     int* __restrict__ n_tiles_d
 ) {
-    __shared__ int s_seg[4 * 256];
-    __shared__ int s_cnt[4 * 256];
+    __shared__ int s_seg[8 * 256];
+    __shared__ int s_cnt[8 * 256];
     int tid = threadIdx.x;
     if (tid == 0) {
         int run = 0, npg = 0, ntg = 0, npd = 0, ntd = 0;
@@ -3256,7 +3257,8 @@ __global__ void __launch_bounds__(256) k_moe_merge_split_lists(
         int c = s_cnt[seg];
         if (c <= 0) continue;
         int src = slice_off[s * 257 + e], dst = s_seg[seg];
-        int base = (s == 0) ? base0 : (s == 1) ? base1 : (s == 2) ? base2 : base3;
+        int base = (s == 0) ? base0 : (s == 1) ? base1 : (s == 2) ? base2 : (s == 3) ? base3 :
+                   (s == 4) ? base4 : (s == 5) ? base5 : (s == 6) ? base6 : base7;
         for (int i = lane; i < c; i += 32) {
             win_tok[dst + i]  = slice_tok[s * 512 + src + i] + base;
             win_slot[dst + i] = slice_slot[s * 512 + src + i];
