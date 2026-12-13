@@ -98,6 +98,7 @@ static std::vector<SliceRec> read_trace(const std::string& path){
         r.stok.assign((size_t)r.B*8,0); r.sslot.assign((size_t)r.B*8,0); r.tw.assign((size_t)r.B*8,0.0f);
         auto rd=[&](void* d,size_t n){ if(n&&fread(d,1,n,f)!=n){fprintf(stderr,"Trace truncated\n"); std::exit(1);} };
         rd(r.exp_off.data(),257*4); rd(r.act.data(),(size_t)r.n_act*4);
+        if(r.exp_off[0]<0 || r.exp_off[256]>8*r.B){fprintf(stderr,"Trace exp_off out of range layer=%d pos=%d exp_off[0]=%d exp_off[256]=%d B=%d\n",r.layer,r.pos,r.exp_off[0],r.exp_off[256],r.B); std::exit(1);}
         for(int e=0;e<256;++e) if(r.exp_off[e+1]<r.exp_off[e]){fprintf(stderr,"Trace exp_off non-monotonic layer=%d pos=%d\n",r.layer,r.pos); std::exit(1);}
         rd(r.stok.data(),(size_t)r.B*8*4); rd(r.sslot.data(),(size_t)r.B*8*4); rd(r.tw.data(),(size_t)r.B*8*4);
         if(r.has_q8){ r.q8.assign((size_t)r.B*64*36,0); rd(r.q8.data(),r.q8.size()); }
@@ -666,7 +667,7 @@ int main(int argc, char** argv){
         double mpf = A.tok? A.merged_pf_ms*1e6/A.tok : 0;
         double useful_o = (A.t8_orig&&A.assignments)? A.assignments/(8.0*(double)A.t8_orig):0;
         double useful_m = (A.t8_merged&&A.assignments)? A.assignments/(8.0*(double)A.t8_merged):0;
-        printf("M=%d windows=%d tok=%.0f orig_plain=%.1fns/tok orig_pf=%.1f merged_plain=%.1f merged_pf=%.1f | ratios mp/op=%.3f mpf/op=%.3f opf/op=%.3f | T8 o=%lld m=%lld useful o=%.3f m=%.3f | merge=%.3fus tile=%.3fus\n",
+        printf("M=%d windows=%d tok=%.0f orig_plain=%.1fns/tok orig_pf=%.1f merged_plain=%.1f merged_pf=%.1f | ratios op/mp=%.3f op/mpf=%.3f op/opf=%.3f | T8 o=%lld m=%lld useful o=%.3f m=%.3f | merge=%.3fus tile=%.3fus\n",
             M,A.windows,A.tok,op,opf,mp,mpf, (mp>0?op/mp:0),(mpf>0?op/mpf:0),(opf>0?op/opf:0),
             A.t8_orig,A.t8_merged,useful_o,useful_m, A.windows?1000*A.merge_ms/A.windows:0, A.windows?1000*A.tile_ms/A.windows:0);
         printf("  parity(first window/layer): inter_blocks_mismatch=%lld/%lld bytes=%lld part_mismatch=%lld/%lld maxdiff=%.3g dnonly_mismatch=%lld merge_mismatch=%lld/%lld merge_maxdiff=%.3g\n",
@@ -708,7 +709,13 @@ int main(int argc, char** argv){
     }
     js<<"\n  ]\n}\n";
     if(!json_path.empty()){
-        std::ofstream o(json_path); o<<js.str(); printf("json -> %s\n",json_path.c_str());
+        std::ofstream o(json_path);
+        if(!o){fprintf(stderr,"ERROR: cannot open json output %s\n",json_path.c_str()); return 1;}
+        o<<js.str();
+        o.flush();
+        o.close();
+        if(!o){fprintf(stderr,"ERROR: failed writing json output %s\n",json_path.c_str()); return 1;}
+        printf("json -> %s\n",json_path.c_str());
     }
     CUDA_CHECK(cudaEventDestroy(ev0)); CUDA_CHECK(cudaEventDestroy(ev1)); CUDA_CHECK(cudaStreamDestroy(stream));
     return 0;
