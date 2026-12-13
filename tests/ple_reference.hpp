@@ -241,6 +241,7 @@ struct Sha256 {
 
 // ---- SHAKE256 (test-only fixture stream) --------------------------------
 inline uint64_t keccak_rotl(uint64_t x, int n) {
+    if (n == 0) return x;  // avoid the UB shift x >> 64
     return (x << n) | (x >> (64 - n));
 }
 inline void keccak_f1600(uint64_t a[25]) {
