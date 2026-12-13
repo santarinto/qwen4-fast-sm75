@@ -17,7 +17,10 @@
 //   nvcc -O3 -std=c++17 --use_fast_math -Icsrc -arch=sm_75 -Xptxas=-v,-warn-spills \
 //     tests/sm75_smallcount_bench.cu -o smallcount_bench
 // Run:
-//   ./smallcount_bench [--samples 7] [--reps 200]
+//   ./smallcount_bench [--samples 7] [--reps 200] [--isolated|--graph]
+// Timing modes: default queued launches; --isolated syncs per launch;
+// --graph captures the launches into a CUDA graph and times replays (no CPU
+// submission gaps inside the timed window, as in graphed production decode).
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -203,7 +206,7 @@ static Mix make_verify8(){
     return m;
 }
 
-struct Ctx { int samples=7, reps=200; bool isolated=false; };
+struct Ctx { int samples=7, reps=200; bool isolated=false; bool graph=false; };
 
 // Q4SM-46 controls (bench-local): DN Q4_K DP4A replacements for the MMA
 // stile path at tiny counts. Both keep per-sub-block integer subgroup sums
@@ -380,36 +383,63 @@ static void run_mix(const Mix& mix, Ctx& ctx, cudaEvent_t ev0, cudaEvent_t ev1){
     const int gu_base_grid = (T==1)?144:288;
     const int dn_base_grid = (T==1)?432:576;
 
-    auto launch_gu = [&](int grid, int stride36, block_q8_1* out){
+    auto launch_gu = [&](int grid, int stride36, block_q8_1* out, cudaStream_t st=0){
         if (stride36==2){
             int blocks=(total_assign*16+7)/8;
-            k_gu_dp4a_thread_iq4xs<<<blocks,256>>>(d_gu_ptrs,d_act,d_nact,d_exp_off,d_tok,d_x,out,up_off);
+            k_gu_dp4a_thread_iq4xs<<<blocks,256,0,st>>>(d_gu_ptrs,d_act,d_nact,d_exp_off,d_tok,d_x,out,up_off);
         }
-        else if (stride36) k_moe_gu_silu_s8tc_stile<GGML_TYPE_IQ4_XS,36><<<grid,256>>>(d_gu_ptrs,d_act,d_nact,d_exp_off,d_tok,d_x,out,up_off);
-        else          k_moe_gu_silu_s8tc_stile<GGML_TYPE_IQ4_XS,32><<<grid,256>>>(d_gu_ptrs,d_act,d_nact,d_exp_off,d_tok,d_x,out,up_off);
+        else if (stride36) k_moe_gu_silu_s8tc_stile<GGML_TYPE_IQ4_XS,36><<<grid,256,0,st>>>(d_gu_ptrs,d_act,d_nact,d_exp_off,d_tok,d_x,out,up_off);
+        else          k_moe_gu_silu_s8tc_stile<GGML_TYPE_IQ4_XS,32><<<grid,256,0,st>>>(d_gu_ptrs,d_act,d_nact,d_exp_off,d_tok,d_x,out,up_off);
     };
-    auto launch_dn = [&](int kind, float* out){
-        if (kind==0)      k_moe_down_s8tc_stile<GGML_TYPE_Q4_K><<<dn_base_grid,128>>>(d_dn_ptrs,d_act,d_nact,d_exp_off,d_tok,d_slot,d_tw,d_inter_in,out,0);
-        else if (kind==1) k_moe_down_s8tc_stile<GGML_TYPE_Q4_K><<<256,128>>>(d_dn_ptrs,d_act,d_nact,d_exp_off,d_tok,d_slot,d_tw,d_inter_in,out,0);
+    auto launch_dn = [&](int kind, float* out, cudaStream_t st=0){
+        if (kind==0)      k_moe_down_s8tc_stile<GGML_TYPE_Q4_K><<<dn_base_grid,128,0,st>>>(d_dn_ptrs,d_act,d_nact,d_exp_off,d_tok,d_slot,d_tw,d_inter_in,out,0);
+        else if (kind==1) k_moe_down_s8tc_stile<GGML_TYPE_Q4_K><<<256,128,0,st>>>(d_dn_ptrs,d_act,d_nact,d_exp_off,d_tok,d_slot,d_tw,d_inter_in,out,0);
         else if (kind==2) {
             int blocks=(n_exp*HIDDEN_SIZE+7)/8;
-            k_dn_dp4a_warp_q4k<<<blocks,256>>>(d_dn_ptrs,d_act,d_nact,d_exp_off,d_tok,d_slot,d_tw,d_inter_in,out,0);
+            k_dn_dp4a_warp_q4k<<<blocks,256,0,st>>>(d_dn_ptrs,d_act,d_nact,d_exp_off,d_tok,d_slot,d_tw,d_inter_in,out,0);
         } else {
             int blocks=(n_exp*HIDDEN_SIZE+255)/256;
-            k_dn_dp4a_thread_q4k<<<blocks,256>>>(d_dn_ptrs,d_act,d_nact,d_exp_off,d_tok,d_slot,d_tw,d_inter_in,out,0);
+            k_dn_dp4a_thread_q4k<<<blocks,256,0,st>>>(d_dn_ptrs,d_act,d_nact,d_exp_off,d_tok,d_slot,d_tw,d_inter_in,out,0);
         }
     };
 
-    auto time_it = [&](const char* label, const std::function<void()>& fn)->double{
-        fn(); CUDA_CHECK(cudaDeviceSynchronize());
-        std::vector<double> ss;
+    auto time_it = [&](const char* label, const std::function<void(cudaStream_t)>& fn)->double{
         const int reps = ctx.isolated ? 1 : ctx.reps;
-        for (int s=0;s<ctx.samples;++s){
-            CUDA_CHECK(cudaEventRecord(ev0));
-            for (int i=0;i<reps;++i) fn();
-            CUDA_CHECK(cudaEventRecord(ev1)); CUDA_CHECK(cudaDeviceSynchronize());
-            float ms=0; CUDA_CHECK(cudaEventElapsedTime(&ms,ev0,ev1));
-            ss.push_back(ms*1000.0/reps);
+        std::vector<double> ss;
+        if (ctx.graph){
+            // PR #28 (Greptile P2): capture `reps` launches into a CUDA graph
+            // and time graph replays, so CPU submission gaps between launches
+            // cannot be counted as kernel time. This mirrors production
+            // single-token decode, which runs inside a CUDA graph.
+            cudaStream_t cs=nullptr;
+            CUDA_CHECK(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking));
+            fn(cs); CUDA_CHECK(cudaStreamSynchronize(cs)); // warmup outside capture
+            cudaGraph_t graph=nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(cs, cudaStreamCaptureModeGlobal));
+            for (int i=0;i<reps;++i) fn(cs);
+            CUDA_CHECK(cudaStreamEndCapture(cs, &graph));
+            cudaGraphExec_t exec=nullptr;
+            CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+            for (int s=0;s<ctx.samples;++s){
+                CUDA_CHECK(cudaEventRecord(ev0, cs));
+                CUDA_CHECK(cudaGraphLaunch(exec, cs));
+                CUDA_CHECK(cudaEventRecord(ev1, cs));
+                CUDA_CHECK(cudaStreamSynchronize(cs));
+                float ms=0; CUDA_CHECK(cudaEventElapsedTime(&ms,ev0,ev1));
+                ss.push_back(ms*1000.0/reps);
+            }
+            CUDA_CHECK(cudaGraphExecDestroy(exec));
+            CUDA_CHECK(cudaGraphDestroy(graph));
+            CUDA_CHECK(cudaStreamDestroy(cs));
+        } else {
+            fn(0); CUDA_CHECK(cudaDeviceSynchronize());
+            for (int s=0;s<ctx.samples;++s){
+                CUDA_CHECK(cudaEventRecord(ev0));
+                for (int i=0;i<reps;++i) fn(0);
+                CUDA_CHECK(cudaEventRecord(ev1)); CUDA_CHECK(cudaDeviceSynchronize());
+                float ms=0; CUDA_CHECK(cudaEventElapsedTime(&ms,ev0,ev1));
+                ss.push_back(ms*1000.0/reps);
+            }
         }
         std::sort(ss.begin(), ss.end());
         double med=ss[ss.size()/2];
@@ -442,7 +472,7 @@ static void run_mix(const Mix& mix, Ctx& ctx, cudaEvent_t ev0, cudaEvent_t ev1){
         for (size_t i=0;i<href.size();++i) if (href[i]!=halt[i]) mism++;
         char lab[64]; snprintf(lab,sizeof(lab),"%s mism=%zu",v.name,mism);
         if (mism) parity_failures+=mism;
-        double med=time_it(lab,[&]{ launch_gu(v.grid,v.s36,d_inter_alt); });
+        double med=time_it(lab,[&](cudaStream_t st){ launch_gu(v.grid,v.s36,d_inter_alt,st); });
         if (v.is_base) gu_base_us=med;
         else printf("    -> vs gu_base %.3fx\n", gu_base_us/med);
     }
@@ -460,7 +490,7 @@ static void run_mix(const Mix& mix, Ctx& ctx, cudaEvent_t ev0, cudaEvent_t ev1){
         for (size_t i=0;i<fref.size();i+=4) if (memcmp(&fref[i],&falt[i],4)!=0) mism++;
         char lab[64]; snprintf(lab,sizeof(lab),"%s mism=%zu",v.name,mism);
         if (mism) parity_failures+=mism;
-        double med=time_it(lab,[&]{ launch_dn(v.kind,d_part_alt); });
+        double med=time_it(lab,[&](cudaStream_t st){ launch_dn(v.kind,d_part_alt,st); });
         if (v.kind==0) dn_base_us=med;
         else printf("    -> vs dn_base %.3fx\n", dn_base_us/med);
     }
@@ -490,6 +520,7 @@ int main(int argc,char**argv){
         if(a=="--samples") ctx.samples=parse_int("--samples", need());
         else if(a=="--reps") ctx.reps=parse_int("--reps", need());
         else if(a=="--isolated") ctx.isolated=true;
+        else if(a=="--graph") ctx.graph=true;
         else { fprintf(stderr,"unknown arg %s\n",a.c_str()); return 1; }
     }
     if (ctx.samples<=0 || ctx.reps<=0){
