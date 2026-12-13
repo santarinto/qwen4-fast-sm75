@@ -16,6 +16,7 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cstdio>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
@@ -86,13 +87,13 @@ static size_t parity_failures = 0;
 
 template<int GT>
 static void run_format(int gt, const char* fmt_name, BenchCtx& ctx, const std::vector<int>& Bs){
-    if (ctx.K % 256 != 0){ fprintf(stderr,"bench requires K%%256==0 (raw row layout)\n"); std::exit(2); }
+    // K % 256 == 0 and N % 16 == 0 are validated in main before any launch.
     const int N=ctx.N, K=ctx.K, n_blks=K>>5, n_tiles=(N+15)>>4;
     constexpr size_t TB = s8tc_tile_bytes<GT>();
     size_t bs = raw_block_bytes(gt);
-    size_t rb = (size_t)(K/256)*bs + (K%256 ? bs*((K%256)/32) : 0);
-    // row_bytes used by repack: bytes per 256-block group; our K are multiples of 256 in tests.
-    rb = (size_t)(K/256)*bs;
+    // Raw row bytes: Q4_0/Q8_0 blocks hold 32 elements, the K-quants and
+    // IQ4_XS blocks hold 256 (bench requires K % 256 == 0, see main).
+    size_t rb = (size_t)(K / ((gt == GGML_TYPE_Q4_0 || gt == GGML_TYPE_Q8_0) ? 32 : 256)) * bs;
     std::vector<uint8_t> raw((size_t)N*rb);
     std::mt19937 gen(1234+gt);
     fill_raw_format(raw, gt, bs, gen);
@@ -218,7 +219,8 @@ static void run_format(int gt, const char* fmt_name, BenchCtx& ctx, const std::v
             std::sort(samples.begin(), samples.end());
             double med=samples[samples.size()/2];
             if (v.kind==0) base_samples=samples;
-            double ratio = (v.kind==1||v.kind==2||v.kind==3||v.kind==4||v.kind==5||v.kind==6||v.kind==7) && !base_samples.empty()
+            // vs_base is always against base_bt4 (kind 0), BT8 kinds included.
+            double ratio = !base_samples.empty()
                 ? base_samples[base_samples.size()/2]/med : 1.0;
             printf("  %-16s %9.2f us  vs_base %6.3fx  mismatches=%zu maxdiff=%g\n",
                    v.name, med, ratio, mism, maxdiff);
@@ -233,21 +235,43 @@ static void run_format(int gt, const char* fmt_name, BenchCtx& ctx, const std::v
 
 int main(int argc,char**argv){
     std::string fmt="Q5_K"; std::string bsel="both"; BenchCtx ctx;
+    auto parse_int=[&](const char* arg, const std::string& s)->int{
+        char* end=nullptr; errno=0;
+        long v=std::strtol(s.c_str(), &end, 10);
+        if (errno!=0 || end==s.c_str() || *end!='\0'){
+            fprintf(stderr,"invalid integer for %s: '%s'\n", arg, s.c_str()); std::exit(1);
+        }
+        return (int)v;
+    };
     for(int i=1;i<argc;++i){
         std::string a=argv[i];
-        auto need=[&]{ if(i+1>=argc){fprintf(stderr,"missing value for %s\n",a.c_str()); std::exit(2);} return std::string(argv[++i]); };
+        auto need=[&]{ if(i+1>=argc){fprintf(stderr,"missing value for %s\n",a.c_str()); std::exit(1);} return std::string(argv[++i]); };
         if(a=="--format") fmt=need();
         else if(a=="--B") bsel=need();
-        else if(a=="--N") ctx.N=std::stoi(need());
-        else if(a=="--K") ctx.K=std::stoi(need());
-        else if(a=="--samples") ctx.samples=std::stoi(need());
-        else if(a=="--reps") ctx.reps=std::stoi(need());
-        else { fprintf(stderr,"unknown arg %s\n",a.c_str()); return 2; }
+        else if(a=="--N") ctx.N=parse_int("--N", need());
+        else if(a=="--K") ctx.K=parse_int("--K", need());
+        else if(a=="--samples") ctx.samples=parse_int("--samples", need());
+        else if(a=="--reps") ctx.reps=parse_int("--reps", need());
+        else { fprintf(stderr,"unknown arg %s\n",a.c_str()); return 1; }
     }
+    // Validate everything before any CUDA query, allocation or launch.
+    if (fmt!="all" && fmt!="Q5_K" && fmt!="Q6_K" && fmt!="Q4_K" && fmt!="IQ4_XS" && fmt!="Q4_0" && fmt!="Q8_0"){
+        fprintf(stderr,"unknown format '%s' (expected all|Q5_K|Q6_K|Q4_K|IQ4_XS|Q4_0|Q8_0)\n",fmt.c_str()); return 1;
+    }
+    std::vector<int> Bs;
+    if      (bsel=="both") Bs={32,64};
+    else if (bsel=="32")   Bs={32};
+    else if (bsel=="64")   Bs={64};
+    else { fprintf(stderr,"unsupported --B '%s' (expected 32|64|both)\n",bsel.c_str()); return 1; }
+    if (ctx.N<=0 || ctx.K<=0 || ctx.samples<=0 || ctx.reps<=0){
+        fprintf(stderr,"N, K, samples and reps must be positive (got N=%d K=%d samples=%d reps=%d)\n",
+                ctx.N, ctx.K, ctx.samples, ctx.reps); return 1;
+    }
+    if (ctx.N%16!=0){ fprintf(stderr,"--N must be a multiple of 16 (got %d)\n",ctx.N); return 1; }
+    if (ctx.K%256!=0){ fprintf(stderr,"--K must be a multiple of 256 (got %d)\n",ctx.K); return 1; }
     cudaDeviceProp prop{}; CUDA_CHECK(cudaGetDeviceProperties(&prop,0));
     printf("GPU %s sm_%d%d\n", prop.name, prop.major, prop.minor);
     if (prop.major!=7 || prop.minor!=5){ fprintf(stderr,"Expected sm_75\n"); return 1; }
-    std::vector<int> Bs = bsel=="both" ? std::vector<int>{32,64} : std::vector<int>{std::stoi(bsel)};
     auto run_one=[&](int gt,const char* name){ 
         switch(gt){
             case GGML_TYPE_Q8_0: run_format<GGML_TYPE_Q8_0>(gt,name,ctx,Bs); break;
@@ -263,9 +287,6 @@ int main(int argc,char**argv){
     if (fmt=="all" || fmt=="IQ4_XS") run_one(GGML_TYPE_IQ4_XS,"IQ4_XS");
     if (fmt=="all" || fmt=="Q4_0") run_one(GGML_TYPE_Q4_0,"Q4_0");
     if (fmt=="all" || fmt=="Q8_0") run_one(GGML_TYPE_Q8_0,"Q8_0");
-    if (fmt!="all" && fmt!="Q5_K" && fmt!="Q6_K" && fmt!="Q4_K" && fmt!="IQ4_XS" && fmt!="Q4_0" && fmt!="Q8_0"){
-        fprintf(stderr,"unknown format %s\n",fmt.c_str()); return 2;
-    }
     if (parity_failures){
         fprintf(stderr,"PARITY FAILURES: %zu mismatched floats\n", parity_failures);
         return 1;
