@@ -25,7 +25,7 @@ All qwen4-fast-sm75 numbers below were measured on a single Quadro RTX 6000 (sm_
 |---|---:|---:|---:|
 | UD-IQ2_XS (12.286 GiB, 1× VRAM) | Prefill 1876.3 · Decode 69.0 (llama.cpp 1×) | Prefill 1081.2 · Decode 100.8 | Prefill 1078.1 · Decode 130.1 (**+89% / 1.89× vs llama.cpp**) |
 | GSQ-RCO-IQ3_XXS (14.008 GiB, 1× VRAM) | — TBD | Prefill 1064.1 · Decode 103.1 | Prefill 1058.9 · Decode 199.1 (**+93% / 1.93×**) |
-| UD-IQ4_XS (19.170 GiB, 1× VRAM) | Prefill 2211.2 · Decode 72.1 (llama.cpp 1×) | Prefill 1476.8 · Decode 105.6 | Prefill 1466.5 · Decode 138.4 (**+92% / 1.92× vs llama.cpp**) |
+| UD-IQ4_XS (19.170 GiB, 1× VRAM) | Prefill 2211.2 · Decode 72.1 (llama.cpp 1×) | Prefill 1713.8 · Decode 105.6 | Prefill 1702.9 · Decode 138.4 (**+92% / 1.92× vs llama.cpp**) |
 | Cyber-Q4_K_M (20.362 GiB, 1× VRAM, fine-tune) | Prefill 2095.2 · Decode 67.5 (llama.cpp 1×) | Prefill 882.1 · Decode 90.4 | Prefill 878.3 · Decode 193.3 (**+186% / 2.86× vs llama.cpp**) |
 | UD-Q4_K_XL (23.143 GiB, 1× RAM offload) | Prefill 1408.5 · Decode 53.2 (llama.cpp 1×) | Prefill 595.5 · Decode 61.3 | Prefill 544.7 · Decode 63.6 (**+20% / 1.20× vs llama.cpp**) |
 | UD-Q5_K_XL (25.820 GiB, 1× RAM offload) | Prefill 1037.4 · Decode 47.1 (llama.cpp 1×) | Prefill 253.0 · Decode 32.1 | Prefill 246.2 · Decode 40.3 (**−14% / 0.86× vs llama.cpp**) |

@@ -38,6 +38,7 @@
 #include <cstring>
 #include <random>
 #include <vector>
+#include <algorithm>
 
 #include "../csrc/kernels_iq_sm86.cuh" // brings model_format_iq, ggml tables, kernels_iq_w4
 
@@ -549,6 +550,32 @@ int main(){
             gate_fail += var_mism[3] + prod_mism + halves_mism + sum_mism + part_mism;
             if (var_mism[3] || prod_mism || halves_mism || sum_mism || part_mism)
                 fprintf(stderr,"GATE FAIL c=%d fill=%s\n", c, fl.name);
+        }
+
+        // Informational per-count timing crossover (single expert, c tokens):
+        // plain GU (grid 288, as engine) vs production pf GU (grid 384x16,
+        // as replay bench). Events around 100 launches/sample, median.
+        {
+            fill_q8_lane_tagged<<<(c*64+255)/256,256>>>(d_x, c, 64, 1, 1.0f);
+            cudaEvent_t e0,e1; CUDA_CHECK(cudaEventCreate(&e0)); CUDA_CHECK(cudaEventCreate(&e1));
+            auto time_us = [&](auto&& fn)->double{
+                fn(); CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<float> v;
+                for (int s=0;s<15;++s){
+                    CUDA_CHECK(cudaEventRecord(e0));
+                    for (int r=0;r<100;++r) fn();
+                    CUDA_CHECK(cudaEventRecord(e1));
+                    CUDA_CHECK(cudaStreamSynchronize(0));
+                    float ms=0; CUDA_CHECK(cudaEventElapsedTime(&ms,e0,e1));
+                    v.push_back(ms*1000.0f/100.0f);
+                }
+                std::sort(v.begin(), v.end());
+                return v[v.size()/2];
+            };
+            double t_plain = time_us([&](){ launch_plain_gu(d_inter_ref); });
+            double t_pf = time_us([&](){ launch_pf_gu(d_inter_alt); });
+            printf("TIMING c=%3d plainGU=%.2fus pfGU=%.2fus plain/pf=%.3f\n", c, t_plain, t_pf, t_pf>0?t_plain/t_pf:0.0);
+            CUDA_CHECK(cudaEventDestroy(e0)); CUDA_CHECK(cudaEventDestroy(e1));
         }
 
         CUDA_CHECK(cudaFree(d_off)); CUDA_CHECK(cudaFree(d_tok)); CUDA_CHECK(cudaFree(d_slot));

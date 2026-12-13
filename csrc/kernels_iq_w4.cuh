@@ -3189,6 +3189,81 @@ __global__ void __launch_bounds__(256) k_moe_group_tokens_wl(
     }
 }
 
+// Q4SM-45: merge per-slice routed lists into one window list and split
+// experts by count into a plain active list (count <= threshold) and pf
+// work-tiles (count > threshold, <=64 assignments/tile), independently
+// for GU and DN. Single block: thread 0 scans 256 experts (offsets,
+// segment starts, plain lists, tiles), then 8 warps copy the segments
+// stably (slice order preserved => identical assignment order inside
+// each expert segment as the per-slice lists concatenated).
+// slice_tok/slice_slot are slice-local (<=512 assignments per slice);
+// window token ids are slice_tok + slice row base (base0..3 by slice).
+__global__ void __launch_bounds__(256) k_moe_merge_split_lists(
+    const int* __restrict__ slice_off,   // [S][257]
+    const int* __restrict__ slice_tok,   // [S][512]
+    const int* __restrict__ slice_slot,  // [S][512]
+    int S, int base0, int base1, int base2, int base3,
+    int thr_gu, int thr_dn,
+    int* __restrict__ win_off,           // [257]
+    int* __restrict__ win_tok,           // [8*W]
+    int* __restrict__ win_slot,          // [8*W]
+    int* __restrict__ plain_act_gu, int* __restrict__ n_plain_gu,
+    int* __restrict__ tile_exp_g, int* __restrict__ tile_start_g, int* __restrict__ tile_cnt_g,
+    int* __restrict__ n_tiles_g,
+    int* __restrict__ plain_act_dn, int* __restrict__ n_plain_dn,
+    int* __restrict__ tile_exp_d, int* __restrict__ tile_start_d, int* __restrict__ tile_cnt_d,
+    int* __restrict__ n_tiles_d
+) {
+    __shared__ int s_seg[4 * 256];
+    __shared__ int s_cnt[4 * 256];
+    int tid = threadIdx.x;
+    if (tid == 0) {
+        int run = 0, npg = 0, ntg = 0, npd = 0, ntd = 0;
+        for (int e = 0; e < 256; ++e) {
+            win_off[e] = run;
+            int eoff = run;
+            for (int s = 0; s < S; ++s) {
+                int c = slice_off[s * 257 + e + 1] - slice_off[s * 257 + e];
+                s_cnt[s * 256 + e] = c;
+                s_seg[s * 256 + e] = eoff;
+                eoff += c;
+            }
+            int cnt = eoff - run;
+            if (cnt > 0) {
+                if (cnt > thr_gu) {
+                    for (int o = 0; o < cnt; o += 64) {
+                        tile_exp_g[ntg] = e; tile_start_g[ntg] = run + o;
+                        tile_cnt_g[ntg] = min(64, cnt - o); ++ntg;
+                    }
+                } else plain_act_gu[npg++] = e;
+                if (cnt > thr_dn) {
+                    for (int o = 0; o < cnt; o += 64) {
+                        tile_exp_d[ntd] = e; tile_start_d[ntd] = run + o;
+                        tile_cnt_d[ntd] = min(64, cnt - o); ++ntd;
+                    }
+                } else plain_act_dn[npd++] = e;
+            }
+            run = eoff;
+        }
+        win_off[256] = run;
+        n_plain_gu[0] = npg; n_tiles_g[0] = ntg;
+        n_plain_dn[0] = npd; n_tiles_d[0] = ntd;
+    }
+    __syncthreads();
+    int wid = tid >> 5, lane = tid & 31;
+    for (int seg = wid; seg < S * 256; seg += 8) {
+        int s = seg >> 8, e = seg & 255;
+        int c = s_cnt[seg];
+        if (c <= 0) continue;
+        int src = slice_off[s * 257 + e], dst = s_seg[seg];
+        int base = (s == 0) ? base0 : (s == 1) ? base1 : (s == 2) ? base2 : base3;
+        for (int i = lane; i < c; i += 32) {
+            win_tok[dst + i]  = slice_tok[s * 512 + src + i] + base;
+            win_slot[dst + i] = slice_slot[s * 512 + src + i];
+        }
+    }
+}
+
 // Wave 8: Fused Router Top-8 Softmax + MoE Group Sort in 1 Single Launch for B <= 8!
 // Eliminates 40 kernel launches + 40 global d_topk_ids write/read roundtrips (0-diff exact for B=1..8!).
 __global__ void __launch_bounds__(256) k_router_topk8_group_b8_iq(

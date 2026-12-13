@@ -1,0 +1,49 @@
+{
+  "task": "Q4SM-45 (+Q4SM-43 merged slices)",
+  "created": "2026-12-13",
+  "device": "1x Quadro RTX 6000 (sm_75, 72 SM), CUDA 12.8.1",
+  "model": "UD-IQ4_XS R1 pack (gu IQ4_XS / dn Q4_K), PLE IQ4_NL GGUF, INT8 KV, max-seq 65536, temp 0, 32 generated",
+  "protocol": {
+    "prompt": "synthetic ids 198+31*i mod 8192 (bench_sm75_qsa_ple.sh time cells, 4 reps per cell, medians reported)",
+    "modes": ["nospec", "dflash2"],
+    "caps": [2052, 4096],
+    "paired": "base engine = origin/main build; exact engine = this branch with Q4SM_MOE_MERGE=4, Q4SM_PF_GU_THRESH=Q4SM_PF_DN_THRESH=16 (same as new default)"
+  },
+  "paired_prefill_tok_s_median": {
+    "2052_nospec":   {"base": 1483.0, "exact": 1732.7, "ratio": 1.168},
+    "2052_dflash2":  {"base": 1472.5, "exact": 1715.0, "ratio": 1.165},
+    "4096_nospec":   {"base": 1458.5, "exact": 1694.8, "ratio": 1.162},
+    "4096_dflash2":  {"base": 1454.1, "exact": 1690.8, "ratio": 1.163}
+  },
+  "readme_means_across_caps": {
+    "nospec_prefill":  {"base": 1470.8, "exact": 1713.8, "ratio": 1.165},
+    "dflash2_prefill": {"base": 1463.3, "exact": 1702.9, "ratio": 1.164}
+  },
+  "decode_tok_s_median": {
+    "2052_nospec":   {"base": 105.5, "exact": 105.5},
+    "2052_dflash2":  {"base": 180.0, "exact": 179.9},
+    "4096_nospec":   {"base": 105.5, "exact": 105.5},
+    "4096_dflash2":  {"base": 143.1, "exact": 143.2}
+  },
+  "avg_accept_dflash2": {"2052": {"base": 2.583, "exact": 2.583}, "4096": {"base": 2.067, "exact": 2.067}},
+  "replay_ns_per_token": {
+    "note": "Q4SM-42 replay harness, 40 layers, 30 samples, list costs included; exact pf GU",
+    "cells": [
+      {"M": 64,  "orig_plain": 7151.8, "merged_plain": 7155.3, "merged_pf_exact": 10167.5},
+      {"M": 128, "orig_plain": 7142.2, "merged_plain": 6689.7, "merged_pf_exact": 7380.1},
+      {"M": 256, "orig_plain": 7141.5, "merged_plain": 6075.0, "merged_pf_exact": 5201.1},
+      {"M": 512, "orig_plain": 7146.7, "merged_plain": 5767.6, "merged_pf_exact": 3858.6}
+    ],
+    "parity": "pf GU vs plain GU inter blocks/bytes and part8: 0 mismatches at all M (first window per layer)"
+  },
+  "threshold_sweep_4096_nospec_prefill_median": {
+    "GU8_DN16": 1694.2, "GU16_DN16": 1694.8, "GU24_DN16": 1692.4, "GU32_DN16": 1681.9,
+    "GU16_DN8": 1696.2, "GU16_DN24": 1699.2, "GU16_DN32": 1696.5,
+    "note": "flat within +-0.5%; locked at 16/16"
+  },
+  "resources": {
+    "pf_gu_iq4_xs": {"registers": 128, "spill_stores_bytes": 0, "spill_loads_bytes": 0, "smem_bytes": 19200, "cta_per_sm_default_carveout": 2},
+    "engine_stack_local": {"entries": 719, "nonzero": 0}
+  },
+  "gate_a": "verify_sm75_s4_linear.sh PASS with merge on (eager/graphed/memcheck 0 mismatches) and merge off (refactor regression check)"
+}
