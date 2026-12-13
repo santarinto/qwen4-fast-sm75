@@ -439,6 +439,14 @@ struct Qwen4IQEngine {
     __nv_bfloat16 *d_hyper = nullptr, *d_normed = nullptr, *d_hc_down = nullptr, *d_hc_up = nullptr, *d_mixed = nullptr;
     float *d_hc_down_inj_f32 = nullptr, *d_inj_w = nullptr;
     block_q8_1 *d_q8_8192 = nullptr, *d_q8_256 = nullptr, *d_q8_2048 = nullptr, *d_q8_4096 = nullptr, *d_q8_512 = nullptr;
+    // Q4SM-44: lossless Q8_1 panel scratch for the packed SK4 full-tile
+    // specialization, one slot per stream (0 = stream, 1 = stream_aux) so
+    // concurrent main/aux matmuls never share a panel. Capacity covers
+    // K <= 8192 (256 blocks) x B <= 64 (8 token groups of 8).
+    static constexpr int SK4_PANEL_WORDS_CAP = 256 * 8 * 64;
+    static constexpr int SK4_PANEL_DS_CAP = 256 * 8 * 8;
+    uint32_t* d_sk4_panel_words = nullptr;
+    half2* d_sk4_panel_ds = nullptr;
 
     __nv_bfloat16 *d_ple_emb = nullptr, *d_ple_k = nullptr, *d_ple_kn = nullptr, *d_ple_qn = nullptr, *d_ple_v = nullptr;
     __nv_bfloat16 *d_ple_gv = nullptr, *d_ple_gvn = nullptr, *d_ple_gvn_pf = nullptr;
@@ -667,6 +675,43 @@ struct Qwen4IQEngine {
         // Wave 4.7: Coalesced 16x32 Tile-Major INT8-TC (guaranteed 0-diff across B=1, 8, 16, 32, 64, 128!)
         if (W.is_s8tc && X_q8 != nullptr && use_exact) {
             int n_tiles = (W.N + 15) >> 4;
+            // Q4SM-44: full-tile BT4 panel specialization (sm_75 only). The
+            // lossless Q8_1 panel (separate transform, input retained for
+            // other consumers such as gdn_ba) replaces the masked SK4
+            // kernel only for exact multiples of 32 tokens with enough
+            // weight tiles to amortize the transform; irregular shapes,
+            // BT1/2 and verify (B <= 16 here) keep the masked path below.
+            // Adjacent tile pairs are enabled at B=64 with >= 512 tiles,
+            // where weight-panel L2 reuse was measured. Bit-exact vs the
+            // masked kernel by construction (same streams, MMA, affine
+            // correction and reduction tree; see tests/sm75_packed_sk4_bench.cu).
+            if (is_sm75 && d_sk4_panel_words != nullptr && d_sk4_panel_ds != nullptr &&
+                B >= 32 && B <= 64 && (B % 32) == 0 &&
+                W.K >= 512 && W.K <= 8192 && (W.K % 32) == 0 && n_tiles >= 128 &&
+                (st == stream || st == stream_aux)) {
+                int slot = (st == stream_aux) ? 1 : 0;
+                uint32_t* pw = d_sk4_panel_words + (size_t)slot * SK4_PANEL_WORDS_CAP;
+                half2* pd = d_sk4_panel_ds + (size_t)slot * SK4_PANEL_DS_CAP;
+                int warps = (W.K >> 5) * (B >> 3);
+                k_s8tc_q8_panel<<<(warps + 3) / 4, 128, 0, st>>>(X_q8, pw, pd, W.K >> 5, B);
+                int gy = B >> 5;
+                if (B == 64 && n_tiles >= 512) {
+                    #define CALL_S8PANEL_PAIR(GT) do { \
+                        if (out_f32) k_s8tc_packed_16r_sk4_full<GT, 4, true, 3>  <<<dim3(n_tiles, gy), 128, 0, st>>>(W.ptr, nullptr, pw, pd, Y, W.N, W.K, B); \
+                        else         k_s8tc_packed_16r_sk4_full<GT, 4, false, 3> <<<dim3(n_tiles, gy), 128, 0, st>>>(W.ptr, nullptr, pw, pd, Y, W.N, W.K, B); \
+                    } while (0)
+                    DISPATCH_S8TC_TYPE(W.gtype, CALL_S8PANEL_PAIR);
+                    #undef CALL_S8PANEL_PAIR
+                } else {
+                    #define CALL_S8PANEL(GT) do { \
+                        if (out_f32) k_s8tc_packed_16r_sk4_full<GT, 4, true, 1>  <<<dim3(n_tiles, gy), 128, 0, st>>>(W.ptr, nullptr, pw, pd, Y, W.N, W.K, B); \
+                        else         k_s8tc_packed_16r_sk4_full<GT, 4, false, 1> <<<dim3(n_tiles, gy), 128, 0, st>>>(W.ptr, nullptr, pw, pd, Y, W.N, W.K, B); \
+                    } while (0)
+                    DISPATCH_S8TC_TYPE(W.gtype, CALL_S8PANEL);
+                    #undef CALL_S8PANEL
+                }
+                return;
+            }
             auto launch_packed = [&](auto bt_tag) {
                 constexpr int BT = decltype(bt_tag)::value;
                 int gy = (B + BT * 8 - 1) / (BT * 8);
@@ -1616,6 +1661,10 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaMalloc(&d_q8_2048, (size_t)C * 64  * sizeof(block_q8_1)));
         CUDA_CHECK(cudaMalloc(&d_q8_4096, exact_max_B * 128 * sizeof(block_q8_1)));
         CUDA_CHECK(cudaMalloc(&d_q8_512,  exact_max_B * 16  * sizeof(block_q8_1)));
+        if (is_sm75) {
+            CUDA_CHECK(cudaMalloc(&d_sk4_panel_words, (size_t)2 * SK4_PANEL_WORDS_CAP * sizeof(uint32_t)));
+            CUDA_CHECK(cudaMalloc(&d_sk4_panel_ds, (size_t)2 * SK4_PANEL_DS_CAP * sizeof(half2)));
+        }
         CUDA_CHECK(cudaMalloc(&d_block_out, (size_t)C * HIDDEN_SIZE * sizeof(__nv_bfloat16)));
         // Verify-only persistent d_ple_gvn (read by commit_verify_state_body after Layer 39); prefill aliases Phase A!
         CUDA_CHECK(cudaMalloc(&d_ple_gvn, (size_t)(use_phase_alias ? max_verify_T : C) * HC_DIM * sizeof(__nv_bfloat16)));

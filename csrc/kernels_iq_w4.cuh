@@ -927,6 +927,182 @@ __global__ void __launch_bounds__(128) k_s8tc_packed_16r_sk4(
     }
 }
 
+// Q4SM-44: lossless Q8_1 panel transform for the full-tile packed SK4
+// specialization. Layout: words[blk][b8][half][token8][quarter4] (uint32,
+// bitwise copies of the Q8_1 qs quarters) plus ds[blk][b8][token8] (half2
+// stored bitwise). For a warp lane (token8=gid, quarter4=gth) the panel word
+// of each half is words[lane], i.e. 32 consecutive words: one coalesced
+// 128 B load per half instead of eight strided 4 B loads. The original
+// X_q8 input is retained untouched (other consumers such as gdn_ba may
+// still read it); panel production is a separate transform kernel that must
+// be timed inclusively against the consumer win.
+// Grid: one warp per (blk, b8) pair, 128 threads/block.
+__global__ void __launch_bounds__(128) k_s8tc_q8_panel(
+    const block_q8_1* __restrict__ X_q8,
+    uint32_t* __restrict__ words,
+    half2* __restrict__ ds_panel,
+    int n_blks, int B
+) {
+    int nb8 = B >> 3;
+    int wid = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (wid >= n_blks * nb8) return;
+    int blk = wid / nb8;
+    int b8  = wid % nb8;
+    int lane = threadIdx.x & 31;
+    int gid = lane >> 2, gth = lane & 3;
+    const block_q8_1* src = X_q8 + (size_t)(b8 * 8 + gid) * n_blks + blk;
+    uint32_t* w = words + (((size_t)blk * nb8 + b8) * 2) * 32 + lane;
+    w[0]  = (uint32_t)get_int_b4(src->qs, gth);
+    w[32] = (uint32_t)get_int_b4(src->qs, gth + 4);
+    if (gth == 0) ds_panel[((size_t)blk * nb8 + b8) * 8 + gid] = src->ds;
+}
+
+// Verbatim MMA + affine accumulation of mma_packed_tile_step, as a macro so
+// BTI is the unrolled bt index (acc[BT][4] must stay in registers).
+#define SK4_FULL_ACCUM(BTI, A0, A1, A2, A3, DW0, DM0, DW1, DM1, B0, B1, DS0, DS1) do { \
+    if constexpr (GTYPE == GGML_TYPE_Q6_K) { \
+        int s0 = 0, s1 = 0, s2 = 0, s3 = 0; \
+        mma_m16n8k32_s8(s0, s1, s2, s3, A0, A1, 0u, 0u, B0, 0u); \
+        int h0 = 0, h1 = 0, h2 = 0, h3 = 0; \
+        mma_m16n8k32_s8(h0, h1, h2, h3, 0u, 0u, A2, A3, 0u, B1); \
+        acc[BTI][0] += (DS0).x * (DW0 * (float)s0 + DM0 * (float)h0); \
+        acc[BTI][1] += (DS1).x * (DW0 * (float)s1 + DM0 * (float)h1); \
+        acc[BTI][2] += (DS0).x * (DW1 * (float)s2 + DM1 * (float)h2); \
+        acc[BTI][3] += (DS1).x * (DW1 * (float)s3 + DM1 * (float)h3); \
+    } else { \
+        int s0 = 0, s1 = 0, s2 = 0, s3 = 0; \
+        mma_m16n8k32_s8(s0, s1, s2, s3, A0, A1, A2, A3, B0, B1); \
+        if constexpr (GTYPE == GGML_TYPE_Q4_0 || GTYPE == GGML_TYPE_Q4_K || GTYPE == GGML_TYPE_Q5_K) { \
+            acc[BTI][0] += DW0 * (DS0).x * (float)s0 - DM0 * (DS0).y; \
+            acc[BTI][1] += DW0 * (DS1).x * (float)s1 - DM0 * (DS1).y; \
+            acc[BTI][2] += DW1 * (DS0).x * (float)s2 - DM1 * (DS0).y; \
+            acc[BTI][3] += DW1 * (DS1).x * (float)s3 - DM1 * (DS1).y; \
+        } else { \
+            acc[BTI][0] += DW0 * (DS0).x * (float)s0; \
+            acc[BTI][1] += DW0 * (DS1).x * (float)s1; \
+            acc[BTI][2] += DW1 * (DS0).x * (float)s2; \
+            acc[BTI][3] += DW1 * (DS1).x * (float)s3; \
+        } \
+    } \
+} while (0)
+
+// Q4SM-44: full-tile specialization of k_s8tc_packed_16r_sk4 for token
+// counts that are exact multiples of BT*8 (no masked loads, no per-token
+// predicates). Preserves the four intra-CTA K streams (blk = wid, stride 4),
+// the MMA/affine arithmetic of mma_packed_tile_step, the shared reduction
+// tree and its fences. MODE bits: 1 = Q8_1 panel operands, 2 = adjacent
+// tile-pair grid traversal at B=64 (linear = tile*2 + group), 4 = shared
+// epilogue column XOR col ^= (row>>2)&1 applied on both writer and reader.
+// Preconditions (enforced by the engine dispatch gate, not rechecked here):
+// active_B % (BT*8) == 0, gridDim.y == active_B/(BT*8) (exactly 2 when the
+// pair bit is set), and panel buffers sized for [n_blks][active_B/8].
+template<int GTYPE, int BT, bool OUT_F32 = false, int MODE = 0>
+__global__ void __launch_bounds__(128) k_s8tc_packed_16r_sk4_full(
+    const uint8_t* __restrict__ W_tiles,
+    const block_q8_1* __restrict__ X_q8,
+    const uint32_t* __restrict__ panel_words,
+    const half2* __restrict__ panel_ds,
+    void* __restrict__ Y,
+    int N, int K, int active_B
+) {
+    int tile_idx = blockIdx.x;
+    int group_y  = blockIdx.y;
+    if constexpr (MODE & 2) {
+        int linear = blockIdx.y * gridDim.x + blockIdx.x;
+        tile_idx = linear >> 1;
+        group_y  = linear & 1;
+    }
+    int row0 = tile_idx * 16;
+    if (row0 >= N) return;
+    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int gid = lane >> 2, gth = lane & 3;
+    int n_blks = K >> 5;
+    constexpr size_t TB = s8tc_tile_bytes<GTYPE>();
+    const uint8_t* tp = W_tiles + (size_t)tile_idx * n_blks * TB + (size_t)wid * TB;
+
+    float acc[BT][4];
+    #pragma unroll
+    for (int bt = 0; bt < BT; ++bt) acc[bt][0] = acc[bt][1] = acc[bt][2] = acc[bt][3] = 0.0f;
+
+    if constexpr (MODE & 1) {
+        const int nb8 = active_B >> 3;
+        const uint32_t* wp = panel_words + ((((size_t)wid * nb8 + group_y * BT) * 2) * 32) + lane;
+        const half2* dp = panel_ds + (((size_t)wid * nb8 + group_y * BT) * 8) + 2 * gth;
+        constexpr int wstride = 4 * 64; // * nb8 at runtime below
+        const int wstr = wstride * nb8;
+        const int dstr = 4 * 8 * nb8;
+        for (int blk = wid; blk < n_blks; blk += 4) {
+            uint32_t a0, a1, a2, a3;
+            float dw0, dm0, dw1, dm1;
+            unpack_s8tc_tile<GTYPE>(tp, lane, gid, a0, a1, a2, a3, dw0, dm0, dw1, dm1);
+            #pragma unroll
+            for (int bt = 0; bt < BT; ++bt) {
+                uint32_t b0 = wp[bt * 64];
+                uint32_t b1 = wp[bt * 64 + 32];
+                float2 ds0 = __half22float2(dp[bt * 8]);
+                float2 ds1 = __half22float2(dp[bt * 8 + 1]);
+                SK4_FULL_ACCUM(bt, a0, a1, a2, a3, dw0, dm0, dw1, dm1, b0, b1, ds0, ds1);
+            }
+            tp += 4 * TB;
+            wp += wstr;
+            dp += dstr;
+        }
+    } else {
+        const block_q8_1* X_sub = X_q8 + (size_t)(group_y * BT * 8) * n_blks;
+        const block_q8_1* bx = X_sub + (size_t)gid * n_blks;
+        const block_q8_1* dx = X_sub + (size_t)(2 * gth) * n_blks;
+        const int tok_stride = 8 * n_blks;
+        for (int blk = wid; blk < n_blks; blk += 4) {
+            uint32_t a0, a1, a2, a3;
+            float dw0, dm0, dw1, dm1;
+            unpack_s8tc_tile<GTYPE>(tp, lane, gid, a0, a1, a2, a3, dw0, dm0, dw1, dm1);
+            const block_q8_1* bxp = bx + blk;
+            const block_q8_1* dxp = dx + blk;
+            #pragma unroll
+            for (int bt = 0; bt < BT; ++bt) {
+                uint32_t b0 = (uint32_t)get_int_b4(bxp->qs, gth);
+                uint32_t b1 = (uint32_t)get_int_b4(bxp->qs, gth + 4);
+                float2 ds0 = __half22float2(dxp->ds);
+                float2 ds1 = __half22float2(dxp[n_blks].ds);
+                SK4_FULL_ACCUM(bt, a0, a1, a2, a3, dw0, dm0, dw1, dm1, b0, b1, ds0, ds1);
+                bxp += tok_stride;
+                dxp += tok_stride;
+            }
+            tp += 4 * TB;
+        }
+    }
+
+    __shared__ float sm[4][16][8];
+    #pragma unroll
+    for (int bt = 0; bt < BT; ++bt) {
+        int b_base = bt * 8;
+        int t0 = 2 * gth + 0, t1 = 2 * gth + 1;
+        int pc0 = t0, pc1 = t1;
+        if constexpr (MODE & 4) {
+            int xr = (gid >> 2) & 1;
+            pc0 = t0 ^ xr;
+            pc1 = t1 ^ xr;
+        }
+        sm[wid][gid    ][pc0] = acc[bt][0];
+        sm[wid][gid    ][pc1] = acc[bt][1];
+        sm[wid][gid + 8][pc0] = acc[bt][2];
+        sm[wid][gid + 8][pc1] = acc[bt][3];
+        __syncthreads();
+        int lr = threadIdx.x >> 3, t = threadIdx.x & 7;
+        int pt = t;
+        if constexpr (MODE & 4) pt = t ^ ((lr >> 2) & 1);
+        int gr = row0 + lr, lt = b_base + t, gt = group_y * (BT * 8) + lt;
+        if (gr < N) {
+            float s = (sm[0][lr][pt] + sm[1][lr][pt]) + (sm[2][lr][pt] + sm[3][lr][pt]);
+            if constexpr (OUT_F32) reinterpret_cast<float*>(Y)[(size_t)gt * N + gr] = s;
+            else                   reinterpret_cast<__nv_bfloat16*>(Y)[(size_t)gt * N + gr] = __float2bfloat16(s);
+        }
+        if (bt + 1 < BT) __syncthreads();
+    }
+}
+
+#undef SK4_FULL_ACCUM
+
 // 8-warp split-K per 16-row tile (for small N <= 512, large K >= 4096 like hc_down_inj [260, 8192]!)
 // Also supports grid.y > 1 for batched prefill (each blockIdx.y handles 64 tokens!)
 template<int GTYPE, int BT, bool OUT_F32 = false>
