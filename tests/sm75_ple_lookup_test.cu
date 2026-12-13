@@ -144,7 +144,7 @@ int main() {
             CUDA_CHECK(cudaFree(d_out));
         }
         CUDA_CHECK(cudaFree(d_table_vram));
-        CUDA_CHECK(cudaHostFree(h_table_pin));
+        CUDA_CHECK(cudaFreeHost(h_table_pin));
     }
     CUDA_CHECK(cudaFree(d_mult));
     CUDA_CHECK(cudaFree(d_offs));

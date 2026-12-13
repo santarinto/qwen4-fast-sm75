@@ -137,7 +137,7 @@ int main(int argc, char** argv) {
             CUDA_CHECK(cudaFree(d_out));
         }
         CUDA_CHECK(cudaFree(d_vram));
-        CUDA_CHECK(cudaHostFree(h_pin));
+        CUDA_CHECK(cudaFreeHost(h_pin));
     }
     CUDA_CHECK(cudaFree(d_mult));
     CUDA_CHECK(cudaFree(d_offs));
