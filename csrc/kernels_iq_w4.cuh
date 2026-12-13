@@ -5356,6 +5356,24 @@ __device__ __forceinline__ void stile_kbx_mma_2x8_smem(
     }
 }
 
+// Bit-exact GU epilogue shared by the plain and pf stile GU kernels:
+// silu_bitexact_f32, BF16 roundtrip of the product BEFORE amax, and the
+// __fdiv_rn(127, amax) quantizer. All 32 lanes of the warp must call it
+// (warp_reduce_max + xor-sum shuffles below need full convergence).
+__device__ __forceinline__ void stile_gu_silu_q8_epilogue_exact(
+    float g, float u, block_q8_1* dst, int lane
+) {
+    float v = __bfloat162float(__float2bfloat16(silu_bitexact_f32(g) * u));
+    float amax = warp_reduce_max(fabsf(v));
+    float d = amax * (1.0f / 127.0f);
+    int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * __fdiv_rn(127.0f, amax)))) : 0;
+    int sum_q = q;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+    dst->qs[lane] = (int8_t)q;
+    if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
+}
+
 // SSTRIDE: shared epilogue row stride in floats. 36 (Q4SM-46) removes the
 // 4-way bank conflicts of the [8][32] staging on the writer side (the
 // singleton-warp reader is conflict-free at either stride).
@@ -5425,16 +5443,8 @@ __global__ void __launch_bounds__(256, 3) k_moe_gu_silu_s8tc_stile(
             if (wid < m) {
                 float g = s_g[0][wid][lane] + s_g[1][wid][lane];
                 float u = s_u[0][wid][lane] + s_u[1][wid][lane];
-                float v = __bfloat162float(__float2bfloat16(silu_bitexact_f32(g) * u));
-                float amax = warp_reduce_max(fabsf(v));
-                float d = amax * (1.0f / 127.0f);
-                int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * __fdiv_rn(127.0f, amax)))) : 0;
-                int sum_q = q;
-                #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
                 block_q8_1* dst = inter_q8 + (size_t)(start + chunk + wid) * 16 + blk;
-                dst->qs[lane] = (int8_t)q;
-                if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
+                stile_gu_silu_q8_epilogue_exact(g, u, dst, lane);
             }
             __syncthreads();
         }
@@ -5515,7 +5525,38 @@ __global__ void __launch_bounds__(128) k_moe_down_s8tc_stile(
     }
 }
 
+// Stage one kbx slice of the 64-token tile into shared Q8 codes/scales
+// (zero-filled past m). Caller must __syncthreads() after the call.
+__device__ __forceinline__ void pf_gu_stage_x(
+    const block_q8_1* __restrict__ x_q8, const int* __restrict__ s_tok,
+    int tid, int m, int kbx, int sXq[64][65], half2 sXds[64][9]
+) {
+    #pragma unroll
+    for (int rep = 0; rep < 2; ++rep) {
+        int idx = tid + rep * 256;
+        int t   = idx >> 3;
+        int s8  = idx & 7;
+        int off = s8 * 8;
+        if (t < m) {
+            const block_q8_1* bx = x_q8 + (size_t)s_tok[t] * 64 + kbx * 8 + s8;
+            const int* q = reinterpret_cast<const int*>(bx->qs);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) sXq[t][off + j] = q[j];
+            sXds[t][s8] = bx->ds;
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) sXq[t][off + j] = 0;
+            sXds[t][s8] = __floats2half2_rn(0.0f, 0.0f);
+        }
+    }
+}
+
 // 5.6 Wave 6 Coalesced Super-Tile 64-Token Prefill MoE Gate+Up & Down (IQ4_XS + Q4_K!)
+// Bit-exact vs k_moe_gu_silu_s8tc_stile (plain): two independent FP32
+// accumulator sets per output (kbx 0..3 and 4..7, summed with __fadd_rn at
+// the shared store, mirroring plain's split-K warp halves) and the shared
+// exact epilogue above. Per-kbx arithmetic is stile_kbx_mma_2x8_smem, whose
+// per-sub8 FMA nesting matches stile_kbx_mma_1x8 (plain) for every GTYPE.
 template<int GTYPE>
 __global__ void __launch_bounds__(256, 2) k_moe_gu_silu_s8tc_pf_stile(
     const uint8_t* const* __restrict__ exp_ptrs,
@@ -5554,28 +5595,15 @@ __global__ void __launch_bounds__(256, 2) k_moe_gu_silu_s8tc_pf_stile(
         int st0 = (blk * 2 + rt) * 8;
 
         bool do0 = (tb0 < m), do1 = (tb0 + 8 < m);
+        // First K half (kbx 0..3) accumulators; second half in bg*/bu*.
         float ag00=0,ag01=0,ag02=0,ag03=0, ag10=0,ag11=0,ag12=0,ag13=0;
         float au00=0,au01=0,au02=0,au03=0, au10=0,au11=0,au12=0,au13=0;
+        float bg00=0,bg01=0,bg02=0,bg03=0, bg10=0,bg11=0,bg12=0,bg13=0;
+        float bu00=0,bu01=0,bu02=0,bu03=0, bu10=0,bu11=0,bu12=0,bu13=0;
 
-        for (int kbx = 0; kbx < 8; ++kbx) {
-            #pragma unroll
-            for (int rep = 0; rep < 2; ++rep) {
-                int idx = tid + rep * 256;
-                int t   = idx >> 3;
-                int s8  = idx & 7;
-                int off = s8 * 8;
-                if (t < m) {
-                    const block_q8_1* bx = x_q8 + (size_t)s_tok[t] * 64 + kbx * 8 + s8;
-                    const int* q = reinterpret_cast<const int*>(bx->qs);
-                    #pragma unroll
-                    for (int j = 0; j < 8; ++j) sXq[t][off + j] = q[j];
-                    sXds[t][s8] = bx->ds;
-                } else {
-                    #pragma unroll
-                    for (int j = 0; j < 8; ++j) sXq[t][off + j] = 0;
-                    sXds[t][s8] = __floats2half2_rn(0.0f, 0.0f);
-                }
-            }
+        #pragma unroll 1
+        for (int kbx = 0; kbx < 4; ++kbx) {
+            pf_gu_stage_x(x_q8, s_tok, tid, m, kbx, sXq, sXds);
             __syncthreads();
 
             stile_kbx_mma_2x8_smem<GTYPE>(base_g, st0 + kbx, lane, gid, gth, tb0, do0, do1, sXq, sXds,
@@ -5584,38 +5612,41 @@ __global__ void __launch_bounds__(256, 2) k_moe_gu_silu_s8tc_pf_stile(
                 au00,au01,au02,au03, au10,au11,au12,au13);
             __syncthreads();
         }
+        #pragma unroll 1
+        for (int kbx = 4; kbx < 8; ++kbx) {
+            pf_gu_stage_x(x_q8, s_tok, tid, m, kbx, sXq, sXds);
+            __syncthreads();
+
+            stile_kbx_mma_2x8_smem<GTYPE>(base_g, st0 + kbx, lane, gid, gth, tb0, do0, do1, sXq, sXds,
+                bg00,bg01,bg02,bg03, bg10,bg11,bg12,bg13);
+            stile_kbx_mma_2x8_smem<GTYPE>(base_u, st0 + kbx, lane, gid, gth, tb0, do0, do1, sXq, sXds,
+                bu00,bu01,bu02,bu03, bu10,bu11,bu12,bu13);
+            __syncthreads();
+        }
 
         float* s_rg = reinterpret_cast<float*>(sXq);
         float* s_ru = s_rg + 64 * 32;
         int r0 = rt * 16 + gid, r1 = r0 + 8;
         int t0 = tb0 + 2*gth, t1 = t0 + 1;
         if (do0) {
-            s_rg[t0 * 32 + r0] = ag00; s_rg[t1 * 32 + r0] = ag01;
-            s_rg[t0 * 32 + r1] = ag02; s_rg[t1 * 32 + r1] = ag03;
-            s_ru[t0 * 32 + r0] = au00; s_ru[t1 * 32 + r0] = au01;
-            s_ru[t0 * 32 + r1] = au02; s_ru[t1 * 32 + r1] = au03;
+            s_rg[t0 * 32 + r0] = __fadd_rn(ag00, bg00); s_rg[t1 * 32 + r0] = __fadd_rn(ag01, bg01);
+            s_rg[t0 * 32 + r1] = __fadd_rn(ag02, bg02); s_rg[t1 * 32 + r1] = __fadd_rn(ag03, bg03);
+            s_ru[t0 * 32 + r0] = __fadd_rn(au00, bu00); s_ru[t1 * 32 + r0] = __fadd_rn(au01, bu01);
+            s_ru[t0 * 32 + r1] = __fadd_rn(au02, bu02); s_ru[t1 * 32 + r1] = __fadd_rn(au03, bu03);
         }
         if (do1) {
-            s_rg[(t0 + 8) * 32 + r0] = ag10; s_rg[(t1 + 8) * 32 + r0] = ag11;
-            s_rg[(t0 + 8) * 32 + r1] = ag12; s_rg[(t1 + 8) * 32 + r1] = ag13;
-            s_ru[(t0 + 8) * 32 + r0] = au10; s_ru[(t1 + 8) * 32 + r0] = au11;
-            s_ru[(t0 + 8) * 32 + r1] = au12; s_ru[(t1 + 8) * 32 + r1] = au13;
+            s_rg[(t0 + 8) * 32 + r0] = __fadd_rn(ag10, bg10); s_rg[(t1 + 8) * 32 + r0] = __fadd_rn(ag11, bg11);
+            s_rg[(t0 + 8) * 32 + r1] = __fadd_rn(ag12, bg12); s_rg[(t1 + 8) * 32 + r1] = __fadd_rn(ag13, bg13);
+            s_ru[(t0 + 8) * 32 + r0] = __fadd_rn(au10, bu10); s_ru[(t1 + 8) * 32 + r0] = __fadd_rn(au11, bu11);
+            s_ru[(t0 + 8) * 32 + r1] = __fadd_rn(au12, bu12); s_ru[(t1 + 8) * 32 + r1] = __fadd_rn(au13, bu13);
         }
         __syncthreads();
 
         for (int t = wid; t < m; t += 8) {
             float g = s_rg[t * 32 + lane];
             float u = s_ru[t * 32 + lane];
-            float v = __bfloat162float(__float2bfloat16(silu_f32(g) * u));
-            float amax = warp_reduce_max(fabsf(v));
-            float d = amax * (1.0f / 127.0f);
-            int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * (127.0f / amax)))) : 0;
-            int sq = q;
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
             block_q8_1* dst = inter_q8 + (size_t)(start + t) * 16 + blk;
-            dst->qs[lane] = (int8_t)q;
-            if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sq);
+            stile_gu_silu_q8_epilogue_exact(g, u, dst, lane);
         }
         __syncthreads();
     }
