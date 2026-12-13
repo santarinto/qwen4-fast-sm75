@@ -38,6 +38,7 @@
 #endif
 
 #include "model_format_iq.hpp"
+#include "ple_gguf.hpp"
 #include "kernels_iq_sm86.cuh"
 #include "cpu_moe_iq.hpp"
 #include "sampling.cuh"
@@ -175,56 +176,10 @@ struct DFlashLayerIQ {
     GMat qkv, o, gu, dn;
 };
 
-// Parse GGUF header of ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf to locate raw IQ4_NL tensor offset!
-static uint64_t find_gguf_first_tensor_offset(const std::string& path, uint64_t& out_nbytes) {
-    FILE* f = fopen(path.c_str(), "rb");
-    if (!f) { fprintf(stderr, "Cannot open PLE GGUF %s\n", path.c_str()); std::exit(1); }
-    auto rd_u32 = [&]() { uint32_t v=0; if (fread(&v,4,1,f)!=1) exit(1); return v; };
-    auto rd_u64 = [&]() { uint64_t v=0; if (fread(&v,8,1,f)!=1) exit(1); return v; };
-    auto skip_str = [&]() { uint64_t l = rd_u64(); fseeko(f, (int64_t)l, SEEK_CUR); };
-    std::function<void(uint32_t)> skip_val = [&](uint32_t vt) {
-        if (vt==0||vt==1||vt==7) fseeko(f, 1, SEEK_CUR);
-        else if (vt==2||vt==3)   fseeko(f, 2, SEEK_CUR);
-        else if (vt==4||vt==5||vt==6) fseeko(f, 4, SEEK_CUR);
-        else if (vt==10||vt==11||vt==12) fseeko(f, 8, SEEK_CUR);
-        else if (vt==8) skip_str();
-        else if (vt==9) {
-            uint32_t et = rd_u32(); uint64_t n = rd_u64();
-            for (uint64_t i=0; i<n; ++i) skip_val(et);
-        }
-    };
-    char magic[4];
-    if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "GGUF", 4) != 0) {
-        fprintf(stderr, "Not a valid GGUF: %s\n", path.c_str()); std::exit(1);
-    }
-    rd_u32(); // ver
-    uint64_t nt = rd_u64(), nkv = rd_u64();
-    uint64_t align = 32;
-    for (uint64_t i = 0; i < nkv; ++i) {
-        uint64_t kl = rd_u64();
-        std::string k(kl, '\0');
-        if (fread(&k[0], 1, kl, f) != kl) exit(1);
-        uint32_t vt = rd_u32();
-        if (k == "general.alignment" && vt == 4) align = rd_u32();
-        else skip_val(vt);
-    }
-    uint64_t toff = 0, numel = 1;
-    uint32_t tt = 0;
-    for (uint64_t i = 0; i < nt; ++i) {
-        skip_str();
-        uint32_t nd = rd_u32();
-        uint64_t ne = 1;
-        for (uint32_t d = 0; d < nd; ++d) ne *= rd_u64();
-        uint32_t t = rd_u32();
-        uint64_t o = rd_u64();
-        if (i == 0) { toff = o; numel = ne; tt = t; }
-    }
-    uint64_t cur = (uint64_t)ftello(f);
-    uint64_t data_start = (cur + align - 1) & ~(align - 1);
-    fclose(f);
-    out_nbytes = (numel / ggml_blck_size(tt)) * ggml_type_size(tt);
-    return data_start + toff;
-}
+// PLE GGUF parsing/validation lives in ple_gguf.hpp (parse_ple_gguf,
+// called at the PLE load below). The old first-tensor-offset helper is
+// gone: it assumed IQ4_NL for every file and divided by a possibly-zero
+// block size for unknown types.
 
 static inline bool alloc_numa_interleaved_mapped(uint8_t** out_host, size_t bytes) {
 #if defined(__linux__)
@@ -357,9 +312,16 @@ struct Qwen4IQEngine {
     uint8_t* h_df_cb_uva    = nullptr; // zero-copy UVA for pred_cb + succ_cb (0 MiB VRAM!)
     const __nv_bfloat16 *d_df_pred_cb = nullptr, *d_df_succ_cb = nullptr;
 
-    // Zero-copy UVA PLE IQ4_NL table (11.52 GB host pinned RAM)
+    // Zero-copy UVA PLE table (IQ4_NL/Q8_0/BF16/F16 in pinned host RAM;
+    // size and element type come from the validated GGUF at load time)
     uint8_t* h_ple_uva      = nullptr;
-    const block_iq4_nl* d_ple_tbl = nullptr;
+    const uint8_t* d_ple_base = nullptr;      // device base for every type
+    PleDesc ple_desc{};                       // validated before the allocation
+    int64_t h_ple_mult[3]{};
+    int64_t h_ple_offs[PLE_NUM_HEADS]{};
+    int64_t h_ple_vsz[PLE_NUM_HEADS]{};
+    // Dictionaries captured from the .q4iq H2D staging buffer (one flag each).
+    bool has_ple_mult = false, has_ple_offs = false, has_ple_vsz = false;
 
     // Global tensors
     GMat w_lm_head, w_out_hc_down, w_out_hc_up;
@@ -925,6 +887,24 @@ struct Qwen4IQEngine {
                     emb_ent.ggml_type);
             std::exit(1);
         }
+        // PLE hash dictionaries (.q4iq): I64 vectors of 3/16/16 entries,
+        // checked from the header here; the values are captured from the
+        // H2D staging buffer below and bounds-checked against the PLE
+        // table row count before the pinned allocation.
+        const struct { const char* name; size_t nbytes; } ple_dict_entries[] = {
+            {"ple.multipliers", 3 * sizeof(int64_t)},
+            {"ple.offsets", 16 * sizeof(int64_t)},
+            {"ple.vocab_sizes", 16 * sizeof(int64_t)},
+        };
+        for (const auto& de : ple_dict_entries) {
+            const auto& e = mf.entry(de.name);
+            if (e.ggml_type != GGML_TYPE_I64 || e.nbytes != de.nbytes || e.ndim != 1) {
+                fprintf(stderr, "ERROR: %s must be 1-D I64 with %zu bytes (got type=%u, %llu bytes, ndim=%u)\n",
+                        de.name, de.nbytes, e.ggml_type,
+                        static_cast<unsigned long long>(e.nbytes), e.ndim);
+                std::exit(1);
+            }
+        }
         bool embed_in_uva = force_embed_uva
                          || (eff_total_b < (20ULL << 30))
                          || (mf_total_bytes + (5120ULL << 20) > eff_total_b);
@@ -1026,6 +1006,20 @@ struct Qwen4IQEngine {
                 if (hbuf.size() < e.nbytes) hbuf.resize(e.nbytes);
                 mf.read_tensor_host(name, hbuf.data());
                 CUDA_CHECK(cudaMemcpy(d_dense_slab + cur, hbuf.data(), e.nbytes, cudaMemcpyHostToDevice));
+                if (name == "ple.multipliers" || name == "ple.offsets" ||
+                    name == "ple.vocab_sizes") {
+                    // Validate the same staging bytes that were just H2D'd.
+                    if (name == "ple.multipliers") {
+                        std::memcpy(h_ple_mult, hbuf.data(), 3 * sizeof(int64_t));
+                        has_ple_mult = true;
+                    } else if (name == "ple.offsets") {
+                        std::memcpy(h_ple_offs, hbuf.data(), 16 * sizeof(int64_t));
+                        has_ple_offs = true;
+                    } else {
+                        std::memcpy(h_ple_vsz, hbuf.data(), 16 * sizeof(int64_t));
+                        has_ple_vsz = true;
+                    }
+                }
                 dev_ptrs[name] = d_dense_slab + cur;
                 is_packed[name] = false;
                 cur += align256(e.nbytes);
@@ -1264,17 +1258,58 @@ struct Qwen4IQEngine {
             printf("Loaded refusal control vector (%s, scale=%.2f)\n", cvec_path.c_str(), cvec_scale_mult);
         }
 
-        // 4. Load PLE IQ4_NL table (11.52 GB) into zero-copy UVA pinned host RAM!
+        // 4. Load PLE table into zero-copy UVA pinned host RAM. The GGUF is
+        //    fully validated (type/dims/interval, ple_gguf.hpp) and the
+        //    .q4iq dictionaries are bounds-checked against its row count
+        //    BEFORE the multi-GiB pinned allocation; the device pointer is
+        //    only ever cast according to the validated type. Allocation
+        //    and stream policy are unchanged (anonymous mapped + register,
+        //    main stream); only the element type dispatch is new.
         {
             double tp = now_sec();
-            uint64_t ple_bytes = 0;
-            uint64_t ple_off = find_gguf_first_tensor_offset(ple_gguf_path, ple_bytes);
-            if (!alloc_numa_interleaved_mapped(&h_ple_uva, ple_bytes)) {
-                fprintf(stderr, "ERROR: Failed to allocate pinned PLE buffer (%.2f GiB)\n", ple_bytes / 1073741824.0);
+            FILE* pf = fopen(ple_gguf_path.c_str(), "rb");
+            if (!pf) { fprintf(stderr, "Cannot open PLE GGUF %s\n", ple_gguf_path.c_str()); std::exit(1); }
+            uint64_t pf_size = 0;
+            std::string ple_err;
+            PleDesc desc{};
+            if (!ple_file_size(pf, pf_size, ple_err) ||
+                !parse_ple_gguf(pf, pf_size, desc, ple_err)) {
+                fprintf(stderr, "ERROR: Invalid PLE GGUF %s: %s\n",
+                        ple_gguf_path.c_str(), ple_err.c_str());
+                fclose(pf);
                 std::exit(1);
             }
-            FILE* pf = fopen(ple_gguf_path.c_str(), "rb");
-            fseeko(pf, (int64_t)ple_off, SEEK_SET);
+            if (!has_ple_mult || !has_ple_offs || !has_ple_vsz) {
+                fprintf(stderr, "ERROR: PLE dictionaries were not captured from .q4iq\n");
+                fclose(pf);
+                std::exit(1);
+            }
+            if (!validate_ple_hash_arrays(h_ple_mult, h_ple_offs, h_ple_vsz,
+                                          static_cast<int64_t>(desc.rows), ple_err)) {
+                fprintf(stderr, "ERROR: PLE dictionaries do not fit the table in %s: %s\n",
+                        ple_gguf_path.c_str(), ple_err.c_str());
+                fclose(pf);
+                std::exit(1);
+            }
+            ple_desc = desc;
+            const size_t ple_bytes = static_cast<size_t>(desc.bytes);
+            if (!alloc_numa_interleaved_mapped(&h_ple_uva, ple_bytes)) {
+                fprintf(stderr, "ERROR: Failed to allocate pinned PLE buffer (%.2f GiB)\n", ple_bytes / 1073741824.0);
+                fclose(pf);
+                std::exit(1);
+            }
+            // BF16/F16 kernels issue 128-bit loads: the pinned base must be
+            // 16 B-aligned (mmap/cudaHostAllocMapped both guarantee far more).
+            if ((reinterpret_cast<uintptr_t>(h_ple_uva) & 15u) != 0) {
+                fprintf(stderr, "ERROR: PLE pinned base is not 16B-aligned\n");
+                fclose(pf);
+                std::exit(1);
+            }
+            if (fseeko(pf, static_cast<int64_t>(desc.data_off), SEEK_SET) != 0) {
+                fprintf(stderr, "ERROR: Cannot seek to PLE data in %s\n", ple_gguf_path.c_str());
+                fclose(pf);
+                std::exit(1);
+            }
             size_t done = 0;
             while (done < ple_bytes) {
                 size_t chunk = std::min<size_t>(ple_bytes - done, 256ULL << 20);
@@ -1285,9 +1320,17 @@ struct Qwen4IQEngine {
             fclose(pf);
             void* dev_p = nullptr;
             CUDA_CHECK(cudaHostGetDevicePointer(&dev_p, h_ple_uva, 0));
-            d_ple_tbl = reinterpret_cast<const block_iq4_nl*>(dev_p);
-            printf("Loaded PLE IQ4_NL table (%.2f GiB) into zero-copy UVA RAM in %.2fs\n",
-                   ple_bytes / 1073741824.0, now_sec() - tp);
+            d_ple_base = reinterpret_cast<const uint8_t*>(dev_p);
+            const char* ple_tname = "IQ4_NL";
+            switch (desc.type) {
+                case GGML_TYPE_Q8_0: ple_tname = "Q8_0"; break;
+                case GGML_TYPE_BF16: ple_tname = "BF16"; break;
+                case GGML_TYPE_F16: ple_tname = "F16"; break;
+                default: break;
+            }
+            printf("Loaded PLE %s table (%.2f GiB, %llu rows) into zero-copy UVA RAM in %.2fs\n",
+                   ple_tname, ple_bytes / 1073741824.0,
+                   static_cast<unsigned long long>(desc.rows), now_sec() - tp);
         }
 
         // 5. Auto-select highest-precision KV mode & allocate states + KV + scratch!
@@ -2312,8 +2355,8 @@ struct Qwen4IQEngine {
             auto run_pre = [&]() {
             // Layer 1 PLE (BEFORE layer 1's attn_hyper_connection!)
             if (l == 1) {
-                k_ple_iq4_nl_lookup<<<dim3(B, 16), 128, 0, stream>>>(
-                    tok_src, d_ple_prev, d_ple_mult, d_ple_offs, d_ple_vsz, d_ple_tbl, d_ple_emb, ts);
+                launch_ple_lookup(B, tok_src, d_ple_prev, d_ple_mult, d_ple_offs, d_ple_vsz,
+                                  ple_desc.type, d_ple_base, d_ple_emb, ts, stream);
                 matmul_iq(w_ple_key, d_ple_emb, nullptr, d_ple_k, B, false, false, exact_path);
                 matmul_iq(w_ple_val, d_ple_emb, nullptr, d_ple_v, B, false, false, exact_path);
                 k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(d_ple_k, w_ple_nk, d_ple_kn, nullptr);
