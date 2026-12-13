@@ -114,7 +114,8 @@ __global__ void __launch_bounds__(256, 2) k_pf_gu_diag(
     size_t up_off,
     float* __restrict__ d_glo=nullptr, float* __restrict__ d_ghi=nullptr,
     float* __restrict__ d_ulo=nullptr, float* __restrict__ d_uhi=nullptr,
-    float* __restrict__ d_vbf=nullptr
+    float* __restrict__ d_vbf=nullptr,
+    float* __restrict__ d_gsum=nullptr, float* __restrict__ d_usum=nullptr
 ) {
     int n_tiles = n_tiles_ptr[0];
     int blk     = blockIdx.y;
@@ -265,7 +266,10 @@ __global__ void __launch_bounds__(256, 2) k_pf_gu_diag(
             block_q8_1* dst = inter_q8 + (size_t)(start + t) * 16 + blk;
             if constexpr (DUMP) {
                 float v = __bfloat162float(__float2bfloat16(silu_bitexact_f32(g) * u));
-                d_vbf[((size_t)(start + t)) * 512 + blk * 32 + lane] = v;
+                size_t dpos = ((size_t)(start + t)) * 512 + blk * 32 + lane;
+                d_vbf[dpos] = v;
+                d_gsum[dpos] = g; // actual device sums read from shared memory
+                d_usum[dpos] = u;
                 stile_gu_silu_q8_epilogue_exact(g, u, dst, lane);
             } else if constexpr (EXACT) {
                 stile_gu_silu_q8_epilogue_exact(g, u, dst, lane);
@@ -296,7 +300,8 @@ __global__ void __launch_bounds__(256) k_gu_oracle_iq4xs(
     size_t up_off, int total_assign,
     float* __restrict__ d_glo, float* __restrict__ d_ghi,
     float* __restrict__ d_ulo, float* __restrict__ d_uhi,
-    float* __restrict__ d_vbf
+    float* __restrict__ d_vbf,
+    float* __restrict__ d_gsum, float* __restrict__ d_usum
 ) {
     int gw = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
@@ -351,6 +356,8 @@ __global__ void __launch_bounds__(256) k_gu_oracle_iq4xs(
     float u = __fadd_rn(acc_u_lo, acc_u_hi);
     float v = __bfloat162float(__float2bfloat16(silu_bitexact_f32(g) * u));
     d_vbf[dpos] = v;
+    d_gsum[dpos] = g; // oracle FP32 sums (plain association)
+    d_usum[dpos] = u;
     float amax = warp_reduce_max(fabsf(v));
     float d = amax * (1.0f / 127.0f);
     int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * __fdiv_rn(127.0f, amax)))) : 0;
@@ -367,6 +374,160 @@ static long long count_byte_mismatch(const std::vector<uint8_t>& a, const std::v
 }
 static long long count_float_mismatch(const std::vector<float>& a, const std::vector<float>& b){
     long long n=0; for (size_t i=0;i<a.size();++i) if (fbits(a[i])!=fbits(b[i])) ++n; return n;
+}
+
+// ---- Unit test: k_moe_merge_split_lists vs CPU reference ----
+// Builds per-slice routed lists (uneven counts, nonzero slots, hot
+// experts), runs the merge kernel with different GU/DN thresholds, and
+// compares every output (win_off/win_tok/win_slot, plain lists, tile
+// lists) bit-for-bit against a host reference implementing the same
+// stable merge + split semantics.
+static uint32_t splitmix32(uint32_t x){
+    x += 0x9e3779b9u;
+    x = (x ^ (x >> 16)) * 0x85ebca6bu;
+    x = (x ^ (x >> 13)) * 0xc2b2ae35u;
+    return x ^ (x >> 16);
+}
+static long long test_merge_split_lists(){
+    struct Case { int S; std::vector<int> rows; int thr_gu, thr_dn; uint32_t seed; };
+    const Case cases[] = {
+        {8, {64, 64, 37, 64, 1, 64, 12, 64}, 16, 8,  101},
+        {3, {64, 5, 64},                     32, 16, 202},
+        {2, {64, 64},                        0,  64, 303},
+        {1, {17},                           16, 16, 404},
+    };
+    long long total_mism = 0;
+    for (auto& cs : cases) {
+        int S = cs.S;
+        std::vector<int> bases(S, 0);
+        for (int s = 1; s < S; ++s) bases[s] = bases[s - 1] + cs.rows[s - 1];
+        int W = bases[S - 1] + cs.rows[S - 1];
+        // per-slice assignments, grouped by expert (stable in (tok,k) order)
+        std::vector<std::vector<int>> slice_off(S), slice_tok(S), slice_slot(S);
+        struct Asg { int e, tok, slot; };
+        std::vector<std::vector<Asg>> per_slice(S);
+        for (int s = 0; s < S; ++s) {
+            for (int t = 0; t < cs.rows[s]; ++t) {
+                for (int k = 0; k < 8; ++k) {
+                    uint32_t h = splitmix32(cs.seed * 1000003u + (uint32_t)s * 10007u + (uint32_t)t * 101u + (uint32_t)k * 7u);
+                    int e = (int)(h % 256);
+                    if (h % 5 == 0) e = (s * 7 + t) % 4;          // hot experts 0..3
+                    if (h % 11 == 0) e = 200 + (t % 3);           // second hotspot
+                    int slot = 1 + (int)((k * 5 + s) % 7);       // nonzero slots 1..7
+                    per_slice[s].push_back({e, t, slot});
+                }
+            }
+            std::stable_sort(per_slice[s].begin(), per_slice[s].end(),
+                             [](const Asg& a, const Asg& b){ return a.e < b.e; });
+            slice_off[s].assign(257, 0);
+            for (auto& a : per_slice[s]) slice_off[s][a.e + 1]++;
+            for (int e = 0; e < 256; ++e) slice_off[s][e + 1] += slice_off[s][e];
+            slice_tok[s].assign(512, -1); slice_slot[s].assign(512, -1);
+            for (size_t i = 0; i < per_slice[s].size(); ++i) {
+                slice_tok[s][i] = per_slice[s][i].tok;
+                slice_slot[s][i] = per_slice[s][i].slot;
+            }
+        }
+        // CPU reference
+        std::vector<int> ref_cnt(256, 0);
+        for (int s = 0; s < S; ++s)
+            for (int e = 0; e < 256; ++e) ref_cnt[e] += slice_off[s][e + 1] - slice_off[s][e];
+        std::vector<int> ref_off(257, 0);
+        for (int e = 0; e < 256; ++e) ref_off[e + 1] = ref_off[e] + ref_cnt[e];
+        std::vector<int> ref_tok((size_t)W * 8, -1), ref_slot((size_t)W * 8, -1);
+        std::vector<int> ref_pa_gu, ref_pa_dn, ref_te_g, ref_ts_g, ref_tc_g, ref_te_d, ref_ts_d, ref_tc_d;
+        for (int e = 0; e < 256; ++e) {
+            int cnt = ref_cnt[e];
+            if (!cnt) continue;
+            int dst = ref_off[e];
+            for (int s = 0; s < S; ++s) {
+                int src = slice_off[s][e];
+                int c = slice_off[s][e + 1] - src;
+                for (int i = 0; i < c; ++i) {
+                    ref_tok[dst + i] = slice_tok[s][src + i] + bases[s];
+                    ref_slot[dst + i] = slice_slot[s][src + i];
+                }
+                dst += c;
+            }
+            if (cnt > cs.thr_gu) for (int o = 0; o < cnt; o += 64) { ref_te_g.push_back(e); ref_ts_g.push_back(ref_off[e] + o); ref_tc_g.push_back(std::min(64, cnt - o)); }
+            else ref_pa_gu.push_back(e);
+            if (cnt > cs.thr_dn) for (int o = 0; o < cnt; o += 64) { ref_te_d.push_back(e); ref_ts_d.push_back(ref_off[e] + o); ref_tc_d.push_back(std::min(64, cnt - o)); }
+            else ref_pa_dn.push_back(e);
+        }
+        // device run
+        std::vector<int> flat_off, flat_tok, flat_slot;
+        for (int s = 0; s < S; ++s) {
+            flat_off.insert(flat_off.end(), slice_off[s].begin(), slice_off[s].end());
+            flat_tok.insert(flat_tok.end(), slice_tok[s].begin(), slice_tok[s].end());
+            flat_slot.insert(flat_slot.end(), slice_slot[s].begin(), slice_slot[s].end());
+        }
+        int* d_soff = dev_copy<int>(flat_off);
+        int* d_stok = dev_copy<int>(flat_tok);
+        int* d_sslot = dev_copy<int>(flat_slot);
+        int* d_woff = dev_alloc<int>(257);
+        int* d_wtok = dev_alloc<int>((size_t)W * 8);
+        int* d_wslot = dev_alloc<int>((size_t)W * 8);
+        int* d_pag = dev_alloc<int>(256); int* d_npag = dev_alloc<int>(1);
+        int* d_pad = dev_alloc<int>(256); int* d_npad = dev_alloc<int>(1);
+        const int TCAP = 4096;
+        int* d_teg = dev_alloc<int>(TCAP); int* d_tsg = dev_alloc<int>(TCAP); int* d_tcg = dev_alloc<int>(TCAP); int* d_ntg = dev_alloc<int>(1);
+        int* d_ted = dev_alloc<int>(TCAP); int* d_tsd = dev_alloc<int>(TCAP); int* d_tcd = dev_alloc<int>(TCAP); int* d_ntd = dev_alloc<int>(1);
+        int b[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int s = 0; s < S; ++s) b[s] = bases[s];
+        k_moe_merge_split_lists<<<1, 256>>>(d_soff, d_stok, d_sslot, S,
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            cs.thr_gu, cs.thr_dn, d_woff, d_wtok, d_wslot,
+            d_pag, d_npag, d_teg, d_tsg, d_tcg, d_ntg,
+            d_pad, d_npad, d_ted, d_tsd, d_tcd, d_ntd);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaGetLastError());
+        std::vector<int> got_off(257), got_tok((size_t)W * 8), got_slot((size_t)W * 8);
+        std::vector<int> got_pag(256), got_pad(256), got_teg(TCAP), got_tsg(TCAP), got_tcg(TCAP), got_ted(TCAP), got_tsd(TCAP), got_tcd(TCAP);
+        int npag = -1, npad = -1, ntg = -1, ntd = -1;
+        CUDA_CHECK(cudaMemcpy(got_off.data(), d_woff, 257 * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_tok.data(), d_wtok, (size_t)W * 8 * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_slot.data(), d_wslot, (size_t)W * 8 * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_pag.data(), d_pag, 256 * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_pad.data(), d_pad, 256 * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&npag, d_npag, 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&npad, d_npad, 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&ntg, d_ntg, 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&ntd, d_ntd, 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_teg.data(), d_teg, TCAP * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_tsg.data(), d_tsg, TCAP * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_tcg.data(), d_tcg, TCAP * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_ted.data(), d_ted, TCAP * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_tsd.data(), d_tsd, TCAP * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_tcd.data(), d_tcd, TCAP * 4, cudaMemcpyDeviceToHost));
+        long long mism = 0;
+        auto cmp = [&](const char* name, const std::vector<int>& got, const std::vector<int>& ref, int n){
+            long long m = 0;
+            for (int i = 0; i < n; ++i) if (got[i] != ref[i]) ++m;
+            if (m) printf("  MERGE-TEST %s mismatches=%lld (case S=%d thr_gu=%d thr_dn=%d)\n", name, m, S, cs.thr_gu, cs.thr_dn);
+            return m;
+        };
+        mism += cmp("win_off", got_off, ref_off, 257);
+        mism += cmp("win_tok", got_tok, ref_tok, W * 8);
+        mism += cmp("win_slot", got_slot, ref_slot, W * 8);
+        if (npag != (int)ref_pa_gu.size()) { printf("  MERGE-TEST n_plain_gu got=%d ref=%zu\n", npag, ref_pa_gu.size()); mism += 1; }
+        else mism += cmp("plain_act_gu", got_pag, ref_pa_gu, npag);
+        if (npad != (int)ref_pa_dn.size()) { printf("  MERGE-TEST n_plain_dn got=%d ref=%zu\n", npad, ref_pa_dn.size()); mism += 1; }
+        else mism += cmp("plain_act_dn", got_pad, ref_pa_dn, npad);
+        if (ntg != (int)ref_te_g.size()) { printf("  MERGE-TEST n_tiles_g got=%d ref=%zu\n", ntg, ref_te_g.size()); mism += 1; }
+        else { mism += cmp("tile_exp_g", got_teg, ref_te_g, ntg); mism += cmp("tile_start_g", got_tsg, ref_ts_g, ntg); mism += cmp("tile_cnt_g", got_tcg, ref_tc_g, ntg); }
+        if (ntd != (int)ref_te_d.size()) { printf("  MERGE-TEST n_tiles_d got=%d ref=%zu\n", ntd, ref_te_d.size()); mism += 1; }
+        else { mism += cmp("tile_exp_d", got_ted, ref_te_d, ntd); mism += cmp("tile_start_d", got_tsd, ref_ts_d, ntd); mism += cmp("tile_cnt_d", got_tcd, ref_tc_d, ntd); }
+        printf("MERGE-TEST S=%d rows=[", S);
+        for (int s = 0; s < S; ++s) printf("%s%d", s ? "," : "", cs.rows[s]);
+        printf("] thr_gu=%d thr_dn=%d mismatches=%lld (W=%d assigns=%d)\n", cs.thr_gu, cs.thr_dn, mism, W, W * 8);
+        total_mism += mism;
+        CUDA_CHECK(cudaFree(d_soff)); CUDA_CHECK(cudaFree(d_stok)); CUDA_CHECK(cudaFree(d_sslot));
+        CUDA_CHECK(cudaFree(d_woff)); CUDA_CHECK(cudaFree(d_wtok)); CUDA_CHECK(cudaFree(d_wslot));
+        CUDA_CHECK(cudaFree(d_pag)); CUDA_CHECK(cudaFree(d_npag)); CUDA_CHECK(cudaFree(d_pad)); CUDA_CHECK(cudaFree(d_npad));
+        CUDA_CHECK(cudaFree(d_teg)); CUDA_CHECK(cudaFree(d_tsg)); CUDA_CHECK(cudaFree(d_tcg)); CUDA_CHECK(cudaFree(d_ntg));
+        CUDA_CHECK(cudaFree(d_ted)); CUDA_CHECK(cudaFree(d_tsd)); CUDA_CHECK(cudaFree(d_tcd)); CUDA_CHECK(cudaFree(d_ntd));
+    }
+    return total_mism;
 }
 
 int main(){
@@ -411,6 +572,9 @@ int main(){
 
     long long gate_fail = 0; // D-stage + production mismatches (must stay 0)
 
+    // Merge/split kernel unit test (multi-slice vs CPU reference).
+    gate_fail += test_merge_split_lists();
+
     for (int c : counts) {
         // routing lists for one expert with c assignments; sorted_tok[i]=i
         std::vector<int> exp_off(257, c), stok(c), sslot(c, 0);
@@ -437,6 +601,7 @@ int main(){
         float *d_glo=dev_alloc<float>(dump_n), *d_ghi=dev_alloc<float>(dump_n);
         float *d_ulo=dev_alloc<float>(dump_n), *d_uhi=dev_alloc<float>(dump_n);
         float *d_vbf=dev_alloc<float>(dump_n);
+        float *d_gsum=dev_alloc<float>(dump_n), *d_usum=dev_alloc<float>(dump_n);
 
         auto launch_plain_gu = [&](block_q8_1* out){
             k_moe_gu_silu_s8tc_stile<GGML_TYPE_IQ4_XS><<<288,256>>>(d_gu_ptrs,d_act,d_nact,d_off,d_tok,d_x,out,up_off);
@@ -451,7 +616,7 @@ int main(){
                 case 1: k_pf_gu_diag<GGML_TYPE_IQ4_XS,true,false><<<grid,256>>>(d_gu_ptrs,d_te,d_ts,d_tc,d_nt,d_tok,d_x,out,up_off); break;
                 case 2: k_pf_gu_diag<GGML_TYPE_IQ4_XS,false,true><<<grid,256>>>(d_gu_ptrs,d_te,d_ts,d_tc,d_nt,d_tok,d_x,out,up_off); break;
                 case 3:
-                    if (dump) k_pf_gu_diag<GGML_TYPE_IQ4_XS,true,true,true><<<grid,256>>>(d_gu_ptrs,d_te,d_ts,d_tc,d_nt,d_tok,d_x,out,up_off,d_glo,d_ghi,d_ulo,d_uhi,d_vbf);
+                    if (dump) k_pf_gu_diag<GGML_TYPE_IQ4_XS,true,true,true><<<grid,256>>>(d_gu_ptrs,d_te,d_ts,d_tc,d_nt,d_tok,d_x,out,up_off,d_glo,d_ghi,d_ulo,d_uhi,d_vbf,d_gsum,d_usum);
                     else      k_pf_gu_diag<GGML_TYPE_IQ4_XS,true,true><<<grid,256>>>(d_gu_ptrs,d_te,d_ts,d_tc,d_nt,d_tok,d_x,out,up_off);
                     break;
             }
@@ -476,13 +641,15 @@ int main(){
             CUDA_CHECK(cudaMemset(d_glo,0,dump_n*4)); CUDA_CHECK(cudaMemset(d_ghi,0,dump_n*4));
             CUDA_CHECK(cudaMemset(d_ulo,0,dump_n*4)); CUDA_CHECK(cudaMemset(d_uhi,0,dump_n*4));
             CUDA_CHECK(cudaMemset(d_vbf,0,dump_n*4));
+            CUDA_CHECK(cudaMemset(d_gsum,0,dump_n*4)); CUDA_CHECK(cudaMemset(d_usum,0,dump_n*4));
             float *o_glo=dev_alloc<float>(dump_n), *o_ghi=dev_alloc<float>(dump_n);
             float *o_ulo=dev_alloc<float>(dump_n), *o_uhi=dev_alloc<float>(dump_n);
             float *o_vbf=dev_alloc<float>(dump_n);
+            float *o_gsum=dev_alloc<float>(dump_n), *o_usum=dev_alloc<float>(dump_n);
             CUDA_CHECK(cudaMemset(d_inter_alt,0,inter_bytes));
             {
                 int blocks=(c*16+7)/8;
-                k_gu_oracle_iq4xs<<<blocks,256>>>(d_gu, d_x, d_inter_alt, up_off, c, o_glo,o_ghi,o_ulo,o_uhi,o_vbf);
+                k_gu_oracle_iq4xs<<<blocks,256>>>(d_gu, d_x, d_inter_alt, up_off, c, o_glo,o_ghi,o_ulo,o_uhi,o_vbf,o_gsum,o_usum);
             }
             long long oracle_mism = grab_alt();
             if (oracle_mism) { printf("  ORACLE!=PLAIN c=%d fill=%s bytes=%lld (test setup broken)\n", c, fl.name, oracle_mism); gate_fail += oracle_mism; }
@@ -494,7 +661,9 @@ int main(){
             CUDA_CHECK(cudaMemcpy(halt.data(), d_inter_alt, inter_bytes, cudaMemcpyDeviceToHost));
             d_mism = count_byte_mismatch(href, halt);
             std::vector<float> hglo(dump_n), hghi(dump_n), hulo(dump_n), huhi(dump_n), hvbf(dump_n);
+            std::vector<float> hgsum(dump_n), husum(dump_n);
             std::vector<float> oglo(dump_n), oghi(dump_n), oulo(dump_n), ouhi(dump_n), ovbf(dump_n);
+            std::vector<float> ogsum(dump_n), ousum(dump_n);
             CUDA_CHECK(cudaMemcpy(hglo.data(), d_glo, dump_n*4, cudaMemcpyDeviceToHost));
             CUDA_CHECK(cudaMemcpy(hghi.data(), d_ghi, dump_n*4, cudaMemcpyDeviceToHost));
             CUDA_CHECK(cudaMemcpy(hulo.data(), d_ulo, dump_n*4, cudaMemcpyDeviceToHost));
@@ -505,20 +674,21 @@ int main(){
             CUDA_CHECK(cudaMemcpy(oulo.data(), o_ulo, dump_n*4, cudaMemcpyDeviceToHost));
             CUDA_CHECK(cudaMemcpy(ouhi.data(), o_uhi, dump_n*4, cudaMemcpyDeviceToHost));
             CUDA_CHECK(cudaMemcpy(ovbf.data(), o_vbf, dump_n*4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(hgsum.data(), d_gsum, dump_n*4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(husum.data(), d_usum, dump_n*4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(ogsum.data(), o_gsum, dump_n*4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(ousum.data(), o_usum, dump_n*4, cudaMemcpyDeviceToHost));
             CUDA_CHECK(cudaFree(o_glo)); CUDA_CHECK(cudaFree(o_ghi));
             CUDA_CHECK(cudaFree(o_ulo)); CUDA_CHECK(cudaFree(o_uhi)); CUDA_CHECK(cudaFree(o_vbf));
+            CUDA_CHECK(cudaFree(o_gsum)); CUDA_CHECK(cudaFree(o_usum));
             long long halves_mism =
                 count_float_mismatch(hglo,oglo) + count_float_mismatch(hghi,oghi) +
                 count_float_mismatch(hulo,oulo) + count_float_mismatch(huhi,ouhi) +
                 count_float_mismatch(hvbf,ovbf);
-            // summed gate/up stage: recompute sums host-side in FP32 rn via __fadd_rn semantics
-            // (plain adds lo+hi in f32; host float add is IEEE rn) and compare vs oracle dumps.
-            long long sum_mism = 0;
-            for (size_t i=0;i<dump_n;++i){
-                float gs = hglo[i] + hghi[i], go = oglo[i] + oghi[i];
-                float us = hulo[i] + huhi[i], uo = oulo[i] + ouhi[i];
-                if (fbits(gs)!=fbits(go) || fbits(us)!=fbits(uo)) ++sum_mism;
-            }
+            // summed gate/up stage: captured device sums (pf values actually
+            // read from shared memory) vs oracle FP32 sums, bit-for-bit.
+            // Halves and BF16-product checks above stay separate.
+            long long sum_mism = count_float_mismatch(hgsum, ogsum) + count_float_mismatch(husum, ousum);
 
             long long var_mism[4];
             var_mism[3] = d_mism;
@@ -585,6 +755,7 @@ int main(){
         CUDA_CHECK(cudaFree(d_part_ref)); CUDA_CHECK(cudaFree(d_part_alt));
         CUDA_CHECK(cudaFree(d_glo)); CUDA_CHECK(cudaFree(d_ghi));
         CUDA_CHECK(cudaFree(d_ulo)); CUDA_CHECK(cudaFree(d_uhi)); CUDA_CHECK(cudaFree(d_vbf));
+        CUDA_CHECK(cudaFree(d_gsum)); CUDA_CHECK(cudaFree(d_usum));
     }
 
     CUDA_CHECK(cudaFree(d_gu)); CUDA_CHECK(cudaFree(d_dn));

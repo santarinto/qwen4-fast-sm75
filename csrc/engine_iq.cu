@@ -955,7 +955,7 @@ struct Qwen4IQEngine {
                 if (!value) return -1;
                 char* end = nullptr;
                 long n = std::strtol(value, &end, 10);
-                if (*end || n < lo || n > hi) {
+                if (end == value || *end || n < lo || n > hi) {
                     fprintf(stderr, "%s must be an integer from %ld through %ld.\n", what, lo, hi);
                     std::exit(1);
                 }
@@ -1590,8 +1590,100 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
 
+        allocate_merged_arena();
+
         reset_state();
         capture_graphs();
+    }
+
+    // Q4SM-43/45 merged-slice arena allocation (see block comment).
+    void allocate_merged_arena() {
+        // Q4SM-43/45 merged-slice arena (only when armed; window <= 8x64 rows).
+        // Called at the end of init(), after expert placement has finalized
+        // hybrid_offload and every mandatory buffer is allocated, so the
+        // skip check and free-VRAM fallback below are accurate. Skipped
+        // entirely when merged-slice cannot run (non-stile routed types
+        // or hybrid offload); VRAM fallback then drops 8 -> 4 -> off.
+        if (is_sm75 && merge_slices >= 2) {
+            merged_stile_ok = true;
+            for (int l = 0; l < NUM_LAYERS; ++l) {
+                if (!gtype_supports_moe_stile(layers[l].gu_type) ||
+                    !gtype_supports_moe_stile(layers[l].dn_type)) merged_stile_ok = false;
+            }
+            if (!merged_stile_ok || hybrid_offload) {
+                printf("sm_75 merged-slice arena skipped (stile_ok=%d hybrid_offload=%d)\n",
+                       (int)merged_stile_ok, (int)hybrid_offload);
+            } else {
+            auto mg_arena_bytes = [&](int slices) -> size_t {
+                const size_t W = (size_t)slices * 64;
+                size_t b = W * sizeof(int64_t)
+                    + 2 * W * HC_DIM * sizeof(__nv_bfloat16)
+                    + W * HIDDEN_SIZE * sizeof(__nv_bfloat16)
+                    + W * 64 * sizeof(block_q8_1) + W * 256 * sizeof(block_q8_1)
+                    + W * 8 * 16 * sizeof(block_q8_1)
+                    + W * 8 * HIDDEN_SIZE * sizeof(float)
+                    + W * 8 * sizeof(float) + W * sizeof(float) + W * 4 * sizeof(float)
+                    + (has_dflash ? W * 10240 * sizeof(__nv_bfloat16) : 0)
+                    + (size_t)slices * 257 * sizeof(int) + 2 * (size_t)slices * 512 * sizeof(int)
+                    + 257 * sizeof(int) + 2 * W * 8 * sizeof(int)
+                    + 2 * 256 * sizeof(int) + 2 * sizeof(int)
+                    + 6 * 4096 * sizeof(int) + 2 * sizeof(int);
+                return b;
+            };
+            {
+                size_t free_b = 0, total_b = 0;
+                CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+                const size_t margin = (size_t)256 << 20;
+                while (merge_slices > 4 && free_b < mg_arena_bytes(merge_slices) + margin) {
+                    printf("sm_75 merged-slice: free VRAM %zu MiB too tight for %d-slice arena (%zu MiB), falling back to 4 slices\n",
+                           free_b >> 20, merge_slices, mg_arena_bytes(merge_slices) >> 20);
+                    merge_slices = 4;
+                }
+                if (merge_slices == 4 && free_b < mg_arena_bytes(4) + margin) {
+                    printf("sm_75 merged-slice: free VRAM %zu MiB too tight for 4-slice arena (%zu MiB), disabling merged MoE\n",
+                           free_b >> 20, mg_arena_bytes(4) >> 20);
+                    merge_slices = 0;
+                }
+            }
+            if (merge_slices >= 2) {
+            const size_t W = (size_t)merge_slices * 64;
+            CUDA_CHECK(cudaMalloc(&d_mg_tok_ids, W * sizeof(int64_t)));
+            CUDA_CHECK(cudaMalloc(&d_mg_hyper,    W * HC_DIM * sizeof(__nv_bfloat16)));
+            CUDA_CHECK(cudaMalloc(&d_mg_normed,   W * HC_DIM * sizeof(__nv_bfloat16)));
+            CUDA_CHECK(cudaMalloc(&d_mg_sh_out,   W * HIDDEN_SIZE * sizeof(__nv_bfloat16)));
+            CUDA_CHECK(cudaMalloc(&d_mg_q8,       W * 64 * sizeof(block_q8_1)));
+            CUDA_CHECK(cudaMalloc(&d_mg_q8_8192,  W * 256 * sizeof(block_q8_1)));
+            CUDA_CHECK(cudaMalloc(&d_mg_inter,    W * 8 * 16 * sizeof(block_q8_1)));
+            CUDA_CHECK(cudaMalloc(&d_mg_part8,    W * 8 * HIDDEN_SIZE * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_mg_topkw,    W * 8 * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_mg_sh_gate,  W * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_mg_inj_w,    W * 4 * sizeof(float)));
+            if (has_dflash) CUDA_CHECK(cudaMalloc(&d_mg_taps, W * 10240 * sizeof(__nv_bfloat16)));
+            CUDA_CHECK(cudaMalloc(&d_mg_slice_off,  (size_t)merge_slices * 257 * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_mg_slice_tok,  (size_t)merge_slices * 512 * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_mg_slice_slot, (size_t)merge_slices * 512 * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_mg_win_off,  257 * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_mg_win_tok,  W * 8 * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_mg_win_slot, W * 8 * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_mg_plain_act_gu, 256 * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_mg_n_plain_gu,   sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_mg_plain_act_dn, 256 * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_mg_n_plain_dn,   sizeof(int)));
+            const size_t TILECAP = 4096;
+            CUDA_CHECK(cudaMalloc(&d_mg_tile_exp_g,   TILECAP * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_mg_tile_start_g, TILECAP * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_mg_tile_cnt_g,   TILECAP * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_mg_n_tiles_g,    sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_mg_tile_exp_d,   TILECAP * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_mg_tile_start_d, TILECAP * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_mg_tile_cnt_d,   TILECAP * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_mg_n_tiles_d,    sizeof(int)));
+            printf("sm_75 merged-slice MoE: windows of up to %d slices (W=%zu, arena %.1f MiB), pf GU thresh>%d, pf DN thresh>%d, stile_ok=%d\n",
+                   merge_slices, W, mg_arena_bytes(merge_slices) / 1048576.0,
+                   pf_gu_thresh, pf_dn_thresh, (int)merged_stile_ok);
+            }
+            } // else (merged-slice can run)
+        }
     }
 
     void allocate_states_and_scratch(bool enable_wy, bool use_phase_alias = false) {
@@ -1920,92 +2012,6 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMemcpyAsync(d_commit_path, lin_p, 8 * sizeof(int8_t), cudaMemcpyHostToDevice, stream));
         }
 
-        // Q4SM-43/45 merged-slice arena (only when armed; window <= 8x64 rows).
-        // Allocated at the END of this function, after every mandatory
-        // workspace buffer, so the free-VRAM check below reflects true
-        // remaining memory. Skipped entirely when merged-slice cannot run
-        // (non-stile routed types or hybrid offload); VRAM fallback then
-        // drops 8 -> 4 -> off if tight.
-        if (is_sm75 && merge_slices >= 2) {
-            merged_stile_ok = true;
-            for (int l = 0; l < NUM_LAYERS; ++l) {
-                if (!gtype_supports_moe_stile(layers[l].gu_type) ||
-                    !gtype_supports_moe_stile(layers[l].dn_type)) merged_stile_ok = false;
-            }
-            if (!merged_stile_ok || hybrid_offload) {
-                printf("sm_75 merged-slice arena skipped (stile_ok=%d hybrid_offload=%d)\n",
-                       (int)merged_stile_ok, (int)hybrid_offload);
-            } else {
-            auto mg_arena_bytes = [&](int slices) -> size_t {
-                const size_t W = (size_t)slices * 64;
-                size_t b = W * sizeof(int64_t)
-                    + 2 * W * HC_DIM * sizeof(__nv_bfloat16)
-                    + W * HIDDEN_SIZE * sizeof(__nv_bfloat16)
-                    + W * 64 * sizeof(block_q8_1) + W * 256 * sizeof(block_q8_1)
-                    + W * 8 * 16 * sizeof(block_q8_1)
-                    + W * 8 * HIDDEN_SIZE * sizeof(float)
-                    + W * 8 * sizeof(float) + W * sizeof(float) + W * 4 * sizeof(float)
-                    + (has_dflash ? W * 10240 * sizeof(__nv_bfloat16) : 0)
-                    + (size_t)slices * 257 * sizeof(int) + 2 * (size_t)slices * 512 * sizeof(int)
-                    + 257 * sizeof(int) + 2 * W * 8 * sizeof(int)
-                    + 2 * 256 * sizeof(int) + 2 * sizeof(int)
-                    + 6 * 4096 * sizeof(int) + 2 * sizeof(int);
-                return b;
-            };
-            {
-                size_t free_b = 0, total_b = 0;
-                CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-                const size_t margin = (size_t)256 << 20;
-                while (merge_slices > 4 && free_b < mg_arena_bytes(merge_slices) + margin) {
-                    printf("sm_75 merged-slice: free VRAM %zu MiB too tight for %d-slice arena (%zu MiB), falling back to 4 slices\n",
-                           free_b >> 20, merge_slices, mg_arena_bytes(merge_slices) >> 20);
-                    merge_slices = 4;
-                }
-                if (merge_slices == 4 && free_b < mg_arena_bytes(4) + margin) {
-                    printf("sm_75 merged-slice: free VRAM %zu MiB too tight for 4-slice arena (%zu MiB), disabling merged MoE\n",
-                           free_b >> 20, mg_arena_bytes(4) >> 20);
-                    merge_slices = 0;
-                }
-            }
-            if (merge_slices >= 2) {
-            const size_t W = (size_t)merge_slices * 64;
-            CUDA_CHECK(cudaMalloc(&d_mg_tok_ids, W * sizeof(int64_t)));
-            CUDA_CHECK(cudaMalloc(&d_mg_hyper,    W * HC_DIM * sizeof(__nv_bfloat16)));
-            CUDA_CHECK(cudaMalloc(&d_mg_normed,   W * HC_DIM * sizeof(__nv_bfloat16)));
-            CUDA_CHECK(cudaMalloc(&d_mg_sh_out,   W * HIDDEN_SIZE * sizeof(__nv_bfloat16)));
-            CUDA_CHECK(cudaMalloc(&d_mg_q8,       W * 64 * sizeof(block_q8_1)));
-            CUDA_CHECK(cudaMalloc(&d_mg_q8_8192,  W * 256 * sizeof(block_q8_1)));
-            CUDA_CHECK(cudaMalloc(&d_mg_inter,    W * 8 * 16 * sizeof(block_q8_1)));
-            CUDA_CHECK(cudaMalloc(&d_mg_part8,    W * 8 * HIDDEN_SIZE * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_mg_topkw,    W * 8 * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_mg_sh_gate,  W * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_mg_inj_w,    W * 4 * sizeof(float)));
-            if (has_dflash) CUDA_CHECK(cudaMalloc(&d_mg_taps, W * 10240 * sizeof(__nv_bfloat16)));
-            CUDA_CHECK(cudaMalloc(&d_mg_slice_off,  (size_t)merge_slices * 257 * sizeof(int)));
-            CUDA_CHECK(cudaMalloc(&d_mg_slice_tok,  (size_t)merge_slices * 512 * sizeof(int)));
-            CUDA_CHECK(cudaMalloc(&d_mg_slice_slot, (size_t)merge_slices * 512 * sizeof(int)));
-            CUDA_CHECK(cudaMalloc(&d_mg_win_off,  257 * sizeof(int)));
-            CUDA_CHECK(cudaMalloc(&d_mg_win_tok,  W * 8 * sizeof(int)));
-            CUDA_CHECK(cudaMalloc(&d_mg_win_slot, W * 8 * sizeof(int)));
-            CUDA_CHECK(cudaMalloc(&d_mg_plain_act_gu, 256 * sizeof(int)));
-            CUDA_CHECK(cudaMalloc(&d_mg_n_plain_gu,   sizeof(int)));
-            CUDA_CHECK(cudaMalloc(&d_mg_plain_act_dn, 256 * sizeof(int)));
-            CUDA_CHECK(cudaMalloc(&d_mg_n_plain_dn,   sizeof(int)));
-            const size_t TILECAP = 4096;
-            CUDA_CHECK(cudaMalloc(&d_mg_tile_exp_g,   TILECAP * sizeof(int)));
-            CUDA_CHECK(cudaMalloc(&d_mg_tile_start_g, TILECAP * sizeof(int)));
-            CUDA_CHECK(cudaMalloc(&d_mg_tile_cnt_g,   TILECAP * sizeof(int)));
-            CUDA_CHECK(cudaMalloc(&d_mg_n_tiles_g,    sizeof(int)));
-            CUDA_CHECK(cudaMalloc(&d_mg_tile_exp_d,   TILECAP * sizeof(int)));
-            CUDA_CHECK(cudaMalloc(&d_mg_tile_start_d, TILECAP * sizeof(int)));
-            CUDA_CHECK(cudaMalloc(&d_mg_tile_cnt_d,   TILECAP * sizeof(int)));
-            CUDA_CHECK(cudaMalloc(&d_mg_n_tiles_d,    sizeof(int)));
-            printf("sm_75 merged-slice MoE: windows of up to %d slices (W=%zu, arena %.1f MiB), pf GU thresh>%d, pf DN thresh>%d, stile_ok=%d\n",
-                   merge_slices, W, mg_arena_bytes(merge_slices) / 1048576.0,
-                   pf_gu_thresh, pf_dn_thresh, (int)merged_stile_ok);
-            }
-            } // else (merged-slice can run)
-        }
     }
 
     struct PoolGuard {
