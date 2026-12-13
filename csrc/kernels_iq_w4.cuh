@@ -5356,7 +5356,10 @@ __device__ __forceinline__ void stile_kbx_mma_2x8_smem(
     }
 }
 
-template<int GTYPE>
+// SSTRIDE: shared epilogue row stride in floats. 36 (Q4SM-46) removes the
+// 4-way bank conflicts of the [8][32] staging on the writer side (the
+// singleton-warp reader is conflict-free at either stride).
+template<int GTYPE, int SSTRIDE = 32>
 __global__ void __launch_bounds__(256, 3) k_moe_gu_silu_s8tc_stile(
     const uint8_t* const* __restrict__ exp_ptrs,
     const int* __restrict__ active_exps,
@@ -5377,8 +5380,8 @@ __global__ void __launch_bounds__(256, 3) k_moe_gu_silu_s8tc_stile(
     int wid_k  = wid >> 2; // 0: kbx 0..3, 1: kbx 4..7
 
     __shared__ int   s_tok[8];
-    __shared__ float s_g[2][8][32];
-    __shared__ float s_u[2][8][32];
+    __shared__ float s_g[2][8][SSTRIDE];
+    __shared__ float s_u[2][8][SSTRIDE];
 
     int t0 = 2 * gth + 0, t1 = 2 * gth + 1;
 
@@ -5413,7 +5416,7 @@ __global__ void __launch_bounds__(256, 3) k_moe_gu_silu_s8tc_stile(
                 stile_kbx_mma_1x8<GTYPE>(base, st0 + kbx, kbx, m, lane, gid, gth, t0, t1, xg, x0, x1, acc);
             }
 
-            float (*dst_sm)[32] = wid_gu ? s_u[wid_k] : s_g[wid_k];
+            float (*dst_sm)[SSTRIDE] = wid_gu ? s_u[wid_k] : s_g[wid_k];
             int lr0 = wid_r * 16 + gid, lr1 = lr0 + 8;
             if (t0 < m) { dst_sm[t0][lr0] = acc[0]; dst_sm[t0][lr1] = acc[2]; }
             if (t1 < m) { dst_sm[t1][lr0] = acc[1]; dst_sm[t1][lr1] = acc[3]; }
