@@ -63,8 +63,10 @@ struct Q4IQReader {
         for(auto& e:ents) map[std::string(e.name)]=e;
     }
     const Q4IQTensorEntry& entry(const std::string& n) const { auto it=map.find(n); if(it==map.end()){fprintf(stderr,"Missing %s\n",n.c_str()); std::exit(1);} return it->second; }
-    void read_tensor(const std::string& n, void* dst){
-        const auto& e=entry(n); fseeko(fp,(int64_t)e.offset,SEEK_SET);
+    void read_tensor(const std::string& n, void* dst, size_t capacity){
+        const auto& e=entry(n);
+        if(e.nbytes!=capacity){fprintf(stderr,"Tensor %s size mismatch: pack has %llu bytes, expected %zu\n",n.c_str(),(unsigned long long)e.nbytes,capacity); std::exit(1);}
+        fseeko(fp,(int64_t)e.offset,SEEK_SET);
         if(fread(dst,1,e.nbytes,fp)!=e.nbytes){fprintf(stderr,"Short read %s\n",n.c_str()); std::exit(1);}
     }
     void close(){ if(fp){fclose(fp); fp=nullptr;} }
@@ -83,13 +85,18 @@ static std::vector<SliceRec> read_trace(const std::string& path){
     uint64_t mg=0; if(fread(&mg,8,1,f)!=1||mg!=0x3152543234534D51ULL){fprintf(stderr,"Bad trace magic\n"); std::exit(1);}
     std::vector<SliceRec> out;
     for(;;){
-        int32_t hdr[7]; if(fread(hdr,4,7,f)!=7) break;
+        int32_t hdr[7];
+        size_t hdr_bytes = fread(hdr,1,sizeof(hdr),f);
+        if(hdr_bytes==0) break; // clean EOF only at a record boundary
+        if(hdr_bytes!=sizeof(hdr)){fprintf(stderr,"Trace truncated: partial record header (%zu of %zu bytes)\n",hdr_bytes,sizeof(hdr)); std::exit(1);}
         SliceRec r; r.layer=hdr[0]; r.pos=hdr[1]; r.B=hdr[2]; r.n_act=hdr[3]; r.has_q8=hdr[4]; r.gu_type=hdr[5]; r.dn_type=hdr[6];
-        int64_t offs[2]; if(fread(offs,8,2,f)!=2) break; r.up_off=offs[0]; r.dn_off=offs[1];
+        int64_t offs[2];
+        if(fread(offs,1,sizeof(offs),f)!=sizeof(offs)){fprintf(stderr,"Trace truncated: partial offset pair layer=%d pos=%d\n",r.layer,r.pos); std::exit(1);}
+        r.up_off=offs[0]; r.dn_off=offs[1];
+        if(r.B<=0||r.B>512||r.n_act<0||r.n_act>256){fprintf(stderr,"Trace record out of range: B=%d n_act=%d\n",r.B,r.n_act); std::exit(1);}
         r.exp_off.assign(257,0); r.act.assign(r.n_act>0?r.n_act:0,0);
         r.stok.assign((size_t)r.B*8,0); r.sslot.assign((size_t)r.B*8,0); r.tw.assign((size_t)r.B*8,0.0f);
         auto rd=[&](void* d,size_t n){ if(n&&fread(d,1,n,f)!=n){fprintf(stderr,"Trace truncated\n"); std::exit(1);} };
-        if(r.B<=0||r.B>512||r.n_act<0||r.n_act>256){fprintf(stderr,"Trace record out of range: B=%d n_act=%d\n",r.B,r.n_act); std::exit(1);}
         rd(r.exp_off.data(),257*4); rd(r.act.data(),(size_t)r.n_act*4);
         for(int e=0;e<256;++e) if(r.exp_off[e+1]<r.exp_off[e]){fprintf(stderr,"Trace exp_off non-monotonic layer=%d pos=%d\n",r.layer,r.pos); std::exit(1);}
         rd(r.stok.data(),(size_t)r.B*8*4); rd(r.sslot.data(),(size_t)r.B*8*4); rd(r.tw.data(),(size_t)r.B*8*4);
@@ -326,7 +333,8 @@ int main(int argc, char** argv){
         long long par_inter_bytes=0, par_inter_blocks=0, par_inter_total_blocks=0;
         long long par_part_mismatch=0, par_part_total=0;
         long long par_dnonly_mismatch=0;
-        double part_maxdiff=0;
+        long long par_merge_mismatch=0, par_merge_total=0;
+        double part_maxdiff=0, merge_maxdiff=0;
         int windows=0;
     };
     const int Ms[4] = {64,128,256,512};
@@ -360,13 +368,15 @@ int main(int argc, char** argv){
         std::sort(sl.begin(), sl.end(), [](const SliceRec* a, const SliceRec* b){return a->pos<b->pos;});
         if(sl.empty()){ printf("layer %d: no q8 slices, skip\n",L); continue; }
         int gu_type = sl[0]->gu_type, dn_type = sl[0]->dn_type;
-        int64_t meta[7]; mf.read_tensor("L"+std::to_string(L)+".moe.meta", meta);
+        int64_t meta[7]; mf.read_tensor("L"+std::to_string(L)+".moe.meta", meta, sizeof(meta));
         size_t up_off=(size_t)meta[4], dn_off=(size_t)meta[5], blob=(size_t)meta[6];
-        if((int)meta[0]!=gu_type || (int)meta[1]!=dn_type)
-            fprintf(stderr,"WARN layer %d meta types differ from trace\n",L);
+        if((int)meta[0]!=gu_type || (int)meta[1]!=dn_type){
+            fprintf(stderr,"ERROR layer %d quant types differ: pack gu=%lld dn=%lld, trace gu=%d dn=%d\n",L,(long long)meta[0],(long long)meta[1],gu_type,dn_type);
+            std::exit(1);
+        }
         // load experts for this layer
         std::vector<uint8_t> blobs((size_t)NUM_EXPERTS*blob);
-        mf.read_tensor("L"+std::to_string(L)+".moe.blobs", blobs.data());
+        mf.read_tensor("L"+std::to_string(L)+".moe.blobs", blobs.data(), (size_t)NUM_EXPERTS*blob);
         for(int e=0;e<NUM_EXPERTS;++e){
             uint8_t* ptr = blobs.data()+(size_t)e*blob;
             repack_moe_matrix_to_stile_host((uint32_t)gu_type, ptr, MOE_INTER, HIDDEN_SIZE);
@@ -408,7 +418,7 @@ int main(int argc, char** argv){
                         memcpy(tw.data()+(size_t)s*64*8, win[s]->tw.data(), (size_t)64*8*sizeof(float));
                     }
                     CUDA_CHECK(cudaMemcpy(d_xq8.get<void>(), xq.data(), xq.size(), cudaMemcpyHostToDevice));
-                    CUDA_CHECK(cudaMemcpy(d_tw.get<void>(), tw.data(), tw.size(), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_tw.get<void>(), tw.data(), tw.size()*sizeof(float), cudaMemcpyHostToDevice));
                 }
                 // per-slice plain lists (window-remapped tok) + raw lists for merge
                 {
@@ -531,8 +541,11 @@ int main(int argc, char** argv){
                     }
                     A.orig_plain_ms += median_ms(v_op);
                     A.orig_pf_ms += median_ms(v_opf) ;
-                    A.merged_plain_ms += median_ms(v_mp) + merge_ms;
-                    A.merged_pf_ms += median_ms(v_mpf) + merge_ms + tile_ms;
+                    // S==1 (M=64): merged list is the slice list itself; charging merge_ms
+                    // would double-count a step the orig path never pays.
+                    double merge_charge = (S==1) ? 0.0 : merge_ms;
+                    A.merged_plain_ms += median_ms(v_mp) + merge_charge;
+                    A.merged_pf_ms += median_ms(v_mpf) + merge_charge + tile_ms;
                     A.merge_ms += merge_ms; A.tile_ms += tile_ms;
                     if(S>0) A.orig_pf_ms += tile_slice_ms; // pf orig needs tile lists too
                 }
@@ -562,6 +575,22 @@ int main(int argc, char** argv){
                     plain_gu_merged(); plain_dn_merged(); CUDA_CHECK(cudaStreamSynchronize(stream));
                     CUDA_CHECK(cudaMemcpy(hi.data(), d_inter.get<void>(), inter_bytes, cudaMemcpyDeviceToHost));
                     CUDA_CHECK(cudaMemcpy(hp.data(), d_part.get<void>(), part_n*sizeof(float), cudaMemcpyDeviceToHost));
+                    // merge-kernel validation: plain over original slices must reproduce
+                    // merged-plain part8 token/slot-for-token/slot bit-for-bit.
+                    {
+                        std::vector<float> hp_orig(part_n);
+                        CUDA_CHECK(cudaMemset(d_part.get<void>(),0,part_n*sizeof(float)));
+                        plain_orig(); CUDA_CHECK(cudaStreamSynchronize(stream));
+                        CUDA_CHECK(cudaMemcpy(hp_orig.data(), d_part.get<void>(), part_n*sizeof(float), cudaMemcpyDeviceToHost));
+                        long long mm=0; double mmx=0;
+                        for(size_t i=0;i<part_n;++i){
+                            uint32_t a,b; memcpy(&a,&hp[i],4); memcpy(&b,&hp_orig[i],4);
+                            if(a!=b){ ++mm; mmx=std::max(mmx,(double)std::fabs(hp[i]-hp_orig[i])); }
+                        }
+                        A.par_merge_mismatch += mm; A.par_merge_total += (long long)part_n;
+                        A.merge_maxdiff = std::max(A.merge_maxdiff, mmx);
+                        if(mm>0) fprintf(stderr,"WARN layer %d M=%d plain_orig vs merged_plain part mismatches=%lld maxdiff=%.3g\n",L,M,mm,mmx);
+                    }
                     CUDA_CHECK(cudaMemset(d_part.get<void>(),0,part_n*sizeof(float)));
                     pf_gu_merged(); pf_dn_merged(); CUDA_CHECK(cudaStreamSynchronize(stream));
                     CUDA_CHECK(cudaMemcpy(hi2.data(), d_inter2.get<void>(), inter_bytes, cudaMemcpyDeviceToHost));
@@ -640,8 +669,8 @@ int main(int argc, char** argv){
         printf("M=%d windows=%d tok=%.0f orig_plain=%.1fns/tok orig_pf=%.1f merged_plain=%.1f merged_pf=%.1f | ratios mp/op=%.3f mpf/op=%.3f opf/op=%.3f | T8 o=%lld m=%lld useful o=%.3f m=%.3f | merge=%.3fus tile=%.3fus\n",
             M,A.windows,A.tok,op,opf,mp,mpf, (mp>0?op/mp:0),(mpf>0?op/mpf:0),(opf>0?op/opf:0),
             A.t8_orig,A.t8_merged,useful_o,useful_m, A.windows?1000*A.merge_ms/A.windows:0, A.windows?1000*A.tile_ms/A.windows:0);
-        printf("  parity(first window/layer): inter_blocks_mismatch=%lld/%lld bytes=%lld part_mismatch=%lld/%lld maxdiff=%.3g dnonly_mismatch=%lld\n",
-            A.par_inter_blocks,A.par_inter_total_blocks,A.par_inter_bytes,A.par_part_mismatch,A.par_part_total,A.part_maxdiff,A.par_dnonly_mismatch);
+        printf("  parity(first window/layer): inter_blocks_mismatch=%lld/%lld bytes=%lld part_mismatch=%lld/%lld maxdiff=%.3g dnonly_mismatch=%lld merge_mismatch=%lld/%lld merge_maxdiff=%.3g\n",
+            A.par_inter_blocks,A.par_inter_total_blocks,A.par_inter_bytes,A.par_part_mismatch,A.par_part_total,A.part_maxdiff,A.par_dnonly_mismatch,A.par_merge_mismatch,A.par_merge_total,A.merge_maxdiff);
         if(!first) js<<",\n"; first=false;
         js<<"    {\"M\": "<<M<<", \"windows\": "<<A.windows<<", \"tokens\": "<<(long long)A.tok
           <<", \"orig_plain_ns_per_tok\": "<<op<<", \"orig_pf_ns_per_tok\": "<<opf
@@ -659,7 +688,10 @@ int main(int argc, char** argv){
           <<", \"parity_part_mismatch\": "<<A.par_part_mismatch
           <<", \"parity_part_total\": "<<A.par_part_total
           <<", \"parity_part_maxdiff\": "<<A.part_maxdiff
-          <<", \"parity_dnonly_mismatch\": "<<A.par_dnonly_mismatch<<"}";
+          <<", \"parity_dnonly_mismatch\": "<<A.par_dnonly_mismatch
+          <<", \"parity_merge_mismatch\": "<<A.par_merge_mismatch
+          <<", \"parity_merge_total\": "<<A.par_merge_total
+          <<", \"parity_merge_maxdiff\": "<<A.merge_maxdiff<<"}";
     }
     js<<"\n  ],\n  \"carveout\": [\n";
     first=true;
