@@ -56,6 +56,13 @@ int main(int argc, char** argv) {
         else if (std::string(argv[i]).rfind("--type=", 0) == 0) only = argv[i] + 7;
         else { std::fprintf(stderr, "usage: ple_bench [--type all|iq4_nl|q8_0|bf16|f16]\n"); return 2; }
     }
+    // Reject unknown types before any CUDA allocation (review #9): an
+    // unrecognized --type must error, not silently skip every case.
+    if (!only.empty() && only != "all" && only != "iq4_nl" && only != "q8_0" &&
+        only != "bf16" && only != "f16") {
+        std::fprintf(stderr, "usage: ple_bench [--type all|iq4_nl|q8_0|bf16|f16]\n");
+        return 2;
+    }
     int64_t offs[16], vsz[16];
     fixture_dict(offs, vsz);
     const int64_t prev[2] = {PLE_EOS_ID, PLE_EOS_ID};
