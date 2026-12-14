@@ -7,7 +7,9 @@
 # reference=0 windows and candidates>0 (also for the dump runs), so a PASS
 # cannot silently come from both sides taking -- or both skipping -- the
 # merged path. Logits are dumped through the same prefill() (merged-window
-# grouping included), never through a private forward loop.
+# grouping included), never through a private forward loop. Dump prompts
+# span 255..513 so FULL merge windows (512 rows = 8x64) are compared, not
+# only tiny slices (P1-2).
 set -euo pipefail
 engine=${1:?Usage: verify_sm75_s3_prefill.sh ENGINE MODEL PLE_GGUF}
 scratch=$(mktemp -d)
@@ -23,7 +25,9 @@ root = Path(sys.argv[1])
 lines = [','.join(str(198 + (31*i + n) % 8192) for i in range(n)) + '\n'
          for n in (1, 7, 8, 16, 63, 64, 65, 129, 2050, 2051, 2052, 2116)]
 (root / 'ids').write_text(''.join(lines))
-(root / 'short_ids').write_text(''.join(lines[:8]))
+dump_lengths = (1, 7, 8, 16, 63, 64, 65, 129, 255, 256, 257, 511, 512, 513)
+dump_lines = [','.join(str(198 + (31*i + n) % 8192) for i in range(n)) + '\n' for n in dump_lengths]
+(root / 'dump_ids').write_text(''.join(dump_lines))
 (root / 'memcheck_ids').write_text(''.join(lines[:8] + lines[-1:]))
 PY
 
@@ -43,7 +47,7 @@ run_case() {
     fi
     echo "$name: merged windows=$wins"
     Q4SM_PF_CHUNK=$chunk Q4SM_MOE_MERGE=$merge "$engine" "${args[@]}" \
-        --ids-file "$scratch/short_ids" --dump-logits "$scratch/logits.$name" >"$scratch/dump.$name" 2>&1
+        --ids-file "$scratch/dump_ids" --dump-logits "$scratch/logits.$name" >"$scratch/dump.$name" 2>&1
     wins=$(merged_windows "$scratch/dump.$name")
     if [[ $name == ref ]]; then
         [[ $wins == 0 ]] || { echo "reference dump unexpectedly merged (windows=$wins)" >&2; exit 1; }
@@ -67,7 +71,7 @@ def prompt_lengths(name):
     return [row.count(',') + 1 for row in (root / name).read_text().splitlines()]
 
 lengths = prompt_lengths('ids')
-short_lengths = prompt_lengths('short_ids')
+short_lengths = prompt_lengths('dump_ids')
 cases = ('ref', 'cand4', 'cand8')
 runs, rates, logits = {}, {}, {}
 for case in cases:
