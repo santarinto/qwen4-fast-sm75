@@ -177,19 +177,26 @@ for case in cases:
     check_merge_events(root / f'run.{case}', lengths, case, 'run')
     check_merge_events(root / f'dump.{case}', short_lengths, case, 'dump')
 print('prompt_tokens,ref_serial_tok_s,cand4_tok_s,cand8_tok_s')
-pos = 0
 for i, n in enumerate(lengths):
     for cand in ('cand4', 'cand8'):
         if runs['ref'][i] != runs[cand][i]:
             sys.exit(f'Greedy token mismatch at prompt length {n} ({cand} vs ref)')
-    if i < len(short_lengths):
-        for cand in ('cand4', 'cand8'):
-            for j in range(pos, pos+n):
-                a, b = logits['ref'][j], logits[cand][j]
-                if not np.isfinite(a).all() or not np.array_equal(a, b):
-                    sys.exit(f'Logits mismatch or nonfinite value at prompt length {n}, row {j-pos} ({cand} vs ref)')
-        pos += n
     print(f"{n},{rates['ref'][i]},{rates['cand4'][i]},{rates['cand8'][i]}")
+# Logits rows are laid out by DUMP prompt lengths, independent of the
+# generation list above. Index them with their own running offset and
+# assert exact exhaustion (regression: reusing generation lengths here
+# walked off the end of the dump at prompt 2051 under perfect parity).
+dump_total = int(logits['ref'].shape[0])
+pos = 0
+for n in short_lengths:
+    for cand in ('cand4', 'cand8'):
+        for j in range(pos, pos+n):
+            a, b = logits['ref'][j], logits[cand][j]
+            if not np.isfinite(a).all() or not np.array_equal(a, b):
+                sys.exit(f'Logits mismatch or nonfinite value at dump prompt length {n}, row {j-pos} ({cand} vs ref)')
+    pos += n
+if pos != dump_total:
+    sys.exit(f'Logits dump row count mismatch: walked {pos} of {dump_total} rows')
 PY
 Q4SM_PF_CHUNK=64 Q4SM_MOE_MERGE=8 compute-sanitizer --tool memcheck --padding 32 --error-exitcode 3 --log-file "$scratch/memcheck" \
     "$engine" "${args[@]}" --ids-file "$scratch/memcheck_ids" >"$scratch/checked"
