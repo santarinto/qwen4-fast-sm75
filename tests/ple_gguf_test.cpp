@@ -5,6 +5,7 @@
 // Build: g++ -std=c++17 -O2 -Wall -Wextra -Werror tests/ple_gguf_test.cpp -o /tmp/ple_test && /tmp/ple_test
 
 #include "../csrc/ple_gguf.hpp"
+#include "../csrc/input_validation.hpp"
 #include "ple_reference.hpp"
 
 #include <cstdio>
@@ -509,6 +510,46 @@ static void test_dictionary_validation() {
     CHECK(!validate_ple_hash_arrays(nullptr, offs, vsz, kFixtureRows, err));
 }
 
+// ------------------------------------------------- input validation (P0)
+static void test_input_validation() {
+    std::vector<int64_t> v;
+    std::string err;
+    // Strict CSV parsing.
+    CHECK(parse_i64_csv_strict("198,9707,248319", v, err));
+    CHECK(v.size() == 3 && v[0] == 198 && v[1] == 9707 && v[2] == 248319);
+    CHECK(parse_i64_csv_strict("", v, err) && v.empty());
+    CHECK(parse_i64_csv_strict("1,,2,", v, err) && v.size() == 2 && v[1] == 2);
+    CHECK(parse_i64_csv_strict(" 12 , -5 ", v, err) && v.size() == 2 && v[1] == -5);
+    CHECK(!parse_i64_csv_strict("12x", v, err));
+    CHECK(!parse_i64_csv_strict("abc", v, err));
+    CHECK(!parse_i64_csv_strict("1,9999999999999999999999", v, err));
+    CHECK(!parse_i64_csv_strict("1.5", v, err));
+    // Prompt validation: empty, ID range edges, length vs max_seq.
+    const int64_t kVocab = VOCAB_SIZE, kMaxSeq = 4096;
+    CHECK(!validate_prompt_ids({}, kMaxSeq, kVocab, err));
+    CHECK(validate_prompt_ids({0}, kMaxSeq, kVocab, err));
+    CHECK(validate_prompt_ids({kVocab - 1}, kMaxSeq, kVocab, err));
+    CHECK(!validate_prompt_ids({kVocab}, kMaxSeq, kVocab, err));
+    CHECK(!validate_prompt_ids({-1}, kMaxSeq, kVocab, err));
+    CHECK(!validate_prompt_ids({198, -248044}, kMaxSeq, kVocab, err));
+    CHECK(validate_prompt_ids(std::vector<int64_t>(4096, 198), kMaxSeq, kVocab, err));
+    CHECK(!validate_prompt_ids(std::vector<int64_t>(4097, 198), kMaxSeq, kVocab, err));
+    CHECK(!validate_prompt_ids({198}, 0, kVocab, err));
+    // max_new validation.
+    CHECK(!validate_max_new(0, err));
+    CHECK(!validate_max_new(-3, err));
+    CHECK(validate_max_new(1, err));
+    CHECK(validate_max_new(256, err));
+    // CLI int parsing.
+    int iv = 0;
+    CHECK(parse_cli_int("42", iv, err) && iv == 42);
+    CHECK(parse_cli_int("-3", iv, err) && iv == -3);
+    CHECK(!parse_cli_int("4x", iv, err));
+    CHECK(!parse_cli_int("", iv, err));
+    CHECK(!parse_cli_int("9999999999999999999", iv, err));
+    CHECK(!parse_cli_int("2147483648", iv, err));
+}
+
 int main() {
     test_hash_vectors();
     test_fixture_hashes();
@@ -516,6 +557,7 @@ int main() {
     test_validator_positives();
     test_validator_negatives();
     test_dictionary_validation();
+    test_input_validation();
     std::fprintf(stderr, "ple_gguf_test: %d checks, %d failures\n", g_checks, g_failures);
     if (g_failures == 0) std::printf("ple_gguf_test: PASS (%d checks)\n", g_checks);
     return g_failures == 0 ? 0 : 1;

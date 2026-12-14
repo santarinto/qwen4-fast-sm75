@@ -40,6 +40,7 @@
 
 #include "model_format_iq.hpp"
 #include "ple_gguf.hpp"
+#include "input_validation.hpp"
 #include "kernels_iq_sm86.cuh"
 #include "cpu_moe_iq.hpp"
 #include "sampling.cuh"
@@ -3411,18 +3412,31 @@ struct Qwen4IQEngine {
         // Match serial attention selection at the dense-to-sparse transition.
         int remaining = total - first;
         if (is_sm75 && first < 2051) remaining = std::min(remaining, 2051 - first);
+        // Defense in depth (Q4SM-41 P0): never slice past max_seq even if a
+        // caller hands an over-long prompt (validated prompts never do).
+        remaining = std::min(remaining, std::max(0, max_seq - first));
         return std::min(cap, remaining);
     }
 
     int64_t prefill(const std::vector<int64_t>& ids, std::mt19937_64* rng = nullptr) {
         reset_state();
         int N = (int)ids.size();
+        if (N <= 0) {
+            // No stale d_out_ids read for an empty prompt (prompts are
+            // validated upstream; EOS is the documented start fallback).
+            return PLE_EOS_ID;
+        }
         if (hybrid_offload) {
             memset(h_pf_prompt_hits, 0, sizeof(h_pf_prompt_hits));
         }
         int df_win_start = std::max(0, N - DF_SLIDING_WIN);
         for (int p = 0, B; p < N; p += B) {
             B = prefill_rows(p, N, pf_chunk);
+            if (B <= 0) {
+                std::fprintf(stderr, "ERROR: prefill_rows returned %d at p=%d (N=%d max_seq=%d)\n",
+                             B, p, N, max_seq);
+                std::exit(1);
+            }
             PoolGuard _pg_tail(cpu_pool, hybrid_offload && B <= 8);
             bool is_last = (p + B == N);
             bool sparse  = (p + B > 2051);
@@ -3433,6 +3447,7 @@ struct Qwen4IQEngine {
                 int rows_h[8]; int ns = 0; int tmp = p;
                 while (ns < merge_slices && tmp < N) {
                     int r = prefill_rows(tmp, N, pf_chunk);
+                    if (r <= 0) break;
                     rows_h[ns++] = r;
                     tmp += r;
                     if (r < pf_chunk || tmp == 2051) break;
@@ -3492,6 +3507,10 @@ struct Qwen4IQEngine {
     ) {
         const bool use_sampling = (enable_sampling && sample_cfg.temp > 0.0f);
         std::mt19937_64 rng(sample_cfg.seed);
+        pf_sec = 0.0;
+        dec_sec = 1e-9;
+        // max_new < 1 emits nothing (prompts validated upstream; defense here).
+        if (max_new < 1 || prompt_ids.empty()) return {};
         double t0 = now_sec();
         int64_t tok = prefill(prompt_ids, &rng);
         pf_sec = now_sec() - t0;
@@ -3588,6 +3607,11 @@ struct Qwen4IQEngine {
     ) {
         const bool use_sampling = (enable_sampling && sample_cfg.temp > 0.0f);
         std::mt19937_64 rng(sample_cfg.seed);
+        pf_sec = 0.0;
+        dec_sec = 1e-9;
+        avg_accept = 1.0;
+        // max_new < 1 emits nothing (prompts validated upstream; defense here).
+        if (max_new < 1 || prompt_ids.empty()) return {};
         double t0 = now_sec();
         int64_t anchor = prefill(prompt_ids, &rng);
         pf_sec = now_sec() - t0;
@@ -4055,10 +4079,10 @@ void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts
 // ============================================================================
 static std::vector<int64_t> parse_i64_csv(const std::string& s) {
     std::vector<int64_t> v;
-    std::stringstream ss(s);
-    std::string item;
-    while (std::getline(ss, item, ',')) {
-        if (!item.empty()) v.push_back(std::stoll(item));
+    std::string err;
+    if (!parse_i64_csv_strict(s, v, err)) {
+        std::fprintf(stderr, "ERROR: invalid integer list '%s': %s\n", s.c_str(), err.c_str());
+        std::exit(1);
     }
     return v;
 }
@@ -4091,18 +4115,28 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : ""; };
+        auto cli_int = [&](const char* flag) -> int {
+            const std::string s = next();
+            int v = 0;
+            std::string err;
+            if (!parse_cli_int(s, v, err)) {
+                std::fprintf(stderr, "ERROR: %s: %s\n", flag, err.c_str());
+                std::exit(1);
+            }
+            return v;
+        };
         if      (a == "--model")           model_path   = next();
         else if (a == "--ple-gguf")        ple_path     = next();
         else if (a == "--dflash")          dflash_path  = next();
-        else if (a == "--df-vocab")        df_vocab     = std::stoi(next());
+        else if (a == "--df-vocab")        df_vocab     = cli_int("--df-vocab");
         else if (a == "--df-conf")         df_conf      = std::stof(next());
         else if (a == "--no-tree")         use_tree     = false;
         else if (a == "--tree-temp")       tree_temp    = std::stof(next());
         else if (a == "--tree-temp-sample") tree_temp_sample = std::stof(next());
         else if (a == "--tree-decay")      tree_decay   = std::stof(next());
-        else if (a == "--tree-max-width")  tree_max_width = std::stoi(next());
+        else if (a == "--tree-max-width")  tree_max_width = cli_int("--tree-max-width");
         else if (a == "--tree-stop-p")     tree_stop_p  = std::stof(next());
-        else if (a == "--suffix-n")        suffix_ngram = std::stoi(next());
+        else if (a == "--suffix-n")        suffix_ngram = cli_int("--suffix-n");
         else if (a == "--cvec")            cvec_path    = next();
         else if (a == "--cvec-scale")      cvec_scale   = std::stof(next());
         else if (a == "--expert-profile")  exp_prof     = next();
@@ -4115,7 +4149,7 @@ int main(int argc, char** argv) {
         else if (a == "--allow-sampling")  allow_sampling = true;
         else if (a == "--temp")            { sample_cfg.temp = std::stof(next()); if (sample_cfg.temp > 0.0f) allow_sampling = true; }
         else if (a == "--top-p")           sample_cfg.top_p = std::stof(next());
-        else if (a == "--top-k")           sample_cfg.top_k = std::stoi(next());
+        else if (a == "--top-k")           sample_cfg.top_k = cli_int("--top-k");
         else if (a == "--seed")            sample_cfg.seed  = (uint64_t)std::stoull(next());
         else if (a == "--mode")            mode         = next();
         else if (a == "--ids")             ids_str      = next();
@@ -4123,16 +4157,28 @@ int main(int argc, char** argv) {
         else if (a == "--ids-file" || a == "--prompts-file") ids_file = next();
         else if (a == "--quiet")           { /* accepted for eval_accuracy.py compatibility */ }
         else if (a == "--stop-ids")        stop_str     = next();
-        else if (a == "--max-seq")         max_seq      = std::stoi(next());
-        else if (a == "--max-new")         max_new      = std::stoi(next());
-        else if (a == "--vram-reserve-mb") vram_res     = std::stoi(next());
-        else if (a == "--force-vram-mb")   force_vram   = std::stoi(next());
+        else if (a == "--max-seq")         max_seq      = cli_int("--max-seq");
+        else if (a == "--max-new")         max_new      = cli_int("--max-new");
+        else if (a == "--vram-reserve-mb") vram_res     = cli_int("--vram-reserve-mb");
+        else if (a == "--force-vram-mb")   force_vram   = cli_int("--force-vram-mb");
         else if (a == "--kv") {
             std::string km = next();
             if      (km == "bf16") kv_mode = 0;
             else if (km == "int8") kv_mode = 1;
             else if (km == "int4") kv_mode = 2;
             else                   kv_mode = -1;
+        }
+    }
+
+    {
+        std::string verr;
+        if (max_seq < 1) {
+            std::fprintf(stderr, "ERROR: --max-seq must be >= 1, got %d\n", max_seq);
+            return 1;
+        }
+        if (!validate_max_new(max_new, verr)) {
+            std::fprintf(stderr, "ERROR: --max-new: %s\n", verr.c_str());
+            return 1;
         }
     }
 
@@ -4185,6 +4231,13 @@ int main(int argc, char** argv) {
             }
         } else {
             kprompts.push_back(parse_i64_csv(ids_str));
+        }
+        for (size_t pi = 0; pi < kprompts.size(); ++pi) {
+            std::string verr;
+            if (!validate_prompt_ids(kprompts[pi], max_seq, VOCAB_SIZE, verr)) {
+                std::fprintf(stderr, "ERROR: dump prompt %zu: %s\n", pi, verr.c_str());
+                return 1;
+            }
         }
         eng.dump_logits(kprompts, dump_logits);
         return 0;
@@ -4247,11 +4300,15 @@ int main(int argc, char** argv) {
                 fflush(stdout);
                 continue;
             }
-            auto req_prompt = parse_i64_csv(req_ids_str);
-            if (req_prompt.empty()) {
-                printf("ERR empty_prompt\n");
-                fflush(stdout);
-                continue;
+            std::vector<int64_t> req_prompt;
+            {
+                std::string perr;
+                if (!parse_i64_csv_strict(req_ids_str, req_prompt, perr) ||
+                    !validate_prompt_ids(req_prompt, eng.max_seq, VOCAB_SIZE, perr)) {
+                    printf("ERR bad_prompt %s\n", perr.c_str());
+                    fflush(stdout);
+                    continue;
+                }
             }
             int avail = eng.max_seq - (int)req_prompt.size() - 16;
             if (avail < 1) {
@@ -4261,7 +4318,15 @@ int main(int argc, char** argv) {
             }
             if (req_max_new < 1) req_max_new = 1;
             if (req_max_new > avail) req_max_new = avail;
-            auto req_stops = (req_stops_str == "-") ? stop_ids : parse_i64_csv(req_stops_str);
+            std::vector<int64_t> req_stops = stop_ids;
+            if (req_stops_str != "-") {
+                std::string perr;
+                if (!parse_i64_csv_strict(req_stops_str, req_stops, perr)) {
+                    printf("ERR bad_stop_ids %s\n", perr.c_str());
+                    fflush(stdout);
+                    continue;
+                }
+            }
             double pf_s = 1e-9, dec_s = 1e-9, avg_acc = 1.0;
             std::vector<int64_t> out;
             if (req_mode == "nospec" || !eng.has_dflash) {
@@ -4294,6 +4359,14 @@ int main(int argc, char** argv) {
         }
     } else {
         prompts.push_back(parse_i64_csv(ids_str));
+    }
+
+    for (size_t pi = 0; pi < prompts.size(); ++pi) {
+        std::string verr;
+        if (!validate_prompt_ids(prompts[pi], max_seq, VOCAB_SIZE, verr)) {
+            std::fprintf(stderr, "ERROR: prompt %zu: %s\n", pi, verr.c_str());
+            return 1;
+        }
     }
 
     for (size_t pi = 0; pi < prompts.size(); ++pi) {
