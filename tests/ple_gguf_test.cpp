@@ -460,8 +460,16 @@ static void test_validator_negatives() {
       h.finish(32, 0); expect_reject("unknown array elem", h.b, h.b.size(), 64); }
     // Truncation by one byte (logical), trailing byte, offset abuse.
     { Builder h = simple(GGML_TYPE_Q8_0, 64); h.finish(32, 64 * 136);
-      expect_reject("truncated by 1", h.b, h.b.size() - 1, 64);
-      expect_reject("trailing byte", h.b, h.b.size() + 1, 64); }
+      expect_reject("truncated by 1", h.b, h.b.size() - 1, 64); }
+    // Final alignment padding (standard GGUF writers): <alignment zero
+    // bytes accepted, >= alignment rejected, nonzero byte rejected.
+    { Builder hp = simple(GGML_TYPE_Q8_0, 64); hp.finish(32, 64 * 136, 16);
+      PleDesc d; std::string err;
+      CHECK(parse_buf(hp.b, hp.b.size(), d, err, 64)); }
+    { Builder hp = simple(GGML_TYPE_Q8_0, 64); hp.finish(32, 64 * 136, 32);
+      expect_reject("trailing >= alignment", hp.b, hp.b.size(), 64); }
+    { Builder hp = simple(GGML_TYPE_Q8_0, 64); hp.finish(32, 64 * 136, 1); hp.b.back() = 0xFF;
+      expect_reject("nonzero final padding", hp.b, hp.b.size(), 64); }
     { Builder h = simple(GGML_TYPE_BF16, 8, 1ULL << 40); h.finish(64, 0);
       expect_reject("offset beyond file", h.b, h.b.size(), 8); }
     { Builder h = simple(GGML_TYPE_BF16, 8, 8); h.finish(32, 8 + 8 * 256);
