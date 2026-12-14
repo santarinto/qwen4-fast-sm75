@@ -252,7 +252,12 @@ static inline uint64_t cgroup_mem_remaining_bytes() {
         bool is_max = false;
         if (!read_dec(dir + "/memory.max", limit, is_max) || is_max) continue;
         bool dummy_max = false;
-        if (!read_dec(dir + "/memory.current", current, dummy_max)) current = 0;
+        if (!read_dec(dir + "/memory.current", current, dummy_max)) {
+            // Unknown charge: treat the budget as exhausted (conservative)
+            // instead of optimistically assuming current == 0, which
+            // would wave through allocations the cgroup cannot satisfy.
+            return 0;
+        }
         // Reclaimable file cache is charged in current but the kernel drops
         // it under pressure before OOM (the cached component MemAvailable
         // already accounts for). Count only inactive_file as reclaimable --
