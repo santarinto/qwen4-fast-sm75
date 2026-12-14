@@ -3116,6 +3116,8 @@ struct Qwen4IQEngine {
     // Defined right below in global scope (tiny 20-line kernel)
     void launch_output_hc_and_lmhead(const __nv_bfloat16* norm_src, int lm_B);
     void dump_logits(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_path);
+    void emit_dump_logits(FILE* fout, const __nv_bfloat16* normed_rows, int rows,
+                          float* d_f32, __half* d_f16, std::vector<uint16_t>& host, int cap_rows);
     void launch_acc_exp_hist(int layer, int B);
     void enable_expert_profiler() {
         if (!d_exp_hist) {
@@ -3417,30 +3419,6 @@ struct Qwen4IQEngine {
         // caller hands an over-long prompt (validated prompts never do).
         remaining = std::min(remaining, std::max(0, max_seq - first));
         return std::min(cap, remaining);
-    }
-
-    // Dump one slice's final-normed rows as FP16 logits. Extracted from the
-    // old dump_logits loop so dumps run through this same prefill(),
-    // including the merged-window path (merged rows live in d_mg_normed at
-    // slice offsets). Processes at most cap_rows at a time on the shared
-    // hc/lm_head scratch (sized for pf_chunk rows).
-    void emit_dump_logits(FILE* fout, const __nv_bfloat16* normed_rows, int rows,
-                          float* d_f32, __half* d_f16, std::vector<uint16_t>& host, int cap_rows) {
-        if (cap_rows <= 0) cap_rows = rows;
-        for (int off = 0; off < rows; off += cap_rows) {
-            const int cur = std::min(cap_rows, rows - off);
-            const __nv_bfloat16* src = normed_rows + (size_t)off * HC_DIM;
-            matmul_iq(w_out_hc_down, src, nullptr, d_hc_down_inj_f32, cur, true, false, true);
-            k_out_hc_silu_256<<<cur, 256, 0, stream>>>(d_hc_down_inj_f32, d_hc_down);
-            matmul_iq(w_out_hc_up, d_hc_down, nullptr, d_hc_up, cur, false, false, true);
-            k_hc_mix_finalize_q8<<<cur, 256, 0, stream>>>(src, d_hc_up, d_mixed, d_q8_2048);
-            matmul_iq(w_lm_head, d_mixed, d_q8_2048, d_f32, cur, true, false, true);
-            const size_t tot = (size_t)cur * VOCAB_SIZE;
-            k_f32_to_f16_vec_iq<<<(tot + 255) / 256, 256, 0, stream>>>(d_f32, d_f16, tot);
-            CUDA_CHECK(cudaMemcpyAsync(host.data(), d_f16, tot * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            std::fwrite(host.data(), sizeof(uint16_t), tot, fout);
-        }
     }
 
     int64_t prefill(const std::vector<int64_t>& ids, std::mt19937_64* rng = nullptr,
@@ -4071,6 +4049,31 @@ __global__ void __launch_bounds__(256) k_f32_to_f16_vec_iq(
 ) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __float2half_rn(src[i]);
+}
+
+// Dump one slice's final-normed rows as FP16 logits. Defined here (after
+// k_out_hc_silu_256/k_f32_to_f16_vec_iq) because prefill() sits earlier in
+// the file; called from prefill() so dumps run through the production
+// path including merged windows (rows live in d_mg_normed at slice
+// offsets there). Processes at most cap_rows at a time on the shared
+// hc/lm_head scratch (sized for pf_chunk rows).
+void Qwen4IQEngine::emit_dump_logits(FILE* fout, const __nv_bfloat16* normed_rows, int rows,
+                                     float* d_f32, __half* d_f16, std::vector<uint16_t>& host, int cap_rows) {
+    if (cap_rows <= 0) cap_rows = rows;
+    for (int off = 0; off < rows; off += cap_rows) {
+        const int cur = std::min(cap_rows, rows - off);
+        const __nv_bfloat16* src = normed_rows + (size_t)off * HC_DIM;
+        matmul_iq(w_out_hc_down, src, nullptr, d_hc_down_inj_f32, cur, true, false, true);
+        k_out_hc_silu_256<<<cur, 256, 0, stream>>>(d_hc_down_inj_f32, d_hc_down);
+        matmul_iq(w_out_hc_up, d_hc_down, nullptr, d_hc_up, cur, false, false, true);
+        k_hc_mix_finalize_q8<<<cur, 256, 0, stream>>>(src, d_hc_up, d_mixed, d_q8_2048);
+        matmul_iq(w_lm_head, d_mixed, d_q8_2048, d_f32, cur, true, false, true);
+        const size_t tot = (size_t)cur * VOCAB_SIZE;
+        k_f32_to_f16_vec_iq<<<(tot + 255) / 256, 256, 0, stream>>>(d_f32, d_f16, tot);
+        CUDA_CHECK(cudaMemcpyAsync(host.data(), d_f16, tot * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::fwrite(host.data(), sizeof(uint16_t), tot, fout);
+    }
 }
 
 void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_path) {
