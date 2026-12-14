@@ -551,6 +551,7 @@ struct Qwen4IQEngine {
     // the concatenated lists, split plain (count <= thresh) / pf (>) per
     // projection. All buffers sized for W = merge_slices * 64 rows.
     int merge_slices = 8; // Q4SM_MOE_MERGE slices per window (0/4/8; sm_75 prefill default 8, VRAM fallback to 4)
+    int merged_windows_run = 0, merged_slices_run = 0; // per-prefill() proof the merged path ran (S3 gate)
     int pf_gu_thresh = 16, pf_dn_thresh = 16;
     bool merged_stile_ok = false;
     int64_t* d_mg_tok_ids = nullptr;
@@ -3418,12 +3419,42 @@ struct Qwen4IQEngine {
         return std::min(cap, remaining);
     }
 
-    int64_t prefill(const std::vector<int64_t>& ids, std::mt19937_64* rng = nullptr) {
+    // Dump one slice's final-normed rows as FP16 logits. Extracted from the
+    // old dump_logits loop so dumps run through this same prefill(),
+    // including the merged-window path (merged rows live in d_mg_normed at
+    // slice offsets). Processes at most cap_rows at a time on the shared
+    // hc/lm_head scratch (sized for pf_chunk rows).
+    void emit_dump_logits(FILE* fout, const __nv_bfloat16* normed_rows, int rows,
+                          float* d_f32, __half* d_f16, std::vector<uint16_t>& host, int cap_rows) {
+        if (cap_rows <= 0) cap_rows = rows;
+        for (int off = 0; off < rows; off += cap_rows) {
+            const int cur = std::min(cap_rows, rows - off);
+            const __nv_bfloat16* src = normed_rows + (size_t)off * HC_DIM;
+            matmul_iq(w_out_hc_down, src, nullptr, d_hc_down_inj_f32, cur, true, false, true);
+            k_out_hc_silu_256<<<cur, 256, 0, stream>>>(d_hc_down_inj_f32, d_hc_down);
+            matmul_iq(w_out_hc_up, d_hc_down, nullptr, d_hc_up, cur, false, false, true);
+            k_hc_mix_finalize_q8<<<cur, 256, 0, stream>>>(src, d_hc_up, d_mixed, d_q8_2048);
+            matmul_iq(w_lm_head, d_mixed, d_q8_2048, d_f32, cur, true, false, true);
+            const size_t tot = (size_t)cur * VOCAB_SIZE;
+            k_f32_to_f16_vec_iq<<<(tot + 255) / 256, 256, 0, stream>>>(d_f32, d_f16, tot);
+            CUDA_CHECK(cudaMemcpyAsync(host.data(), d_f16, tot * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::fwrite(host.data(), sizeof(uint16_t), tot, fout);
+        }
+    }
+
+    int64_t prefill(const std::vector<int64_t>& ids, std::mt19937_64* rng = nullptr,
+                    FILE* dump_fout = nullptr, float* dump_f32 = nullptr, __half* dump_f16 = nullptr,
+                    std::vector<uint16_t>* dump_host = nullptr, int dump_cap = 0) {
         reset_state();
+        merged_windows_run = 0;
+        merged_slices_run = 0;
         int N = (int)ids.size();
         if (N <= 0) {
             // No stale d_out_ids read for an empty prompt (prompts are
             // validated upstream; EOS is the documented start fallback).
+            std::fprintf(stderr, "[merge] windows=0 slices=0 merge_slices=%d pf_chunk=%d (empty prompt)\n",
+                         merge_slices, pf_chunk);
             return PLE_EOS_ID;
         }
         if (hybrid_offload) {
@@ -3456,8 +3487,18 @@ struct Qwen4IQEngine {
                     int W = tmp - p;
                     bool win_last = (tmp == N);
                     bool win_sparse = (p + rows_h[0] > 2051);
+                    merged_windows_run++;
+                    merged_slices_run += ns;
                     CUDA_CHECK(cudaMemcpyAsync(d_mg_tok_ids, ids.data() + p, W * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
                     forward_target_body(W, false, win_sparse, nullptr, p, win_last, false, true, rows_h, ns);
+                    if (dump_fout) {
+                        int soff = 0;
+                        for (int s = 0; s < ns; ++s) {
+                            emit_dump_logits(dump_fout, d_mg_normed + (size_t)soff * HC_DIM, rows_h[s],
+                                             dump_f32, dump_f16, *dump_host, dump_cap);
+                            soff += rows_h[s];
+                        }
+                    }
                     if (has_dflash && d_mg_taps != nullptr) {
                         int off = 0;
                         for (int s = 0; s < ns; ++s) {
@@ -3476,6 +3517,7 @@ struct Qwen4IQEngine {
             }
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, ids.data() + p, B * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
             forward_target_body(B, false, sparse, nullptr, p, is_last);
+            if (dump_fout) emit_dump_logits(dump_fout, d_normed, B, dump_f32, dump_f16, *dump_host, dump_cap);
             if (hybrid_offload && B <= 8) CUDA_CHECK(cudaStreamSynchronize(stream));
             if (has_dflash && p + B > df_win_start) {
                 int skip = std::max(0, df_win_start - p);
@@ -3497,6 +3539,8 @@ struct Qwen4IQEngine {
             // Promote this prompt's hottest cold experts into VRAM BEFORE Token 1 decode!
             maybe_adapt_vram_cache(192, 0.60f, true, false);
         }
+        std::fprintf(stderr, "[merge] windows=%d slices=%d merge_slices=%d pf_chunk=%d\n",
+                     merged_windows_run, merged_slices_run, merge_slices, pf_chunk);
         return next_tok;
     }
 
@@ -4045,27 +4089,12 @@ void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts
     CUDA_CHECK(cudaMalloc(&d_logits_f16, (size_t)CHUNK * VOCAB_SIZE * sizeof(__half)));
     std::vector<uint16_t> h_f16((size_t)CHUNK * VOCAB_SIZE);
 
+    // Dumps go through the real prefill() path (merged windows included)
+    // instead of a private forward loop, so dumped logits always describe
+    // the production path (Q4SM-41 F2).
     double t0 = now_sec();
     for (const auto& pr : prompts) {
-        reset_state();
-        int N = (int)pr.size();
-        for (int p = 0, C; p < N; p += C) {
-            C = prefill_rows(p, N, CHUNK);
-            CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, pr.data() + p, (size_t)C * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(d_pos, &p, sizeof(int), cudaMemcpyHostToDevice, stream));
-            bool sparse = (p + C > 2051);
-            forward_target_body(C, false, sparse, is_sm75 ? nullptr : d_pos, p, false);
-            matmul_iq(w_out_hc_down, d_normed, nullptr, d_hc_down_inj_f32, C, true, false, true);
-            k_out_hc_silu_256<<<C, 256, 0, stream>>>(d_hc_down_inj_f32, d_hc_down);
-            matmul_iq(w_out_hc_up, d_hc_down, nullptr, d_hc_up, C, false, false, true);
-            k_hc_mix_finalize_q8<<<C, 256, 0, stream>>>(d_normed, d_hc_up, d_mixed, d_q8_2048);
-            matmul_iq(w_lm_head, d_mixed, d_q8_2048, d_logits_f32, C, true, false, true);
-            size_t tot = (size_t)C * VOCAB_SIZE;
-            k_f32_to_f16_vec_iq<<<(tot + 255) / 256, 256, 0, stream>>>(d_logits_f32, d_logits_f16, tot);
-            CUDA_CHECK(cudaMemcpyAsync(h_f16.data(), d_logits_f16, tot * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            fwrite(h_f16.data(), sizeof(uint16_t), tot, fout);
-        }
+        prefill(pr, nullptr, fout, d_logits_f32, d_logits_f16, &h_f16, CHUNK);
     }
     fclose(fout);
     CUDA_CHECK(cudaFree(d_logits_f32));
