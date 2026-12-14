@@ -8,6 +8,8 @@
 // tests/ple_gguf_test.cpp.
 //
 // Contract (CLI paths reject, serve-stdin reports ERR and skips):
+//   max_seq: 1..kMaxSupportedSeq (documented contexts are <= 1M; the cap
+//     keeps max_seq+3 and friends overflow-free in int32/int64)
 //   prompt: non-empty, len <= max_seq, every id in [0, vocab_size)
 //   max_new: >= 1 (no token is emitted for max_new == 0)
 // Len == max_seq is accepted (boundary-valid): prefill fills the KV
@@ -74,6 +76,21 @@ inline bool validate_prompt_ids(const std::vector<int64_t>& ids, int64_t max_seq
                     std::to_string(i) + " outside [0, " + std::to_string(vocab_size) + ")";
             return false;
         }
+    }
+    return true;
+}
+
+inline constexpr int64_t kMaxSupportedSeq = 4194304;
+
+inline bool validate_max_seq(int64_t max_seq, std::string& error) {
+    if (max_seq < 1) {
+        error = "max_seq must be >= 1, got " + std::to_string(max_seq);
+        return false;
+    }
+    if (max_seq > kMaxSupportedSeq) {
+        error = "max_seq " + std::to_string(max_seq) +
+                " exceeds supported maximum " + std::to_string(kMaxSupportedSeq);
+        return false;
     }
     return true;
 }

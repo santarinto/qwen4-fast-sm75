@@ -577,6 +577,14 @@ static void test_input_validation() {
     CHECK(validate_prompt_ids(std::vector<int64_t>(4096, 198), kMaxSeq, kVocab, err));
     CHECK(!validate_prompt_ids(std::vector<int64_t>(4097, 198), kMaxSeq, kVocab, err));
     CHECK(!validate_prompt_ids({198}, 0, kVocab, err));
+    // max_seq validation (overflow-safe cap; INT_MAX must reject cleanly).
+    CHECK(validate_max_seq(1, err));
+    CHECK(validate_max_seq(65536, err));
+    CHECK(validate_max_seq(kMaxSupportedSeq, err));
+    CHECK(!validate_max_seq(kMaxSupportedSeq + 1, err));
+    CHECK(!validate_max_seq(2147483647LL, err));
+    CHECK(!validate_max_seq(0, err));
+    CHECK(!validate_max_seq(-1, err));
     // max_new validation.
     CHECK(!validate_max_new(0, err));
     CHECK(!validate_max_new(-3, err));
