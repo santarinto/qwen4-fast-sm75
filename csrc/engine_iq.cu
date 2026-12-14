@@ -4111,7 +4111,10 @@ void Qwen4IQEngine::emit_dump_logits(FILE* fout, const __nv_bfloat16* normed_row
         k_f32_to_f16_vec_iq<<<(tot + 255) / 256, 256, 0, stream>>>(d_f32, d_f16, tot);
         CUDA_CHECK(cudaMemcpyAsync(host.data(), d_f16, tot * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        std::fwrite(host.data(), sizeof(uint16_t), tot, fout);
+        if (std::fwrite(host.data(), sizeof(uint16_t), tot, fout) != tot) {
+            std::fprintf(stderr, "ERROR: short write to logits dump (%zu values requested)\n", tot);
+            std::exit(1);
+        }
     }
 }
 
@@ -4123,7 +4126,10 @@ void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts
     FILE* fout = fopen(out_path.c_str(), "wb");
     if (!fout) { fprintf(stderr, "Cannot open %s for writing\n", out_path.c_str()); std::exit(1); }
     uint32_t hdr[4] = {0x474C3451u, total_toks, (uint32_t)VOCAB_SIZE, 16u}; // "Q4LG", N, V, FP16
-    fwrite(hdr, sizeof(uint32_t), 4, fout);
+    if (std::fwrite(hdr, sizeof(uint32_t), 4, fout) != 4) {
+        std::fprintf(stderr, "ERROR: short write to logits dump header\n");
+        std::exit(1);
+    }
 
     float* d_logits_f32 = nullptr;
     __half* d_logits_f16 = nullptr;
@@ -4138,7 +4144,10 @@ void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts
     for (const auto& pr : prompts) {
         prefill(pr, nullptr, fout, d_logits_f32, d_logits_f16, &h_f16, CHUNK);
     }
-    fclose(fout);
+    if (std::fclose(fout) != 0) {
+        std::fprintf(stderr, "ERROR: failed to flush/close logits dump %s\n", out_path.c_str());
+        std::exit(1);
+    }
     CUDA_CHECK(cudaFree(d_logits_f32));
     CUDA_CHECK(cudaFree(d_logits_f16));
     printf("[KLD] Dumped %u x %d FP16 logits to %s in %.2fs\n", total_toks, VOCAB_SIZE, out_path.c_str(), now_sec() - t0);
