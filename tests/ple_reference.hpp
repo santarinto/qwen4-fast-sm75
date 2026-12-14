@@ -137,7 +137,9 @@ inline void fixture_dict(int64_t offs[16], int64_t vsz[16]) {
 inline int64_t fixture_token(int i) {
     return (i == 0 || i == 5 || i == 6 || i == 31 || i == 62) ? PLE_EOS_ID : 198 + 31 * i;
 }
-// Blueprint B=64 control hashes (row IDs + per-type BF16 outputs).
+// B=64 control hashes (row IDs + per-type BF16 outputs). IQ4_NL/Q8_0 are
+// the blueprint section-6 values; BF16/F16 reflect the row-id encoding in
+// fixture_row (review #8) and intentionally differ from the blueprint.
 constexpr const char* kExpectedRowHash =
     "7ca3f27d38788d7e6827f1a083d3f5a0a78f4b92bb1dfcd9e162a786acb11ac2";
 constexpr const char* kExpectedHashIq4 =
@@ -145,9 +147,9 @@ constexpr const char* kExpectedHashIq4 =
 constexpr const char* kExpectedHashQ8 =
     "07f0bdf8b26bebadc315da47f7e0926de0b1ad1aa42f9bf8ee06898f0f3a84e0";
 constexpr const char* kExpectedHashBf16 =
-    "feca02a5560da97d72be3e1499be23e2cdc5b97401fba9fc37bb026c67b11866";
+    "ef3a44e2602b5fed6c94ace60dbad8eb565b999d96056701513a74848c90d109";
 constexpr const char* kExpectedHashF16 =
-    "497683019635dd1661af0d21e048cdd289177885b19641819cfde8e4d9458469";
+    "7d5addcd7dca77a01c0df86ea822d164f7cae3033f578d4e0f1e2ed926db83bc";
 
 // ---- SHA-256 (test-only, for the control hashes above) ------------------
 struct Sha256 {
@@ -330,6 +332,20 @@ inline uint32_t fixture_row_bytes(uint32_t ggml_type) {
 inline void fixture_row(int r, uint32_t ggml_type, uint8_t* out) {
     if (ggml_type == GGML_TYPE_BF16 || ggml_type == GGML_TYPE_F16) {
         for (int i = 0; i < 128; ++i) wr16le(out + 2 * i, kD[(r + i) % 11]);
+        // Encode the row id in words 0..3 (4 bits each in the top fraction
+        // bits): the plain D pattern repeats every 11 rows, which would
+        // hide an off-by-11-row kernel bug from both the element checks
+        // and the B=64 hash. After BF16 conversion (direct for BF16,
+        // half->float->BF16 for F16) all four chunks survive distinctly
+        // (values 1+chunk/16), so all 4352 fixture rows are unique while
+        // words 4..127 keep the edge-value patterns.
+        for (int j = 0; j < 4; ++j) {
+            const uint16_t chunk = static_cast<uint16_t>((r >> (4 * j)) & 0xf);
+            const uint16_t bits = (ggml_type == GGML_TYPE_BF16)
+                ? static_cast<uint16_t>(0x3f80u | (chunk << 3))
+                : static_cast<uint16_t>(0x3c00u | (chunk << 6));
+            wr16le(out + 2 * j, bits);
+        }
         return;
     }
     uint8_t z[128];
