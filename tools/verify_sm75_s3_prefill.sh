@@ -38,23 +38,46 @@ run_case() {
     Q4SM_PF_CHUNK=$chunk Q4SM_MOE_MERGE=$merge "$engine" "${args[@]}" \
         --ids-file "$scratch/ids" >"$scratch/run.$name" 2>&1
     grep -Fxq "sm_75 S3: pf_chunk=$chunk mode=$Q4SM_IQ_MATMUL_MODE, nospec, no WY/drafter." "$scratch/run.$name"
-    local wins
+    # Stile-aware assertions: some packs contain a non-stile MoE layer
+    # (e.g. one IQ1_M GU expert type), which legitimately disables the
+    # merged arena for the whole pack (engine init prints
+    # "merged-slice arena skipped (stile_ok=0"). That must be loud, not
+    # silent: candidates then assert windows==0 explicitly and the gate
+    # degrades to chunking parity (still catches the merge_slices
+    # downgrade via the [merge] lines in the python check below).
+    local wins stile
     wins=$(merged_windows "$scratch/run.$name")
+    if grep -q "merged-slice arena skipped (stile_ok=0" "$scratch/run.$name"; then stile=0
+    elif grep -q "merged-slice MoE: windows of up to" "$scratch/run.$name"; then stile=1
+    else stile=unknown; fi
     if [[ $name == ref ]]; then
         [[ $wins == 0 ]] || { echo "reference unexpectedly merged (windows=$wins)" >&2; exit 1; }
-    else
+    elif [[ $stile == 1 ]]; then
         (( wins > 0 )) || { echo "candidate $name did not take merged path (windows=$wins)" >&2; exit 1; }
+    elif [[ $stile == 0 ]]; then
+        [[ $wins == 0 ]] || { echo "candidate $name merged despite stile_ok=0 (windows=$wins)" >&2; exit 1; }
+        echo "$name: merged unavailable (stile_ok=0): chunking parity only"
+    else
+        echo "FAIL: $name no merged-slice init evidence in run log" >&2; exit 1
     fi
-    echo "$name: merged windows=$wins"
+    echo "$name: merged windows=$wins stile_ok=$stile"
     Q4SM_PF_CHUNK=$chunk Q4SM_MOE_MERGE=$merge "$engine" "${args[@]}" \
         --ids-file "$scratch/dump_ids" --dump-logits "$scratch/logits.$name" >"$scratch/dump.$name" 2>&1
     wins=$(merged_windows "$scratch/dump.$name")
+    if grep -q "merged-slice arena skipped (stile_ok=0" "$scratch/dump.$name"; then stile=0
+    elif grep -q "merged-slice MoE: windows of up to" "$scratch/dump.$name"; then stile=1
+    else stile=unknown; fi
     if [[ $name == ref ]]; then
         [[ $wins == 0 ]] || { echo "reference dump unexpectedly merged (windows=$wins)" >&2; exit 1; }
-    else
+    elif [[ $stile == 1 ]]; then
         (( wins > 0 )) || { echo "candidate $name dump did not take merged path (windows=$wins)" >&2; exit 1; }
+    elif [[ $stile == 0 ]]; then
+        [[ $wins == 0 ]] || { echo "candidate $name dump merged despite stile_ok=0 (windows=$wins)" >&2; exit 1; }
+        echo "$name dump: merged unavailable (stile_ok=0): chunking parity only"
+    else
+        echo "FAIL: $name dump no merged-slice init evidence in dump log" >&2; exit 1
     fi
-    echo "$name dump: merged windows=$wins"
+    echo "$name dump: merged windows=$wins stile_ok=$stile"
 }
 
 run_case ref 1 0
@@ -120,21 +143,35 @@ def sim_windows(n, merge, cap=64):
     return wins
 
 want_merge = {'ref': 0, 'cand4': 4, 'cand8': 8}
+def stile_of(text):
+    if 'merged-slice arena skipped (stile_ok=0' in text:
+        return 0
+    if 'merged-slice MoE: windows of up to' in text:
+        return 1
+    return None
+
 def check_merge_events(path, lens, case, tag):
     text = path.read_text()
     ev = [(int(w), int(m)) for w, m in
           re.findall(r'\[merge\] windows=(\d+) slices=\d+ merge_slices=(\d+)', text)]
     if len(ev) != len(lens):
         sys.exit(f'{case} {tag}: expected {len(lens)} [merge] lines, got {len(ev)}')
+    stile = stile_of(text)
+    if case != 'ref' and stile is None:
+        sys.exit(f'{case} {tag}: no merged-slice init evidence in engine log')
     for (w, m), n in zip(ev, lens):
         if m != want_merge[case]:
             sys.exit(f'{case} {tag}: effective merge_slices={m} != requested '
                      f'{want_merge[case]} (silent fallback?) at prompt length {n}')
-        exp = sim_windows(n, want_merge[case])
+        # Non-stile pack (any layer with a non-stile MoE type, e.g. an
+        # IQ1_M GU): the arena is legitimately skipped, windows stay 0,
+        # and this gate degrades loudly to chunking parity.
+        exp = 0 if (case == 'ref' or stile == 0) else sim_windows(n, want_merge[case])
         if w != exp:
             sys.exit(f'{case} {tag}: windows={w} != expected {exp} at prompt length {n}')
+    note = ' (merged unavailable, stile_ok=0: chunking parity only)' if stile == 0 else ''
     print(f'{case} {tag}: merged windows verified (total={sum(w for w, _ in ev)}, '
-          f'merge_slices={want_merge[case]})')
+          f'merge_slices={want_merge[case]}){note}')
 
 for case in cases:
     check_merge_events(root / f'run.{case}', lengths, case, 'run')
