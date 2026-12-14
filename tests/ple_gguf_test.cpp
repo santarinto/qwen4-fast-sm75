@@ -495,14 +495,18 @@ static void test_validator_negatives() {
     // Truncation by one byte (logical), trailing byte, offset abuse.
     { Builder h = simple(GGML_TYPE_Q8_0, 64); h.finish(32, 64 * 136);
       expect_reject("truncated by 1", h.b, h.b.size() - 1, 64); }
-    // Final alignment padding (standard GGUF writers): <alignment zero
-    // bytes accepted, >= alignment rejected, nonzero byte rejected.
-    { Builder hp = simple(GGML_TYPE_Q8_0, 64); hp.finish(32, 64 * 136, 16);
+    // Final alignment padding (standard GGUF writers): only the exact pad
+    // to align_up(end, alignment) is accepted. One IQ4 row (72 B) ends at
+    // offset%32==8, so exactly 24 zero pad bytes pass; 16 (short), 25
+    // (long) and nonzero pads reject.
+    { Builder hp = simple(GGML_TYPE_IQ4_NL, 1); hp.finish(32, 72, 24);
       PleDesc d; std::string err;
       CHECK(parse_buf(hp.b, hp.b.size(), d, err, 64) == 1); }
-    { Builder hp = simple(GGML_TYPE_Q8_0, 64); hp.finish(32, 64 * 136, 32);
-      expect_reject("trailing >= alignment", hp.b, hp.b.size(), 64); }
-    { Builder hp = simple(GGML_TYPE_Q8_0, 64); hp.finish(32, 64 * 136, 1); hp.b.back() = 0xFF;
+    { Builder hp = simple(GGML_TYPE_IQ4_NL, 1); hp.finish(32, 72, 16);
+      expect_reject("short final padding", hp.b, hp.b.size(), 64); }
+    { Builder hp = simple(GGML_TYPE_IQ4_NL, 1); hp.finish(32, 72, 25);
+      expect_reject("long final padding", hp.b, hp.b.size(), 64); }
+    { Builder hp = simple(GGML_TYPE_IQ4_NL, 1); hp.finish(32, 72, 24); hp.b.back() = 0xFF;
       expect_reject("nonzero final padding", hp.b, hp.b.size(), 64); }
     { Builder h = simple(GGML_TYPE_BF16, 8, 1ULL << 40); h.finish(64, 0);
       expect_reject("offset beyond file", h.b, h.b.size(), 8); }
