@@ -16,6 +16,7 @@
 //   but never required to match this file (split.tensors.count counts the
 //   whole split/chapter, e.g. 882/912 while nt == 1 here).
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -289,10 +290,29 @@ inline bool parse_ple_gguf(FILE* f, uint64_t file_size, PleDesc& out,
         return fail("PLE table truncated: " + where + " needs interval [" +
                     std::to_string(data_off) + ", " + std::to_string(end) +
                     ") but file_size=" + std::to_string(file_size));
-    if (end != file_size)
-        return fail("PLE table size mismatch: " + where + " ends at " +
-                    std::to_string(end) + " but file_size=" + std::to_string(file_size) +
-                    " (trailing bytes are not part of a dedicated PLE file)");
+    if (file_size != end) {
+        // Standard GGUF writers pad the final tensor to the alignment
+        // boundary with zeros; accept exactly that (< alignment zero bytes)
+        // and keep rejecting truncation and unrelated trailing data.
+        const uint64_t pad = file_size - end;
+        if (pad >= alignment)
+            return fail("PLE table size mismatch: " + where + " ends at " +
+                        std::to_string(end) + " but file_size=" + std::to_string(file_size) +
+                        " (trailing " + std::to_string(pad) +
+                        " bytes exceed final alignment padding)");
+        if (fseeko(f, static_cast<int64_t>(end), SEEK_SET) != 0)
+            return fail("cannot seek to final padding");
+        uint8_t chunk[4096];
+        uint64_t left = pad;
+        while (left > 0) {
+            const size_t want = static_cast<size_t>(std::min<uint64_t>(left, sizeof(chunk)));
+            if (std::fread(chunk, 1, want, f) != want)
+                return fail("short read in final padding");
+            for (size_t i = 0; i < want; ++i)
+                if (chunk[i] != 0) return fail("non-zero final alignment padding");
+            left -= want;
+        }
+    }
 
     out.type = static_cast<GgmlType>(ttype);
     out.data_off = data_off;
