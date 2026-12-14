@@ -86,6 +86,55 @@ for case in cases:
 for case in cases:
     if len(rates[case]) != len(lengths) or not all(x > 0 for x in rates[case]):
         sys.exit(f'Missing prefill throughput for {case}')
+
+# P1-1: assert the ACTUAL merged path taken. The engine prints one [merge]
+# line per prefill with its effective merge_slices (after any VRAM
+# downgrade 8->4->0 in init) and the window count for that prompt. A
+# silent downgrade must FAIL here, not pass with fewer windows.
+def sim_windows(n, merge, cap=64):
+    def rows(first):
+        rem = n - first
+        if first < 2051:
+            rem = min(rem, 2051 - first)
+        return min(cap, rem)
+    wins, p = 0, 0
+    while p < n:
+        ns, tmp = 0, p
+        while ns < merge and tmp < n:
+            r = rows(tmp)
+            if r <= 0:
+                break
+            ns += 1
+            tmp += r
+            if r < cap or tmp == 2051:
+                break
+        if ns >= 2:
+            wins += 1
+            p = tmp
+        else:
+            p += rows(p)
+    return wins
+
+want_merge = {'ref': 0, 'cand4': 4, 'cand8': 8}
+def check_merge_events(path, lens, case, tag):
+    text = path.read_text()
+    ev = [(int(w), int(m)) for w, m in
+          re.findall(r'\[merge\] windows=(\d+) slices=\d+ merge_slices=(\d+)', text)]
+    if len(ev) != len(lens):
+        sys.exit(f'{case} {tag}: expected {len(lens)} [merge] lines, got {len(ev)}')
+    for (w, m), n in zip(ev, lens):
+        if m != want_merge[case]:
+            sys.exit(f'{case} {tag}: effective merge_slices={m} != requested '
+                     f'{want_merge[case]} (silent fallback?) at prompt length {n}')
+        exp = sim_windows(n, want_merge[case])
+        if w != exp:
+            sys.exit(f'{case} {tag}: windows={w} != expected {exp} at prompt length {n}')
+    print(f'{case} {tag}: merged windows verified (total={sum(w for w, _ in ev)}, '
+          f'merge_slices={want_merge[case]})')
+
+for case in cases:
+    check_merge_events(root / f'run.{case}', lengths, case, 'run')
+    check_merge_events(root / f'dump.{case}', short_lengths, case, 'dump')
 print('prompt_tokens,ref_serial_tok_s,cand4_tok_s,cand8_tok_s')
 pos = 0
 for i, n in enumerate(lengths):
