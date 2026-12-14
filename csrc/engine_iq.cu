@@ -253,7 +253,21 @@ static inline uint64_t cgroup_mem_remaining_bytes() {
         if (!read_dec(dir + "/memory.max", limit, is_max) || is_max) continue;
         bool dummy_max = false;
         if (!read_dec(dir + "/memory.current", current, dummy_max)) current = 0;
-        const uint64_t remaining = (limit > current) ? (limit - current) : 0;
+        // Reclaimable file cache is charged in current but the kernel drops
+        // it under pressure before OOM (the cached component MemAvailable
+        // already accounts for). Count only inactive_file as reclaimable --
+        // not all file-backed pages -- and keep the caller's reserve.
+        uint64_t inactive_file = 0;
+        {
+            std::ifstream st(dir + "/memory.stat");
+            std::string key;
+            uint64_t val = 0;
+            while (st >> key >> val) {
+                if (key == "inactive_file") { inactive_file = val; break; }
+            }
+        }
+        const uint64_t effective = current - std::min(inactive_file, current);
+        const uint64_t remaining = (limit > effective) ? (limit - effective) : 0;
         if (remaining < budget) budget = remaining;
     }
     return budget;
