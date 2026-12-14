@@ -1518,9 +1518,19 @@ struct Qwen4IQEngine {
             }
         }
         bool want_hybrid = (all_exp_aligned_bytes > avail_for_exp) && all_hybrid;
+        // Decide hybrid before subtracting the staging reserve / building
+        // the partition: if the host-RAM headroom check disables hybrid,
+        // the reserve stays in the placement budget (review: stage_reserve
+        // is only needed while hybrid staging is actually planned).
+        if (want_hybrid && !pinned_headroom_ok(all_exp_aligned_bytes, "hybrid experts (all)")) {
+            fprintf(stderr, "Hybrid experts: insufficient host RAM headroom, falling back to static UVA\n");
+            want_hybrid = false;
+        }
         size_t stage_reserve = want_hybrid ? (2ULL * PF_STAGE_CAP * max_bsz_a + (4ULL << 20)) : 0ULL;
+        bool reserve_subtracted = false;
         if (want_hybrid && avail_for_exp > stage_reserve + (256ULL << 20)) {
             avail_for_exp -= stage_reserve;
+            reserve_subtracted = true;
         } else {
             want_hybrid = false;
         }
@@ -1557,28 +1567,30 @@ struct Qwen4IQEngine {
                     order.push_back({l, e});
         }
 
-        // Partition experts into VRAM vs Host RAM
+        // Partition experts into VRAM vs Host RAM. Rebuilt if hybrid is
+        // abandoned after the staging reserve was subtracted, so the
+        // reserve returns to the placement budget in that case.
         std::vector<bool> in_vram(NUM_LAYERS * NUM_EXPERTS, false);
         size_t vram_exp_bytes = 0, uva_exp_bytes = 0;
-        vram_experts = 0;
-        for (const auto& le : order) {
-            size_t bsz = align256(layers[le.first].blob_bytes);
-            if (vram_exp_bytes + bsz <= avail_for_exp) {
-                in_vram[le.first * 256 + le.second] = true;
-                vram_exp_bytes += bsz;
-                vram_experts++;
-            } else {
-                uva_exp_bytes += bsz;
+        auto build_partition = [&]() {
+            std::fill(in_vram.begin(), in_vram.end(), false);
+            vram_exp_bytes = 0;
+            uva_exp_bytes = 0;
+            vram_experts = 0;
+            for (const auto& le : order) {
+                size_t bsz = align256(layers[le.first].blob_bytes);
+                if (vram_exp_bytes + bsz <= avail_for_exp) {
+                    in_vram[le.first * 256 + le.second] = true;
+                    vram_exp_bytes += bsz;
+                    vram_experts++;
+                } else {
+                    uva_exp_bytes += bsz;
+                }
             }
-        }
+        };
+        build_partition();
 
         double te = now_sec();
-        if (vram_exp_bytes > 0) CUDA_CHECK(cudaMalloc(&d_exp_vram, vram_exp_bytes));
-
-        if (want_hybrid && !pinned_headroom_ok(all_exp_aligned_bytes, "hybrid experts (all)")) {
-            fprintf(stderr, "Hybrid experts: insufficient host RAM headroom, falling back to static UVA\n");
-            want_hybrid = false;
-        }
         if (want_hybrid) {
             // NUMA-interleaved pinned host allocation for ALL experts (4x higher RAM BW on multi-NUMA EPYC, 0 D2H on eviction!)
             if (alloc_numa_interleaved_mapped(&h_exp_all, all_exp_aligned_bytes)) {
@@ -1587,11 +1599,19 @@ struct Qwen4IQEngine {
                 CUDA_CHECK(cudaHostGetDevicePointer(&dp, h_exp_all, 0));
                 d_exp_uva_dev = reinterpret_cast<uint8_t*>(dp);
             } else {
-                // Low host RAM fallback -> standard static UVA
+                // Low host RAM fallback -> standard static UVA. Return the
+                // staging reserve and rebuild the partition before the
+                // d_exp_vram allocation below.
                 cudaGetLastError();
                 want_hybrid = false;
+                if (reserve_subtracted) {
+                    avail_for_exp += stage_reserve;
+                    reserve_subtracted = false;
+                }
+                build_partition();
             }
         }
+        if (vram_exp_bytes > 0) CUDA_CHECK(cudaMalloc(&d_exp_vram, vram_exp_bytes));
         if (!hybrid_offload && uva_exp_bytes > 0) {
             if (!pinned_headroom_ok(uva_exp_bytes, "static UVA experts")) {
                 fprintf(stderr, "ERROR: Insufficient host RAM headroom for static UVA experts (see [memcheck] above)\n");
