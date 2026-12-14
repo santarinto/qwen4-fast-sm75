@@ -4298,6 +4298,10 @@ int main(int argc, char** argv) {
         } else {
             kprompts.push_back(parse_i64_csv(ids_str));
         }
+        if (kprompts.empty()) {
+            std::fprintf(stderr, "ERROR: dump: no prompts (empty ids input)\n");
+            return 1;
+        }
         for (size_t pi = 0; pi < kprompts.size(); ++pi) {
             std::string verr;
             if (!validate_prompt_ids(kprompts[pi], max_seq, VOCAB_SIZE, verr)) {
@@ -4382,7 +4386,11 @@ int main(int argc, char** argv) {
                 fflush(stdout);
                 continue;
             }
-            if (req_max_new < 1) req_max_new = 1;
+            if (req_max_new < 1) {
+                printf("ERR bad_max_new %d\n", req_max_new);
+                fflush(stdout);
+                continue;
+            }
             if (req_max_new > avail) req_max_new = avail;
             std::vector<int64_t> req_stops = stop_ids;
             if (req_stops_str != "-") {
@@ -4427,6 +4435,10 @@ int main(int argc, char** argv) {
         prompts.push_back(parse_i64_csv(ids_str));
     }
 
+    if (prompts.empty()) {
+        std::fprintf(stderr, "ERROR: no prompts (empty ids input)\n");
+        return 1;
+    }
     for (size_t pi = 0; pi < prompts.size(); ++pi) {
         std::string verr;
         if (!validate_prompt_ids(prompts[pi], max_seq, VOCAB_SIZE, verr)) {
