@@ -1474,7 +1474,7 @@ struct Qwen4IQEngine {
 
         // 5. Auto-select highest-precision KV mode & allocate states + KV + scratch!
         max_seq = req_max_seq;
-        max_groups = (max_seq + 3) / 4;
+        max_groups = (int)(((int64_t)max_seq + 3) / 4);  // overflow-free (max_seq is capped upstream)
         if (req_kv_mode >= 0) {
             kv_mode = req_kv_mode;
         } else {
@@ -4238,8 +4238,8 @@ int main(int argc, char** argv) {
 
     {
         std::string verr;
-        if (max_seq < 1) {
-            std::fprintf(stderr, "ERROR: --max-seq must be >= 1, got %d\n", max_seq);
+        if (!validate_max_seq(max_seq, verr)) {
+            std::fprintf(stderr, "ERROR: --max-seq: %s\n", verr.c_str());
             return 1;
         }
         if (!validate_max_new(max_new, verr)) {
