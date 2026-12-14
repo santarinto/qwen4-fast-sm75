@@ -53,7 +53,10 @@ int main(int argc, char** argv) {
     std::string only;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--type" && i + 1 < argc) only = argv[++i];
-        else if (std::string(argv[i]).rfind("--type=", 0) == 0) only = argv[i] + 7;
+        else if (std::string(argv[i]).rfind("--type=", 0) == 0) {
+            only = argv[i] + 7;
+            if (only.empty()) { std::fprintf(stderr, "usage: ple_bench [--type all|iq4_nl|q8_0|bf16|f16]\n"); return 2; }
+        }
         else { std::fprintf(stderr, "usage: ple_bench [--type all|iq4_nl|q8_0|bf16|f16]\n"); return 2; }
     }
     // Reject unknown types before any CUDA allocation (review #9): an
