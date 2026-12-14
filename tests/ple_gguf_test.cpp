@@ -101,25 +101,57 @@ struct Builder {
     }
 };
 
-static bool parse_buf(const std::vector<uint8_t>& bytes, uint64_t logical_size,
-                      PleDesc& out, std::string& err, uint64_t max_rows = PLE_N_ROWS) {
+// Tri-state fixture parse: 1 = parser accepted, 0 = parser rejected,
+// -1 = fixture setup failed (already counted as a test failure -- a setup
+// error must never masquerade as a successful rejection, review #6).
+static int parse_buf(const std::vector<uint8_t>& bytes, uint64_t logical_size,
+                     PleDesc& out, std::string& err, uint64_t max_rows = PLE_N_ROWS) {
     FILE* f = std::tmpfile();
-    if (!f) { err = "tmpfile failed"; return false; }
-    if (!bytes.empty()) std::fwrite(bytes.data(), 1, bytes.size(), f);
-    std::rewind(f);
+    if (!f) {
+        ++g_failures;
+        std::fprintf(stderr, "FAIL fixture: tmpfile() failed\n");
+        return -1;
+    }
+    if (!bytes.empty() && std::fwrite(bytes.data(), 1, bytes.size(), f) != bytes.size()) {
+        ++g_failures;
+        std::fprintf(stderr, "FAIL fixture: short fwrite to tmpfile\n");
+        std::fclose(f);
+        return -1;
+    }
+    if (std::fflush(f) != 0 || fseeko(f, 0, SEEK_SET) != 0) {
+        ++g_failures;
+        std::fprintf(stderr, "FAIL fixture: flush/seek on tmpfile failed\n");
+        std::fclose(f);
+        return -1;
+    }
     const bool ok = parse_ple_gguf(f, logical_size, out, err, max_rows);
     std::fclose(f);
-    return ok;
+    return ok ? 1 : 0;
 }
 
 static void expect_reject(const char* what, const std::vector<uint8_t>& bytes, uint64_t logical,
                           uint64_t max_rows = PLE_N_ROWS) {
     PleDesc d; std::string err;
+    const int rc = parse_buf(bytes, logical, d, err, max_rows);
+    if (rc < 0) return;  // fixture failure already counted
     ++g_checks;
-    if (parse_buf(bytes, logical, d, err, max_rows)) {
+    if (rc == 1) {
         ++g_failures;
         std::fprintf(stderr, "FAIL %s: expected reject, got accept (type=%d rows=%llu)\n",
                      what, static_cast<int>(d.type), static_cast<unsigned long long>(d.rows));
+    }
+}
+
+static void expect_reject_err(const char* what, const std::vector<uint8_t>& bytes, uint64_t logical,
+                              uint64_t max_rows, const char* needle) {
+    PleDesc d; std::string err;
+    const int rc = parse_buf(bytes, logical, d, err, max_rows);
+    if (rc < 0) return;  // fixture failure already counted
+    ++g_checks;
+    if (rc == 1 || err.find(needle) == std::string::npos) {
+        ++g_failures;
+        std::fprintf(stderr, "FAIL %s: expected reject containing '%s', got rc=%d err='%s'\n",
+                     what, needle, rc, err.c_str());
     }
 }
 
@@ -297,7 +329,7 @@ static void test_validator_positives() {
         const uint64_t ds = h.finish(32, 0);
         PleDesc d; std::string err;
         ++g_checks;
-        if (!parse_buf(h.b, ds + R * c.row_bytes, d, err)) {
+        if (parse_buf(h.b, ds + R * c.row_bytes, d, err) != 1) {
             ++g_failures;
             std::fprintf(stderr, "FAIL full type=%u: %s\n", c.type, err.c_str());
             continue;
@@ -319,7 +351,7 @@ static void test_validator_positives() {
         h.tensor("per_layer_token_embd.weight", 2, {128, 160003086ULL}, GGML_TYPE_IQ4_NL, 0);
         const uint64_t ds = h.finish(4096, 0);
         PleDesc d; std::string err;
-        CHECK(parse_buf(h.b, ds + 160003086ULL * 72ULL, d, err));
+        CHECK(parse_buf(h.b, ds + 160003086ULL * 72ULL, d, err) == 1);
         CHECK_EQ(d.data_off, ds);
         CHECK_EQ(d.rows, 160003086ULL);
     }
@@ -333,7 +365,7 @@ static void test_validator_positives() {
         const uint64_t ds = h.finish(32, 64 * 136);
         PleDesc d; std::string err;
         ++g_checks;
-        if (!parse_buf(h.b, h.b.size(), d, err, 64)) {
+        if (parse_buf(h.b, h.b.size(), d, err, 64) != 1) {
             ++g_failures;
             std::fprintf(stderr, "FAIL split.tensors.count=%llu: %s\n",
                          static_cast<unsigned long long>(tc), err.c_str());
@@ -348,7 +380,7 @@ static void test_validator_positives() {
         h.tensor("per_layer_token_embd.weight", 2, {128, 8}, GGML_TYPE_BF16, 64);
         const uint64_t ds = h.finish(64, 64 + 8 * 256);
         PleDesc d; std::string err;
-        CHECK(parse_buf(h.b, h.b.size(), d, err, 8));
+        CHECK(parse_buf(h.b, h.b.size(), d, err, 8) == 1);
         CHECK_EQ(d.data_off, ds + 64);
     }
     // Mini real table through the path wrapper.
@@ -362,8 +394,8 @@ static void test_validator_positives() {
         FILE* f = std::fopen(path, "wb");
         CHECK(f != nullptr);
         if (f) {
-            std::fwrite(h.b.data(), 1, h.b.size(), f);
-            std::fclose(f);
+            CHECK(std::fwrite(h.b.data(), 1, h.b.size(), f) == h.b.size());
+            CHECK(std::fclose(f) == 0);
             PleDesc d; std::string err;
             CHECK(parse_ple_gguf_file(path, d, err, kFixtureRows));
             CHECK_EQ(d.bytes, static_cast<uint64_t>(kFixtureRows) * 136ULL);
@@ -408,7 +440,9 @@ static void test_validator_negatives() {
     { Builder h; h.header(UINT64_MAX, 0); h.finish(32, 0);
       expect_reject("nt=huge", h.b, h.b.size()); }
     // Name / rank / shape.
-    expect_reject("wrong name", simple(GGML_TYPE_IQ4_NL, 64, 0, "embed_tokens.weight").b, 4096, 64);
+    { Builder h = simple(GGML_TYPE_IQ4_NL, 64, 0, "embed_tokens.weight");
+      h.finish(32, 64 * 72);
+      expect_reject_err("wrong name", h.b, h.b.size(), 64, "unexpected PLE tensor name"); }
     { Builder h = simple(GGML_TYPE_IQ4_NL, 64, 0, "per_layer_token_embd.weight", 1);
       h.finish(32, 64 * 72); expect_reject("ndim=1", h.b, h.b.size(), 64); }
     { Builder h = simple(GGML_TYPE_IQ4_NL, 64, 0, "per_layer_token_embd.weight", 3);
@@ -465,7 +499,7 @@ static void test_validator_negatives() {
     // bytes accepted, >= alignment rejected, nonzero byte rejected.
     { Builder hp = simple(GGML_TYPE_Q8_0, 64); hp.finish(32, 64 * 136, 16);
       PleDesc d; std::string err;
-      CHECK(parse_buf(hp.b, hp.b.size(), d, err, 64)); }
+      CHECK(parse_buf(hp.b, hp.b.size(), d, err, 64) == 1); }
     { Builder hp = simple(GGML_TYPE_Q8_0, 64); hp.finish(32, 64 * 136, 32);
       expect_reject("trailing >= alignment", hp.b, hp.b.size(), 64); }
     { Builder hp = simple(GGML_TYPE_Q8_0, 64); hp.finish(32, 64 * 136, 1); hp.b.back() = 0xFF;
