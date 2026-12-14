@@ -1,5 +1,13 @@
 #!/usr/bin/env bash
 # Run on one reserved sm_75 GPU. Private logs and logits stay in temporary storage.
+# Independence (Q4SM-41 F2): the reference case runs the serial path
+# (Q4SM_MOE_MERGE=0, PF_CHUNK=1, merged windows impossible); the candidates
+# run merged windows (merge 4/8, chunk 64). Each engine prefill prints one
+# [merge] line with the actual merged-window count, and this script asserts
+# reference=0 windows and candidates>0 (also for the dump runs), so a PASS
+# cannot silently come from both sides taking -- or both skipping -- the
+# merged path. Logits are dumped through the same prefill() (merged-window
+# grouping included), never through a private forward loop.
 set -euo pipefail
 engine=${1:?Usage: verify_sm75_s3_prefill.sh ENGINE MODEL PLE_GGUF}
 scratch=$(mktemp -d)
@@ -18,12 +26,37 @@ lines = [','.join(str(198 + (31*i + n) % 8192) for i in range(n)) + '\n'
 (root / 'short_ids').write_text(''.join(lines[:8]))
 (root / 'memcheck_ids').write_text(''.join(lines[:8] + lines[-1:]))
 PY
-for chunk in 1 64; do
-    export Q4SM_PF_CHUNK=$chunk
-    "$engine" "${args[@]}" --ids-file "$scratch/ids" >"$scratch/run.$chunk"
-    grep -Fxq "sm_75 S3: pf_chunk=$chunk mode=$Q4SM_IQ_MATMUL_MODE, nospec, no WY/drafter." "$scratch/run.$chunk"
-    "$engine" "${args[@]}" --ids-file "$scratch/short_ids" --dump-logits "$scratch/logits.$chunk" >"$scratch/dump.$chunk"
-done
+
+merged_windows() { grep -o 'windows=[0-9]*' "$1" | cut -d= -f2 | awk '{s += $1} END {print s + 0}'; }
+
+run_case() {
+    local name="$1" chunk="$2" merge="$3"
+    Q4SM_PF_CHUNK=$chunk Q4SM_MOE_MERGE=$merge "$engine" "${args[@]}" \
+        --ids-file "$scratch/ids" >"$scratch/run.$name" 2>&1
+    grep -Fxq "sm_75 S3: pf_chunk=$chunk mode=$Q4SM_IQ_MATMUL_MODE, nospec, no WY/drafter." "$scratch/run.$name"
+    local wins
+    wins=$(merged_windows "$scratch/run.$name")
+    if [[ $name == ref ]]; then
+        [[ $wins == 0 ]] || { echo "reference unexpectedly merged (windows=$wins)" >&2; exit 1; }
+    else
+        (( wins > 0 )) || { echo "candidate $name did not take merged path (windows=$wins)" >&2; exit 1; }
+    fi
+    echo "$name: merged windows=$wins"
+    Q4SM_PF_CHUNK=$chunk Q4SM_MOE_MERGE=$merge "$engine" "${args[@]}" \
+        --ids-file "$scratch/short_ids" --dump-logits "$scratch/logits.$name" >"$scratch/dump.$name" 2>&1
+    wins=$(merged_windows "$scratch/dump.$name")
+    if [[ $name == ref ]]; then
+        [[ $wins == 0 ]] || { echo "reference dump unexpectedly merged (windows=$wins)" >&2; exit 1; }
+    else
+        (( wins > 0 )) || { echo "candidate $name dump did not take merged path (windows=$wins)" >&2; exit 1; }
+    fi
+    echo "$name dump: merged windows=$wins"
+}
+
+run_case ref 1 0
+run_case cand4 64 4
+run_case cand8 64 8
+
 python3 - "$scratch" <<'PY'
 from pathlib import Path
 import re, struct, sys
@@ -35,35 +68,39 @@ def prompt_lengths(name):
 
 lengths = prompt_lengths('ids')
 short_lengths = prompt_lengths('short_ids')
-runs, rates, logits = [], [], []
-for chunk in (1, 64):
-    text = (root / f'run.{chunk}').read_text()
+cases = ('ref', 'cand4', 'cand8')
+runs, rates, logits = {}, {}, {}
+for case in cases:
+    text = (root / f'run.{case}').read_text()
     rows = re.findall(r'^ALL_NOSPEC_IDS:([0-9,]+)$', text, re.M)
     if len(rows) != len(lengths) or any(len(r.split(',')) != 8 for r in rows):
-        sys.exit('Incomplete token outputs')
-    runs.append(rows)
-    rates.append([float(x) for x in re.findall(r'^\[NOSPEC\].*prefill=([0-9.]+) tok/s', text, re.M)])
-    path = root / f'logits.{chunk}'
+        sys.exit(f'Incomplete token outputs for {case}')
+    runs[case] = rows
+    rates[case] = [float(x) for x in re.findall(r'^\[NOSPEC\].*prefill=([0-9.]+) tok/s', text, re.M)]
+    path = root / f'logits.{case}'
     with path.open('rb') as f:
         header = struct.unpack('<4I', f.read(16))
     if header != (0x474c3451, sum(short_lengths), 248320, 16) or path.stat().st_size != 16 + 2*header[1]*header[2]:
-        sys.exit('Incomplete logits dump')
-    logits.append(np.memmap(path, dtype='<f2', mode='r', offset=16, shape=header[1:3]))
-if any(len(r) != len(lengths) or not all(x > 0 for x in r) for r in rates):
-    sys.exit('Missing prefill throughput')
-print('prompt_tokens,serial_tok_s,batched_tok_s,speedup')
+        sys.exit(f'Incomplete logits dump for {case}')
+    logits[case] = np.memmap(path, dtype='<f2', mode='r', offset=16, shape=header[1:3])
+for case in cases:
+    if len(rates[case]) != len(lengths) or not all(x > 0 for x in rates[case]):
+        sys.exit(f'Missing prefill throughput for {case}')
+print('prompt_tokens,ref_serial_tok_s,cand4_tok_s,cand8_tok_s')
 pos = 0
 for i, n in enumerate(lengths):
-    if runs[0][i] != runs[1][i]:
-        sys.exit(f'Greedy token mismatch at prompt length {n}')
+    for cand in ('cand4', 'cand8'):
+        if runs['ref'][i] != runs[cand][i]:
+            sys.exit(f'Greedy token mismatch at prompt length {n} ({cand} vs ref)')
     if i < len(short_lengths):
-        for j in range(pos, pos+n):
-            a, b = (m[j] for m in logits)
-            if not np.isfinite(a).all() or not np.array_equal(a,b):
-                sys.exit(f'Logits mismatch or nonfinite value at prompt length {n}, row {j-pos}')
+        for cand in ('cand4', 'cand8'):
+            for j in range(pos, pos+n):
+                a, b = logits['ref'][j], logits[cand][j]
+                if not np.isfinite(a).all() or not np.array_equal(a, b):
+                    sys.exit(f'Logits mismatch or nonfinite value at prompt length {n}, row {j-pos} ({cand} vs ref)')
         pos += n
-    print(f'{n},{rates[0][i]},{rates[1][i]},{rates[1][i]/rates[0][i]:.3f}')
+    print(f"{n},{rates['ref'][i]},{rates['cand4'][i]},{rates['cand8'][i]}")
 PY
-compute-sanitizer --tool memcheck --padding 32 --error-exitcode 3 --log-file "$scratch/memcheck" \
+Q4SM_PF_CHUNK=64 Q4SM_MOE_MERGE=8 compute-sanitizer --tool memcheck --padding 32 --error-exitcode 3 --log-file "$scratch/memcheck" \
     "$engine" "${args[@]}" --ids-file "$scratch/memcheck_ids" >"$scratch/checked"
 grep -F 'ERROR SUMMARY: 0 errors' "$scratch/memcheck"
