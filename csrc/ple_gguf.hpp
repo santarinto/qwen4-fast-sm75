@@ -291,15 +291,17 @@ inline bool parse_ple_gguf(FILE* f, uint64_t file_size, PleDesc& out,
                     std::to_string(data_off) + ", " + std::to_string(end) +
                     ") but file_size=" + std::to_string(file_size));
     if (file_size != end) {
-        // Standard GGUF writers pad the final tensor to the alignment
-        // boundary with zeros; accept exactly that (< alignment zero bytes)
-        // and keep rejecting truncation and unrelated trailing data.
-        const uint64_t pad = file_size - end;
-        if (pad >= alignment)
+        // Standard GGUF writers pad the final tensor with zeros exactly to
+        // the alignment boundary; accept only that exact pad (file_size ==
+        // align_up(end, alignment)) and keep rejecting truncation and any
+        // shorter/longer/unrelated trailing data.
+        const uint64_t pad = (alignment - (end % alignment)) % alignment;
+        uint64_t aligned_end = 0;
+        if (!ple_checked_add_u64(end, pad, aligned_end) || file_size != aligned_end)
             return fail("PLE table size mismatch: " + where + " ends at " +
                         std::to_string(end) + " but file_size=" + std::to_string(file_size) +
-                        " (trailing " + std::to_string(pad) +
-                        " bytes exceed final alignment padding)");
+                        " (expected exact end or zero padding to " +
+                        std::to_string(aligned_end) + ")");
         if (fseeko(f, static_cast<int64_t>(end), SEEK_SET) != 0)
             return fail("cannot seek to final padding");
         uint8_t chunk[4096];
