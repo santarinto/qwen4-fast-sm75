@@ -17,6 +17,7 @@
 #include <cstring>
 #include <cstdint>
 #include <cmath>
+#include <limits>
 #include <string>
 #include <vector>
 #include <array>
@@ -38,6 +39,8 @@
 #endif
 
 #include "model_format_iq.hpp"
+#include "ple_gguf.hpp"
+#include "input_validation.hpp"
 #include "kernels_iq_sm86.cuh"
 #include "cpu_moe_iq.hpp"
 #include "sampling.cuh"
@@ -175,55 +178,134 @@ struct DFlashLayerIQ {
     GMat qkv, o, gu, dn;
 };
 
-// Parse GGUF header of ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf to locate raw IQ4_NL tensor offset!
-static uint64_t find_gguf_first_tensor_offset(const std::string& path, uint64_t& out_nbytes) {
-    FILE* f = fopen(path.c_str(), "rb");
-    if (!f) { fprintf(stderr, "Cannot open PLE GGUF %s\n", path.c_str()); std::exit(1); }
-    auto rd_u32 = [&]() { uint32_t v=0; if (fread(&v,4,1,f)!=1) exit(1); return v; };
-    auto rd_u64 = [&]() { uint64_t v=0; if (fread(&v,8,1,f)!=1) exit(1); return v; };
-    auto skip_str = [&]() { uint64_t l = rd_u64(); fseeko(f, (int64_t)l, SEEK_CUR); };
-    std::function<void(uint32_t)> skip_val = [&](uint32_t vt) {
-        if (vt==0||vt==1||vt==7) fseeko(f, 1, SEEK_CUR);
-        else if (vt==2||vt==3)   fseeko(f, 2, SEEK_CUR);
-        else if (vt==4||vt==5||vt==6) fseeko(f, 4, SEEK_CUR);
-        else if (vt==10||vt==11||vt==12) fseeko(f, 8, SEEK_CUR);
-        else if (vt==8) skip_str();
-        else if (vt==9) {
-            uint32_t et = rd_u32(); uint64_t n = rd_u64();
-            for (uint64_t i=0; i<n; ++i) skip_val(et);
+// PLE GGUF parsing/validation lives in ple_gguf.hpp (parse_ple_gguf,
+// called at the PLE load below). The old first-tensor-offset helper is
+// gone: it assumed IQ4_NL for every file and divided by a possibly-zero
+// block size for unknown types.
+
+// Host-RAM headroom for large pinned allocations (Q4SM-41 review): a
+// successful anonymous mmap reserves no physical pages, so the touch loop
+// below can still OOM-kill the process on a 20-38 GiB table. Compare the
+// page-rounded need plus a reserve against min(MemAvailable, cgroup v2
+// memory.max remaining) BEFORE any touch/register, and repeat the check
+// before the experts allocation (each check sees the previous pin already
+// reflected in MemAvailable, so sequential checks compose without double
+// counting). Unknown sources count as unbounded (exotic setups are not
+// blocked; the CUDA allocation error path remains as backstop).
+static inline uint64_t ple_page_round_up(uint64_t x) {
+    const uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    return (x > kMax - 4095ULL) ? kMax : ((x + 4095ULL) & ~4095ULL);
+}
+
+static inline uint64_t host_mem_available_bytes() {
+#if defined(__linux__)
+    FILE* f = std::fopen("/proc/meminfo", "r");
+    if (f) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), f)) {
+            if (std::strncmp(line, "MemAvailable:", 13) == 0) {
+                const unsigned long long kb = std::strtoull(line + 13, nullptr, 10);
+                std::fclose(f);
+                return kb * 1024ULL;
+            }
         }
+        std::fclose(f);
+    }
+#endif
+    return std::numeric_limits<uint64_t>::max();
+}
+
+static inline uint64_t cgroup_mem_remaining_bytes() {
+#if defined(__linux__)
+    std::string path;
+    {
+        std::ifstream in("/proc/self/cgroup");
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.rfind("0::", 0) == 0) { path = line.substr(3); break; }
+        }
+    }
+    if (path.empty()) return std::numeric_limits<uint64_t>::max();
+    const auto read_dec = [](const std::string& p, uint64_t& v, bool& is_max) {
+        std::ifstream in(p);
+        if (!in) return false;
+        std::string s;
+        if (!(in >> s)) return false;
+        if (s == "max") { is_max = true; return true; }
+        if (s.empty() || s.find_first_not_of("0123456789") != std::string::npos) return false;
+        v = std::strtoull(s.c_str(), nullptr, 10);
+        return true;
     };
-    char magic[4];
-    if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "GGUF", 4) != 0) {
-        fprintf(stderr, "Not a valid GGUF: %s\n", path.c_str()); std::exit(1);
+    uint64_t budget = std::numeric_limits<uint64_t>::max();
+    std::vector<std::string> parts;
+    {
+        std::stringstream ss(path);
+        std::string comp;
+        while (std::getline(ss, comp, '/'))
+            if (!comp.empty()) parts.push_back(comp);
     }
-    rd_u32(); // ver
-    uint64_t nt = rd_u64(), nkv = rd_u64();
-    uint64_t align = 32;
-    for (uint64_t i = 0; i < nkv; ++i) {
-        uint64_t kl = rd_u64();
-        std::string k(kl, '\0');
-        if (fread(&k[0], 1, kl, f) != kl) exit(1);
-        uint32_t vt = rd_u32();
-        if (k == "general.alignment" && vt == 4) align = rd_u32();
-        else skip_val(vt);
+    std::string cur;
+    for (size_t level = 0; level <= parts.size(); ++level) {
+        if (level > 0) cur += "/" + parts[level - 1];
+        const std::string dir = "/sys/fs/cgroup" + cur;
+        uint64_t limit = 0, current = 0;
+        bool is_max = false;
+        if (!read_dec(dir + "/memory.max", limit, is_max) || is_max) continue;
+        bool dummy_max = false;
+        if (!read_dec(dir + "/memory.current", current, dummy_max)) {
+            // Unknown charge: treat the budget as exhausted (conservative)
+            // instead of optimistically assuming current == 0, which
+            // would wave through allocations the cgroup cannot satisfy.
+            return 0;
+        }
+        // Reclaimable file cache is charged in current but the kernel drops
+        // it under pressure before OOM (the cached component MemAvailable
+        // already accounts for). Count only inactive_file as reclaimable --
+        // not all file-backed pages -- and keep the caller's reserve.
+        uint64_t inactive_file = 0;
+        {
+            std::ifstream st(dir + "/memory.stat");
+            std::string key;
+            uint64_t val = 0;
+            while (st >> key >> val) {
+                if (key == "inactive_file") { inactive_file = val; break; }
+            }
+        }
+        const uint64_t effective = current - std::min(inactive_file, current);
+        const uint64_t remaining = (limit > effective) ? (limit - effective) : 0;
+        if (remaining < budget) budget = remaining;
     }
-    uint64_t toff = 0, numel = 1;
-    uint32_t tt = 0;
-    for (uint64_t i = 0; i < nt; ++i) {
-        skip_str();
-        uint32_t nd = rd_u32();
-        uint64_t ne = 1;
-        for (uint32_t d = 0; d < nd; ++d) ne *= rd_u64();
-        uint32_t t = rd_u32();
-        uint64_t o = rd_u64();
-        if (i == 0) { toff = o; numel = ne; tt = t; }
-    }
-    uint64_t cur = (uint64_t)ftello(f);
-    uint64_t data_start = (cur + align - 1) & ~(align - 1);
-    fclose(f);
-    out_nbytes = (numel / ggml_blck_size(tt)) * ggml_type_size(tt);
-    return data_start + toff;
+    return budget;
+#else
+    return std::numeric_limits<uint64_t>::max();
+#endif
+}
+
+static inline void fmt_gib(char* buf, size_t n, uint64_t v) {
+    if (v == std::numeric_limits<uint64_t>::max())
+        std::snprintf(buf, n, "no-limit");
+    else
+        std::snprintf(buf, n, "%.3f GiB", v / 1073741824.0);
+}
+
+static inline bool pinned_headroom_ok(uint64_t need_bytes, const char* context) {
+    constexpr uint64_t kReserveBytes = 4ULL << 30;
+    const uint64_t need = ple_page_round_up(need_bytes);
+    const uint64_t avail = host_mem_available_bytes();
+    const uint64_t cg = cgroup_mem_remaining_bytes();
+    const uint64_t budget = std::min(avail, cg);
+    const bool ok = need <= budget && (budget - need) >= kReserveBytes;
+    char need_s[32], reserve_s[32], budget_s[32], avail_s[32], cg_s[32];
+    fmt_gib(need_s, sizeof(need_s), need);
+    fmt_gib(reserve_s, sizeof(reserve_s), kReserveBytes);
+    fmt_gib(budget_s, sizeof(budget_s), budget);
+    fmt_gib(avail_s, sizeof(avail_s), avail);
+    fmt_gib(cg_s, sizeof(cg_s), cg);
+    std::fprintf(stderr,
+        "[memcheck] %s: need=%s (+%s reserve) budget=%s (MemAvailable=%s, cgroup=%s) -> %s\n",
+        context, need_s, reserve_s, budget_s, avail_s, cg_s,
+        ok ? "ok" : "INSUFFICIENT");
+    return ok;
 }
 
 static inline bool alloc_numa_interleaved_mapped(uint8_t** out_host, size_t bytes) {
@@ -254,11 +336,21 @@ static inline bool alloc_numa_interleaved_mapped(uint8_t** out_host, size_t byte
         }
         (void)chunk;
         for (auto& th : ths) th.join();
-        if (cudaHostRegister(p, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) {
+        const cudaError_t reg_err =
+            cudaHostRegister(p, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped);
+        if (reg_err == cudaSuccess) {
             *out_host = reinterpret_cast<uint8_t*>(p);
             return true;
         }
+        std::fprintf(stderr, "cudaHostRegister(%zu bytes) failed: %s\n",
+                     bytes, cudaGetErrorString(reg_err));
+        (void)cudaGetLastError();
         munmap(p, bytes);
+        if (reg_err == cudaErrorMemoryAllocation) {
+            // Do not retry the same size through cudaHostAlloc: it would be
+            // handed the same overcommit and fail the same way.
+            return false;
+        }
     }
 #endif
     return cudaHostAlloc(out_host, bytes, cudaHostAllocMapped) == cudaSuccess;
@@ -357,9 +449,16 @@ struct Qwen4IQEngine {
     uint8_t* h_df_cb_uva    = nullptr; // zero-copy UVA for pred_cb + succ_cb (0 MiB VRAM!)
     const __nv_bfloat16 *d_df_pred_cb = nullptr, *d_df_succ_cb = nullptr;
 
-    // Zero-copy UVA PLE IQ4_NL table (11.52 GB host pinned RAM)
+    // Zero-copy UVA PLE table (IQ4_NL/Q8_0/BF16/F16 in pinned host RAM;
+    // size and element type come from the validated GGUF at load time)
     uint8_t* h_ple_uva      = nullptr;
-    const block_iq4_nl* d_ple_tbl = nullptr;
+    const uint8_t* d_ple_base = nullptr;      // device base for every type
+    PleDesc ple_desc{};                       // validated before the allocation
+    int64_t h_ple_mult[3]{};
+    int64_t h_ple_offs[PLE_NUM_HEADS]{};
+    int64_t h_ple_vsz[PLE_NUM_HEADS]{};
+    // Dictionaries captured from the .q4iq H2D staging buffer (one flag each).
+    bool has_ple_mult = false, has_ple_offs = false, has_ple_vsz = false;
 
     // Global tensors
     GMat w_lm_head, w_out_hc_down, w_out_hc_up;
@@ -471,6 +570,7 @@ struct Qwen4IQEngine {
     // the concatenated lists, split plain (count <= thresh) / pf (>) per
     // projection. All buffers sized for W = merge_slices * 64 rows.
     int merge_slices = 8; // Q4SM_MOE_MERGE slices per window (0/4/8; sm_75 prefill default 8, VRAM fallback to 4)
+    int merged_windows_run = 0, merged_slices_run = 0; // per-prefill() proof the merged path ran (S3 gate)
     int pf_gu_thresh = 16, pf_dn_thresh = 16;
     bool merged_stile_ok = false;
     int64_t* d_mg_tok_ids = nullptr;
@@ -925,6 +1025,24 @@ struct Qwen4IQEngine {
                     emb_ent.ggml_type);
             std::exit(1);
         }
+        // PLE hash dictionaries (.q4iq): I64 vectors of 3/16/16 entries,
+        // checked from the header here; the values are captured from the
+        // H2D staging buffer below and bounds-checked against the PLE
+        // table row count before the pinned allocation.
+        const struct { const char* name; size_t nbytes; } ple_dict_entries[] = {
+            {"ple.multipliers", 3 * sizeof(int64_t)},
+            {"ple.offsets", 16 * sizeof(int64_t)},
+            {"ple.vocab_sizes", 16 * sizeof(int64_t)},
+        };
+        for (const auto& de : ple_dict_entries) {
+            const auto& e = mf.entry(de.name);
+            if (e.ggml_type != GGML_TYPE_I64 || e.nbytes != de.nbytes || e.ndim != 1) {
+                fprintf(stderr, "ERROR: %s must be 1-D I64 with %zu bytes (got type=%u, %llu bytes, ndim=%u)\n",
+                        de.name, de.nbytes, e.ggml_type,
+                        static_cast<unsigned long long>(e.nbytes), e.ndim);
+                std::exit(1);
+            }
+        }
         bool embed_in_uva = force_embed_uva
                          || (eff_total_b < (20ULL << 30))
                          || (mf_total_bytes + (5120ULL << 20) > eff_total_b);
@@ -1026,6 +1144,20 @@ struct Qwen4IQEngine {
                 if (hbuf.size() < e.nbytes) hbuf.resize(e.nbytes);
                 mf.read_tensor_host(name, hbuf.data());
                 CUDA_CHECK(cudaMemcpy(d_dense_slab + cur, hbuf.data(), e.nbytes, cudaMemcpyHostToDevice));
+                if (name == "ple.multipliers" || name == "ple.offsets" ||
+                    name == "ple.vocab_sizes") {
+                    // Validate the same staging bytes that were just H2D'd.
+                    if (name == "ple.multipliers") {
+                        std::memcpy(h_ple_mult, hbuf.data(), 3 * sizeof(int64_t));
+                        has_ple_mult = true;
+                    } else if (name == "ple.offsets") {
+                        std::memcpy(h_ple_offs, hbuf.data(), 16 * sizeof(int64_t));
+                        has_ple_offs = true;
+                    } else {
+                        std::memcpy(h_ple_vsz, hbuf.data(), 16 * sizeof(int64_t));
+                        has_ple_vsz = true;
+                    }
+                }
                 dev_ptrs[name] = d_dense_slab + cur;
                 is_packed[name] = false;
                 cur += align256(e.nbytes);
@@ -1264,17 +1396,64 @@ struct Qwen4IQEngine {
             printf("Loaded refusal control vector (%s, scale=%.2f)\n", cvec_path.c_str(), cvec_scale_mult);
         }
 
-        // 4. Load PLE IQ4_NL table (11.52 GB) into zero-copy UVA pinned host RAM!
+        // 4. Load PLE table into zero-copy UVA pinned host RAM. The GGUF is
+        //    fully validated (type/dims/interval, ple_gguf.hpp) and the
+        //    .q4iq dictionaries are bounds-checked against its row count
+        //    BEFORE the multi-GiB pinned allocation; the device pointer is
+        //    only ever cast according to the validated type. Allocation
+        //    and stream policy are unchanged (anonymous mapped + register,
+        //    main stream); only the element type dispatch is new.
         {
             double tp = now_sec();
-            uint64_t ple_bytes = 0;
-            uint64_t ple_off = find_gguf_first_tensor_offset(ple_gguf_path, ple_bytes);
-            if (!alloc_numa_interleaved_mapped(&h_ple_uva, ple_bytes)) {
-                fprintf(stderr, "ERROR: Failed to allocate pinned PLE buffer (%.2f GiB)\n", ple_bytes / 1073741824.0);
+            FILE* pf = fopen(ple_gguf_path.c_str(), "rb");
+            if (!pf) { fprintf(stderr, "Cannot open PLE GGUF %s\n", ple_gguf_path.c_str()); std::exit(1); }
+            uint64_t pf_size = 0;
+            std::string ple_err;
+            PleDesc desc{};
+            if (!ple_file_size(pf, pf_size, ple_err) ||
+                !parse_ple_gguf(pf, pf_size, desc, ple_err)) {
+                fprintf(stderr, "ERROR: Invalid PLE GGUF %s: %s\n",
+                        ple_gguf_path.c_str(), ple_err.c_str());
+                fclose(pf);
                 std::exit(1);
             }
-            FILE* pf = fopen(ple_gguf_path.c_str(), "rb");
-            fseeko(pf, (int64_t)ple_off, SEEK_SET);
+            if (!has_ple_mult || !has_ple_offs || !has_ple_vsz) {
+                fprintf(stderr, "ERROR: PLE dictionaries were not captured from .q4iq\n");
+                fclose(pf);
+                std::exit(1);
+            }
+            if (!validate_ple_hash_arrays(h_ple_mult, h_ple_offs, h_ple_vsz,
+                                          static_cast<int64_t>(desc.rows), ple_err)) {
+                fprintf(stderr, "ERROR: PLE dictionaries do not fit the table in %s: %s\n",
+                        ple_gguf_path.c_str(), ple_err.c_str());
+                fclose(pf);
+                std::exit(1);
+            }
+            ple_desc = desc;
+            const size_t ple_bytes = static_cast<size_t>(desc.bytes);
+            if (!pinned_headroom_ok(desc.bytes, "PLE table")) {
+                fprintf(stderr, "ERROR: Insufficient host RAM headroom for pinned PLE table (see [memcheck] above; refusing to touch %zu bytes)\n",
+                        ple_bytes);
+                fclose(pf);
+                std::exit(1);
+            }
+            if (!alloc_numa_interleaved_mapped(&h_ple_uva, ple_bytes)) {
+                fprintf(stderr, "ERROR: Failed to allocate pinned PLE buffer (%.2f GiB)\n", ple_bytes / 1073741824.0);
+                fclose(pf);
+                std::exit(1);
+            }
+            // BF16/F16 kernels issue 128-bit loads: the pinned base must be
+            // 16 B-aligned (mmap/cudaHostAllocMapped both guarantee far more).
+            if ((reinterpret_cast<uintptr_t>(h_ple_uva) & 15u) != 0) {
+                fprintf(stderr, "ERROR: PLE pinned base is not 16B-aligned\n");
+                fclose(pf);
+                std::exit(1);
+            }
+            if (fseeko(pf, static_cast<int64_t>(desc.data_off), SEEK_SET) != 0) {
+                fprintf(stderr, "ERROR: Cannot seek to PLE data in %s\n", ple_gguf_path.c_str());
+                fclose(pf);
+                std::exit(1);
+            }
             size_t done = 0;
             while (done < ple_bytes) {
                 size_t chunk = std::min<size_t>(ple_bytes - done, 256ULL << 20);
@@ -1285,14 +1464,22 @@ struct Qwen4IQEngine {
             fclose(pf);
             void* dev_p = nullptr;
             CUDA_CHECK(cudaHostGetDevicePointer(&dev_p, h_ple_uva, 0));
-            d_ple_tbl = reinterpret_cast<const block_iq4_nl*>(dev_p);
-            printf("Loaded PLE IQ4_NL table (%.2f GiB) into zero-copy UVA RAM in %.2fs\n",
-                   ple_bytes / 1073741824.0, now_sec() - tp);
+            d_ple_base = reinterpret_cast<const uint8_t*>(dev_p);
+            const char* ple_tname = "IQ4_NL";
+            switch (desc.type) {
+                case GGML_TYPE_Q8_0: ple_tname = "Q8_0"; break;
+                case GGML_TYPE_BF16: ple_tname = "BF16"; break;
+                case GGML_TYPE_F16: ple_tname = "F16"; break;
+                default: break;
+            }
+            printf("Loaded PLE %s table (%.2f GiB, %llu rows) into zero-copy UVA RAM in %.2fs\n",
+                   ple_tname, ple_bytes / 1073741824.0,
+                   static_cast<unsigned long long>(desc.rows), now_sec() - tp);
         }
 
         // 5. Auto-select highest-precision KV mode & allocate states + KV + scratch!
         max_seq = req_max_seq;
-        max_groups = (max_seq + 3) / 4;
+        max_groups = (int)(((int64_t)max_seq + 3) / 4);  // overflow-free (max_seq is capped upstream)
         if (req_kv_mode >= 0) {
             kv_mode = req_kv_mode;
         } else {
@@ -1336,9 +1523,19 @@ struct Qwen4IQEngine {
             }
         }
         bool want_hybrid = (all_exp_aligned_bytes > avail_for_exp) && all_hybrid;
+        // Decide hybrid before subtracting the staging reserve / building
+        // the partition: if the host-RAM headroom check disables hybrid,
+        // the reserve stays in the placement budget (review: stage_reserve
+        // is only needed while hybrid staging is actually planned).
+        if (want_hybrid && !pinned_headroom_ok(all_exp_aligned_bytes, "hybrid experts (all)")) {
+            fprintf(stderr, "Hybrid experts: insufficient host RAM headroom, falling back to static UVA\n");
+            want_hybrid = false;
+        }
         size_t stage_reserve = want_hybrid ? (2ULL * PF_STAGE_CAP * max_bsz_a + (4ULL << 20)) : 0ULL;
+        bool reserve_subtracted = false;
         if (want_hybrid && avail_for_exp > stage_reserve + (256ULL << 20)) {
             avail_for_exp -= stage_reserve;
+            reserve_subtracted = true;
         } else {
             want_hybrid = false;
         }
@@ -1375,24 +1572,30 @@ struct Qwen4IQEngine {
                     order.push_back({l, e});
         }
 
-        // Partition experts into VRAM vs Host RAM
+        // Partition experts into VRAM vs Host RAM. Rebuilt if hybrid is
+        // abandoned after the staging reserve was subtracted, so the
+        // reserve returns to the placement budget in that case.
         std::vector<bool> in_vram(NUM_LAYERS * NUM_EXPERTS, false);
         size_t vram_exp_bytes = 0, uva_exp_bytes = 0;
-        vram_experts = 0;
-        for (const auto& le : order) {
-            size_t bsz = align256(layers[le.first].blob_bytes);
-            if (vram_exp_bytes + bsz <= avail_for_exp) {
-                in_vram[le.first * 256 + le.second] = true;
-                vram_exp_bytes += bsz;
-                vram_experts++;
-            } else {
-                uva_exp_bytes += bsz;
+        auto build_partition = [&]() {
+            std::fill(in_vram.begin(), in_vram.end(), false);
+            vram_exp_bytes = 0;
+            uva_exp_bytes = 0;
+            vram_experts = 0;
+            for (const auto& le : order) {
+                size_t bsz = align256(layers[le.first].blob_bytes);
+                if (vram_exp_bytes + bsz <= avail_for_exp) {
+                    in_vram[le.first * 256 + le.second] = true;
+                    vram_exp_bytes += bsz;
+                    vram_experts++;
+                } else {
+                    uva_exp_bytes += bsz;
+                }
             }
-        }
+        };
+        build_partition();
 
         double te = now_sec();
-        if (vram_exp_bytes > 0) CUDA_CHECK(cudaMalloc(&d_exp_vram, vram_exp_bytes));
-
         if (want_hybrid) {
             // NUMA-interleaved pinned host allocation for ALL experts (4x higher RAM BW on multi-NUMA EPYC, 0 D2H on eviction!)
             if (alloc_numa_interleaved_mapped(&h_exp_all, all_exp_aligned_bytes)) {
@@ -1401,12 +1604,24 @@ struct Qwen4IQEngine {
                 CUDA_CHECK(cudaHostGetDevicePointer(&dp, h_exp_all, 0));
                 d_exp_uva_dev = reinterpret_cast<uint8_t*>(dp);
             } else {
-                // Low host RAM fallback -> standard static UVA
+                // Low host RAM fallback -> standard static UVA. Return the
+                // staging reserve and rebuild the partition before the
+                // d_exp_vram allocation below.
                 cudaGetLastError();
                 want_hybrid = false;
+                if (reserve_subtracted) {
+                    avail_for_exp += stage_reserve;
+                    reserve_subtracted = false;
+                }
+                build_partition();
             }
         }
+        if (vram_exp_bytes > 0) CUDA_CHECK(cudaMalloc(&d_exp_vram, vram_exp_bytes));
         if (!hybrid_offload && uva_exp_bytes > 0) {
+            if (!pinned_headroom_ok(uva_exp_bytes, "static UVA experts")) {
+                fprintf(stderr, "ERROR: Insufficient host RAM headroom for static UVA experts (see [memcheck] above)\n");
+                std::exit(1);
+            }
             CUDA_CHECK(cudaHostAlloc(&h_exp_uva, uva_exp_bytes, cudaHostAllocMapped));
             void* dp = nullptr;
             CUDA_CHECK(cudaHostGetDevicePointer(&dp, h_exp_uva, 0));
@@ -2312,8 +2527,8 @@ struct Qwen4IQEngine {
             auto run_pre = [&]() {
             // Layer 1 PLE (BEFORE layer 1's attn_hyper_connection!)
             if (l == 1) {
-                k_ple_iq4_nl_lookup<<<dim3(B, 16), 128, 0, stream>>>(
-                    tok_src, d_ple_prev, d_ple_mult, d_ple_offs, d_ple_vsz, d_ple_tbl, d_ple_emb, ts);
+                launch_ple_lookup(B, tok_src, d_ple_prev, d_ple_mult, d_ple_offs, d_ple_vsz,
+                                  ple_desc.type, d_ple_base, d_ple_emb, ts, stream);
                 matmul_iq(w_ple_key, d_ple_emb, nullptr, d_ple_k, B, false, false, exact_path);
                 matmul_iq(w_ple_val, d_ple_emb, nullptr, d_ple_v, B, false, false, exact_path);
                 k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(d_ple_k, w_ple_nk, d_ple_kn, nullptr);
@@ -2940,6 +3155,8 @@ struct Qwen4IQEngine {
     // Defined right below in global scope (tiny 20-line kernel)
     void launch_output_hc_and_lmhead(const __nv_bfloat16* norm_src, int lm_B);
     void dump_logits(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_path);
+    void emit_dump_logits(FILE* fout, const __nv_bfloat16* normed_rows, int rows,
+                          float* d_f32, __half* d_f16, std::vector<uint16_t>& host, int cap_rows);
     void launch_acc_exp_hist(int layer, int B);
     void enable_expert_profiler() {
         if (!d_exp_hist) {
@@ -3237,18 +3454,37 @@ struct Qwen4IQEngine {
         // Match serial attention selection at the dense-to-sparse transition.
         int remaining = total - first;
         if (is_sm75 && first < 2051) remaining = std::min(remaining, 2051 - first);
+        // Defense in depth (Q4SM-41 P0): never slice past max_seq even if a
+        // caller hands an over-long prompt (validated prompts never do).
+        remaining = std::min(remaining, std::max(0, max_seq - first));
         return std::min(cap, remaining);
     }
 
-    int64_t prefill(const std::vector<int64_t>& ids, std::mt19937_64* rng = nullptr) {
+    int64_t prefill(const std::vector<int64_t>& ids, std::mt19937_64* rng = nullptr,
+                    FILE* dump_fout = nullptr, float* dump_f32 = nullptr, __half* dump_f16 = nullptr,
+                    std::vector<uint16_t>* dump_host = nullptr, int dump_cap = 0) {
         reset_state();
+        merged_windows_run = 0;
+        merged_slices_run = 0;
         int N = (int)ids.size();
+        if (N <= 0) {
+            // No stale d_out_ids read for an empty prompt (prompts are
+            // validated upstream; EOS is the documented start fallback).
+            std::fprintf(stderr, "[merge] windows=0 slices=0 merge_slices=%d pf_chunk=%d (empty prompt)\n",
+                         merge_slices, pf_chunk);
+            return PLE_EOS_ID;
+        }
         if (hybrid_offload) {
             memset(h_pf_prompt_hits, 0, sizeof(h_pf_prompt_hits));
         }
         int df_win_start = std::max(0, N - DF_SLIDING_WIN);
         for (int p = 0, B; p < N; p += B) {
             B = prefill_rows(p, N, pf_chunk);
+            if (B <= 0) {
+                std::fprintf(stderr, "ERROR: prefill_rows returned %d at p=%d (N=%d max_seq=%d)\n",
+                             B, p, N, max_seq);
+                std::exit(1);
+            }
             PoolGuard _pg_tail(cpu_pool, hybrid_offload && B <= 8);
             bool is_last = (p + B == N);
             bool sparse  = (p + B > 2051);
@@ -3259,6 +3495,7 @@ struct Qwen4IQEngine {
                 int rows_h[8]; int ns = 0; int tmp = p;
                 while (ns < merge_slices && tmp < N) {
                     int r = prefill_rows(tmp, N, pf_chunk);
+                    if (r <= 0) break;
                     rows_h[ns++] = r;
                     tmp += r;
                     if (r < pf_chunk || tmp == 2051) break;
@@ -3267,8 +3504,18 @@ struct Qwen4IQEngine {
                     int W = tmp - p;
                     bool win_last = (tmp == N);
                     bool win_sparse = (p + rows_h[0] > 2051);
+                    merged_windows_run++;
+                    merged_slices_run += ns;
                     CUDA_CHECK(cudaMemcpyAsync(d_mg_tok_ids, ids.data() + p, W * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
                     forward_target_body(W, false, win_sparse, nullptr, p, win_last, false, true, rows_h, ns);
+                    if (dump_fout) {
+                        int soff = 0;
+                        for (int s = 0; s < ns; ++s) {
+                            emit_dump_logits(dump_fout, d_mg_normed + (size_t)soff * HC_DIM, rows_h[s],
+                                             dump_f32, dump_f16, *dump_host, dump_cap);
+                            soff += rows_h[s];
+                        }
+                    }
                     if (has_dflash && d_mg_taps != nullptr) {
                         int off = 0;
                         for (int s = 0; s < ns; ++s) {
@@ -3287,6 +3534,7 @@ struct Qwen4IQEngine {
             }
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, ids.data() + p, B * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
             forward_target_body(B, false, sparse, nullptr, p, is_last);
+            if (dump_fout) emit_dump_logits(dump_fout, d_normed, B, dump_f32, dump_f16, *dump_host, dump_cap);
             if (hybrid_offload && B <= 8) CUDA_CHECK(cudaStreamSynchronize(stream));
             if (has_dflash && p + B > df_win_start) {
                 int skip = std::max(0, df_win_start - p);
@@ -3308,6 +3556,8 @@ struct Qwen4IQEngine {
             // Promote this prompt's hottest cold experts into VRAM BEFORE Token 1 decode!
             maybe_adapt_vram_cache(192, 0.60f, true, false);
         }
+        std::fprintf(stderr, "[merge] windows=%d slices=%d merge_slices=%d pf_chunk=%d\n",
+                     merged_windows_run, merged_slices_run, merge_slices, pf_chunk);
         return next_tok;
     }
 
@@ -3318,6 +3568,10 @@ struct Qwen4IQEngine {
     ) {
         const bool use_sampling = (enable_sampling && sample_cfg.temp > 0.0f);
         std::mt19937_64 rng(sample_cfg.seed);
+        pf_sec = 0.0;
+        dec_sec = 1e-9;
+        // max_new < 1 emits nothing (prompts validated upstream; defense here).
+        if (max_new < 1 || prompt_ids.empty()) return {};
         double t0 = now_sec();
         int64_t tok = prefill(prompt_ids, &rng);
         pf_sec = now_sec() - t0;
@@ -3414,6 +3668,11 @@ struct Qwen4IQEngine {
     ) {
         const bool use_sampling = (enable_sampling && sample_cfg.temp > 0.0f);
         std::mt19937_64 rng(sample_cfg.seed);
+        pf_sec = 0.0;
+        dec_sec = 1e-9;
+        avg_accept = 1.0;
+        // max_new < 1 emits nothing (prompts validated upstream; defense here).
+        if (max_new < 1 || prompt_ids.empty()) return {};
         double t0 = now_sec();
         int64_t anchor = prefill(prompt_ids, &rng);
         pf_sec = now_sec() - t0;
@@ -3831,6 +4090,34 @@ __global__ void __launch_bounds__(256) k_f32_to_f16_vec_iq(
     if (i < n) dst[i] = __float2half_rn(src[i]);
 }
 
+// Dump one slice's final-normed rows as FP16 logits. Defined here (after
+// k_out_hc_silu_256/k_f32_to_f16_vec_iq) because prefill() sits earlier in
+// the file; called from prefill() so dumps run through the production
+// path including merged windows (rows live in d_mg_normed at slice
+// offsets there). Processes at most cap_rows at a time on the shared
+// hc/lm_head scratch (sized for pf_chunk rows).
+void Qwen4IQEngine::emit_dump_logits(FILE* fout, const __nv_bfloat16* normed_rows, int rows,
+                                     float* d_f32, __half* d_f16, std::vector<uint16_t>& host, int cap_rows) {
+    if (cap_rows <= 0) cap_rows = rows;
+    for (int off = 0; off < rows; off += cap_rows) {
+        const int cur = std::min(cap_rows, rows - off);
+        const __nv_bfloat16* src = normed_rows + (size_t)off * HC_DIM;
+        matmul_iq(w_out_hc_down, src, nullptr, d_hc_down_inj_f32, cur, true, false, true);
+        k_out_hc_silu_256<<<cur, 256, 0, stream>>>(d_hc_down_inj_f32, d_hc_down);
+        matmul_iq(w_out_hc_up, d_hc_down, nullptr, d_hc_up, cur, false, false, true);
+        k_hc_mix_finalize_q8<<<cur, 256, 0, stream>>>(src, d_hc_up, d_mixed, d_q8_2048);
+        matmul_iq(w_lm_head, d_mixed, d_q8_2048, d_f32, cur, true, false, true);
+        const size_t tot = (size_t)cur * VOCAB_SIZE;
+        k_f32_to_f16_vec_iq<<<(tot + 255) / 256, 256, 0, stream>>>(d_f32, d_f16, tot);
+        CUDA_CHECK(cudaMemcpyAsync(host.data(), d_f16, tot * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (std::fwrite(host.data(), sizeof(uint16_t), tot, fout) != tot) {
+            std::fprintf(stderr, "ERROR: short write to logits dump (%zu values requested)\n", tot);
+            std::exit(1);
+        }
+    }
+}
+
 void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_path) {
     PoolGuard _pg(cpu_pool, hybrid_offload);
     const int CHUNK = is_sm75 ? pf_chunk : 8;
@@ -3839,7 +4126,10 @@ void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts
     FILE* fout = fopen(out_path.c_str(), "wb");
     if (!fout) { fprintf(stderr, "Cannot open %s for writing\n", out_path.c_str()); std::exit(1); }
     uint32_t hdr[4] = {0x474C3451u, total_toks, (uint32_t)VOCAB_SIZE, 16u}; // "Q4LG", N, V, FP16
-    fwrite(hdr, sizeof(uint32_t), 4, fout);
+    if (std::fwrite(hdr, sizeof(uint32_t), 4, fout) != 4) {
+        std::fprintf(stderr, "ERROR: short write to logits dump header\n");
+        std::exit(1);
+    }
 
     float* d_logits_f32 = nullptr;
     __half* d_logits_f16 = nullptr;
@@ -3847,29 +4137,17 @@ void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts
     CUDA_CHECK(cudaMalloc(&d_logits_f16, (size_t)CHUNK * VOCAB_SIZE * sizeof(__half)));
     std::vector<uint16_t> h_f16((size_t)CHUNK * VOCAB_SIZE);
 
+    // Dumps go through the real prefill() path (merged windows included)
+    // instead of a private forward loop, so dumped logits always describe
+    // the production path (Q4SM-41 F2).
     double t0 = now_sec();
     for (const auto& pr : prompts) {
-        reset_state();
-        int N = (int)pr.size();
-        for (int p = 0, C; p < N; p += C) {
-            C = prefill_rows(p, N, CHUNK);
-            CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, pr.data() + p, (size_t)C * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(d_pos, &p, sizeof(int), cudaMemcpyHostToDevice, stream));
-            bool sparse = (p + C > 2051);
-            forward_target_body(C, false, sparse, is_sm75 ? nullptr : d_pos, p, false);
-            matmul_iq(w_out_hc_down, d_normed, nullptr, d_hc_down_inj_f32, C, true, false, true);
-            k_out_hc_silu_256<<<C, 256, 0, stream>>>(d_hc_down_inj_f32, d_hc_down);
-            matmul_iq(w_out_hc_up, d_hc_down, nullptr, d_hc_up, C, false, false, true);
-            k_hc_mix_finalize_q8<<<C, 256, 0, stream>>>(d_normed, d_hc_up, d_mixed, d_q8_2048);
-            matmul_iq(w_lm_head, d_mixed, d_q8_2048, d_logits_f32, C, true, false, true);
-            size_t tot = (size_t)C * VOCAB_SIZE;
-            k_f32_to_f16_vec_iq<<<(tot + 255) / 256, 256, 0, stream>>>(d_logits_f32, d_logits_f16, tot);
-            CUDA_CHECK(cudaMemcpyAsync(h_f16.data(), d_logits_f16, tot * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            fwrite(h_f16.data(), sizeof(uint16_t), tot, fout);
-        }
+        prefill(pr, nullptr, fout, d_logits_f32, d_logits_f16, &h_f16, CHUNK);
     }
-    fclose(fout);
+    if (std::fclose(fout) != 0) {
+        std::fprintf(stderr, "ERROR: failed to flush/close logits dump %s\n", out_path.c_str());
+        std::exit(1);
+    }
     CUDA_CHECK(cudaFree(d_logits_f32));
     CUDA_CHECK(cudaFree(d_logits_f16));
     printf("[KLD] Dumped %u x %d FP16 logits to %s in %.2fs\n", total_toks, VOCAB_SIZE, out_path.c_str(), now_sec() - t0);
@@ -3881,10 +4159,10 @@ void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts
 // ============================================================================
 static std::vector<int64_t> parse_i64_csv(const std::string& s) {
     std::vector<int64_t> v;
-    std::stringstream ss(s);
-    std::string item;
-    while (std::getline(ss, item, ',')) {
-        if (!item.empty()) v.push_back(std::stoll(item));
+    std::string err;
+    if (!parse_i64_csv_strict(s, v, err)) {
+        std::fprintf(stderr, "ERROR: invalid integer list '%s': %s\n", s.c_str(), err.c_str());
+        std::exit(1);
     }
     return v;
 }
@@ -3917,18 +4195,28 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : ""; };
+        auto cli_int = [&](const char* flag) -> int {
+            const std::string s = next();
+            int v = 0;
+            std::string err;
+            if (!parse_cli_int(s, v, err)) {
+                std::fprintf(stderr, "ERROR: %s: %s\n", flag, err.c_str());
+                std::exit(1);
+            }
+            return v;
+        };
         if      (a == "--model")           model_path   = next();
         else if (a == "--ple-gguf")        ple_path     = next();
         else if (a == "--dflash")          dflash_path  = next();
-        else if (a == "--df-vocab")        df_vocab     = std::stoi(next());
+        else if (a == "--df-vocab")        df_vocab     = cli_int("--df-vocab");
         else if (a == "--df-conf")         df_conf      = std::stof(next());
         else if (a == "--no-tree")         use_tree     = false;
         else if (a == "--tree-temp")       tree_temp    = std::stof(next());
         else if (a == "--tree-temp-sample") tree_temp_sample = std::stof(next());
         else if (a == "--tree-decay")      tree_decay   = std::stof(next());
-        else if (a == "--tree-max-width")  tree_max_width = std::stoi(next());
+        else if (a == "--tree-max-width")  tree_max_width = cli_int("--tree-max-width");
         else if (a == "--tree-stop-p")     tree_stop_p  = std::stof(next());
-        else if (a == "--suffix-n")        suffix_ngram = std::stoi(next());
+        else if (a == "--suffix-n")        suffix_ngram = cli_int("--suffix-n");
         else if (a == "--cvec")            cvec_path    = next();
         else if (a == "--cvec-scale")      cvec_scale   = std::stof(next());
         else if (a == "--expert-profile")  exp_prof     = next();
@@ -3941,7 +4229,7 @@ int main(int argc, char** argv) {
         else if (a == "--allow-sampling")  allow_sampling = true;
         else if (a == "--temp")            { sample_cfg.temp = std::stof(next()); if (sample_cfg.temp > 0.0f) allow_sampling = true; }
         else if (a == "--top-p")           sample_cfg.top_p = std::stof(next());
-        else if (a == "--top-k")           sample_cfg.top_k = std::stoi(next());
+        else if (a == "--top-k")           sample_cfg.top_k = cli_int("--top-k");
         else if (a == "--seed")            sample_cfg.seed  = (uint64_t)std::stoull(next());
         else if (a == "--mode")            mode         = next();
         else if (a == "--ids")             ids_str      = next();
@@ -3949,16 +4237,28 @@ int main(int argc, char** argv) {
         else if (a == "--ids-file" || a == "--prompts-file") ids_file = next();
         else if (a == "--quiet")           { /* accepted for eval_accuracy.py compatibility */ }
         else if (a == "--stop-ids")        stop_str     = next();
-        else if (a == "--max-seq")         max_seq      = std::stoi(next());
-        else if (a == "--max-new")         max_new      = std::stoi(next());
-        else if (a == "--vram-reserve-mb") vram_res     = std::stoi(next());
-        else if (a == "--force-vram-mb")   force_vram   = std::stoi(next());
+        else if (a == "--max-seq")         max_seq      = cli_int("--max-seq");
+        else if (a == "--max-new")         max_new      = cli_int("--max-new");
+        else if (a == "--vram-reserve-mb") vram_res     = cli_int("--vram-reserve-mb");
+        else if (a == "--force-vram-mb")   force_vram   = cli_int("--force-vram-mb");
         else if (a == "--kv") {
             std::string km = next();
             if      (km == "bf16") kv_mode = 0;
             else if (km == "int8") kv_mode = 1;
             else if (km == "int4") kv_mode = 2;
             else                   kv_mode = -1;
+        }
+    }
+
+    {
+        std::string verr;
+        if (!validate_max_seq(max_seq, verr)) {
+            std::fprintf(stderr, "ERROR: --max-seq: %s\n", verr.c_str());
+            return 1;
+        }
+        if (!validate_max_new(max_new, verr)) {
+            std::fprintf(stderr, "ERROR: --max-new: %s\n", verr.c_str());
+            return 1;
         }
     }
 
@@ -4011,6 +4311,17 @@ int main(int argc, char** argv) {
             }
         } else {
             kprompts.push_back(parse_i64_csv(ids_str));
+        }
+        if (kprompts.empty()) {
+            std::fprintf(stderr, "ERROR: dump: no prompts (empty ids input)\n");
+            return 1;
+        }
+        for (size_t pi = 0; pi < kprompts.size(); ++pi) {
+            std::string verr;
+            if (!validate_prompt_ids(kprompts[pi], max_seq, VOCAB_SIZE, verr)) {
+                std::fprintf(stderr, "ERROR: dump prompt %zu: %s\n", pi, verr.c_str());
+                return 1;
+            }
         }
         eng.dump_logits(kprompts, dump_logits);
         return 0;
@@ -4073,11 +4384,15 @@ int main(int argc, char** argv) {
                 fflush(stdout);
                 continue;
             }
-            auto req_prompt = parse_i64_csv(req_ids_str);
-            if (req_prompt.empty()) {
-                printf("ERR empty_prompt\n");
-                fflush(stdout);
-                continue;
+            std::vector<int64_t> req_prompt;
+            {
+                std::string perr;
+                if (!parse_i64_csv_strict(req_ids_str, req_prompt, perr) ||
+                    !validate_prompt_ids(req_prompt, eng.max_seq, VOCAB_SIZE, perr)) {
+                    printf("ERR bad_prompt %s\n", perr.c_str());
+                    fflush(stdout);
+                    continue;
+                }
             }
             int avail = eng.max_seq - (int)req_prompt.size() - 16;
             if (avail < 1) {
@@ -4085,9 +4400,21 @@ int main(int argc, char** argv) {
                 fflush(stdout);
                 continue;
             }
-            if (req_max_new < 1) req_max_new = 1;
+            if (req_max_new < 1) {
+                printf("ERR bad_max_new %d\n", req_max_new);
+                fflush(stdout);
+                continue;
+            }
             if (req_max_new > avail) req_max_new = avail;
-            auto req_stops = (req_stops_str == "-") ? stop_ids : parse_i64_csv(req_stops_str);
+            std::vector<int64_t> req_stops = stop_ids;
+            if (req_stops_str != "-") {
+                std::string perr;
+                if (!parse_i64_csv_strict(req_stops_str, req_stops, perr)) {
+                    printf("ERR bad_stop_ids %s\n", perr.c_str());
+                    fflush(stdout);
+                    continue;
+                }
+            }
             double pf_s = 1e-9, dec_s = 1e-9, avg_acc = 1.0;
             std::vector<int64_t> out;
             if (req_mode == "nospec" || !eng.has_dflash) {
@@ -4120,6 +4447,18 @@ int main(int argc, char** argv) {
         }
     } else {
         prompts.push_back(parse_i64_csv(ids_str));
+    }
+
+    if (prompts.empty()) {
+        std::fprintf(stderr, "ERROR: no prompts (empty ids input)\n");
+        return 1;
+    }
+    for (size_t pi = 0; pi < prompts.size(); ++pi) {
+        std::string verr;
+        if (!validate_prompt_ids(prompts[pi], max_seq, VOCAB_SIZE, verr)) {
+            std::fprintf(stderr, "ERROR: prompt %zu: %s\n", pi, verr.c_str());
+            return 1;
+        }
     }
 
     for (size_t pi = 0; pi < prompts.size(); ++pi) {

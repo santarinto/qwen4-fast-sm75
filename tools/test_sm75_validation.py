@@ -95,5 +95,52 @@ class AccuracyModeTests(unittest.TestCase):
         self.assertEqual(result['CUSTOM']['mode'], 'nospec')
 
 
+class S3DumpIndexingTests(unittest.TestCase):
+    """Simulator for the S3 compare-block row indexing (review on 705af7e).
+
+    Dump rows are laid out by the dump prompt lengths, not the generation
+    lengths. The pre-fix loop advanced its dump offset by generation
+    lengths and walked off the end of the 2657-row dump at prompt 2051
+    even under perfect parity.
+    """
+
+    GEN = (1, 7, 8, 16, 63, 64, 65, 129, 2050, 2051, 2052, 2116)
+    DUMP = (1, 7, 8, 16, 63, 64, 65, 129, 255, 256, 257, 511, 512, 513)
+
+    def test_legacy_indexing_overruns_dump(self):
+        total = sum(self.DUMP)
+        pos, over = 0, False
+        for i, n in enumerate(self.GEN):
+            if i < len(self.DUMP):
+                if pos + n > total:
+                    over = True
+                pos += n
+        self.assertTrue(over)
+        self.assertEqual(total, 2657)
+
+    def test_dump_indexing_partitions_rows_exactly(self):
+        total = sum(self.DUMP)
+        pos, seen = 0, []
+        for n in self.DUMP:
+            seen.extend(range(pos, pos + n))
+            pos += n
+        self.assertEqual(pos, total)
+        self.assertEqual(seen, list(range(total)))
+
+    def test_s3_script_indexes_logits_by_dump_lengths(self):
+        script = (ROOT / 'tools/verify_sm75_s3_prefill.sh').read_text()
+        # The generation-lengths loop must not touch the logits dumps at
+        # all (that reuse was the ad1e8b4 regression); the separate
+        # dump-lengths loop below it owns the dump offset and must assert
+        # exact exhaustion of the dump row count.
+        gen_loop = script.split('for i, n in enumerate(lengths):', 1)[1]
+        gen_loop = gen_loop.split('# Logits rows are laid out', 1)[0]
+        self.assertNotIn('logits[', gen_loop)
+        dump_loop = script.split('# Logits rows are laid out', 1)[1]
+        self.assertIn('for n in short_lengths:', dump_loop)
+        self.assertIn('pos += n', dump_loop)
+        self.assertIn('if pos != dump_total:', dump_loop)
+
+
 if __name__ == '__main__':
     unittest.main()

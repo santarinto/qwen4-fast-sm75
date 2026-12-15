@@ -16,6 +16,8 @@
 #include <cuda_bf16.h>
 #include <cstdint>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include "model_format_iq.hpp"
 #include "ggml_iq_common.cuh"
@@ -1944,6 +1946,197 @@ __global__ void __launch_bounds__(128) k_ple_iq4_nl_lookup(
     int nib = (inb < 16) ? (byte_q & 0xF) : (byte_q >> 4);
     float val = scale * (float)kvalues_iq4nl[nib];
     ple_emb_out[(size_t)b * PLE_IN_DIM + h * PLE_HEAD_DIM + d] = __float2bfloat16(val);
+}
+
+// ============================================================================
+// 6b. Typed PLE lookup for Q8_0 / BF16 / F16 tables (Q4SM-41 Step 1).
+//     One warp per (token, head) row: Grid (B, 16), Block (32). The IQ4_NL
+//     kernel above stays the untouched control path; the row hash below is
+//     the same t0/t1/t2 + EOS + signed-remainder formula, computed
+//     uniformly by every lane (no format branch inside the warp; the host
+//     launch_ple_lookup switch picks the kernel). Output is always BF16
+//     [B, 2048] in the main stream, exactly like the IQ4 path.
+//     Table pointers are the device side of the pinned host buffer: the
+//     engine guarantees a 16 B-aligned base (BF16/F16 uint4 rows).
+// ============================================================================
+__device__ __forceinline__ int64_t ple_row_iq(
+    int b, int h, const int64_t* __restrict__ token_ids,
+    const int64_t* __restrict__ prev_toks, const int64_t* __restrict__ multipliers,
+    const int64_t* __restrict__ offsets, const int64_t* __restrict__ vocab_sizes,
+    const TreeSpecIQ* __restrict__ tree_spec) {
+    int64_t t0 = token_ids[b];
+    int64_t t1, t2;
+    if (tree_spec != nullptr && !tree_spec->is_linear) {
+        int p0 = (int)tree_spec->ple_prev[b][0];
+        int p1 = (int)tree_spec->ple_prev[b][1];
+        t2 = (p0 >= 0) ? token_ids[p0] : prev_toks[2 + p0];
+        t1 = (p1 >= 0) ? token_ids[p1] : prev_toks[2 + p1];
+    } else {
+        t1 = (b >= 1) ? token_ids[b - 1] : prev_toks[1];
+        t2 = (b >= 2) ? token_ids[b - 2] : ((b == 1) ? prev_toks[1] : prev_toks[0]);
+    }
+    if (t1 == PLE_EOS_ID) t2 = PLE_EOS_ID;
+
+    int64_t mixed = (t0 * multipliers[0]) ^ (t1 * multipliers[1]);
+    if (h >= 8) mixed ^= (t2 * multipliers[2]);
+    int64_t vs = vocab_sizes[h];
+    int64_t rem = mixed % vs;
+    if (rem < 0) rem += vs;
+    return rem + offsets[h];
+}
+
+// Q8_0 Variant A: lane l emits the 4 BF16 values at 4*l. A row is 34 u32
+// words (4 blocks of 34 B); aligned 32-bit loads only (the row start cycles
+// through word offsets 0/2/4/6 within a 32 B sector), scales/codes are
+// redistributed with full-mask shuffles and unpacked in registers. The
+// guarded first load covers sectors 0..3, the second load the last sector;
+// together they read words [0,34) exactly once. No byte/half loads from
+// the table, no Q8_1 sum or -128 saturation: q = int(byte ^ 0x80) - 128.
+__global__ void __launch_bounds__(32) k_ple_q8_0_lookup(
+    const int64_t* __restrict__ token_ids,
+    const int64_t* __restrict__ prev_toks,
+    const int64_t* __restrict__ multipliers,
+    const int64_t* __restrict__ offsets,
+    const int64_t* __restrict__ vocab_sizes,
+    const uint8_t* __restrict__ ple_tbl,   // [rows, 136] in zero-copy UVA pinned RAM!
+    __nv_bfloat16* __restrict__ ple_emb_out,   // [B, 2048]
+    const TreeSpecIQ* __restrict__ tree_spec = nullptr
+) {
+    const int b = blockIdx.x;
+    const int h = blockIdx.y;
+    const unsigned l = threadIdx.x;
+    const int64_t row = ple_row_iq(b, h, token_ids, prev_toks, multipliers,
+                                   offsets, vocab_sizes, tree_spec);
+    const uint8_t* p = ple_tbl + (size_t)row * 136u;
+
+    const unsigned g = l >> 3;
+    const unsigned mask = 0xffffffffu;
+    const auto* w = reinterpret_cast<const uint32_t*>(p);
+    const unsigned s = (unsigned)((uintptr_t(p) >> 2) & 7u);  // 0,2,4,6
+    const unsigned cut = 32u - s;                              // 32,30,28,26
+    const unsigned k = l + ((g + 1u) >> 1);
+    const uint32_t x = (l < cut) ? w[l] : 0u;                  // first 4 sectors
+    const uint32_t y = (k >= cut) ? w[k] : 0u;                 // last sector (g==3)
+    const uint32_t sw = __shfl_sync(mask, x, (34u * g) >> 2);
+    uint32_t lo = __shfl_sync(mask, x, k & 31u);
+    const uint32_t hi = __shfl_sync(mask, x, (k + 1u) & 31u);
+    if (k >= cut) lo = y;
+    const uint32_t codes = (g & 1u) ? lo : ((lo >> 16) | (hi << 16));
+    const uint16_t dbits = static_cast<uint16_t>(sw >> (16u * (g & 1u)));
+    const float d = __half2float(__ushort_as_half(dbits));
+
+    const float v0 = d * (float)((int)(((codes >> 0) & 255u) ^ 128u) - 128);
+    const float v1 = d * (float)((int)(((codes >> 8) & 255u) ^ 128u) - 128);
+    const float v2 = d * (float)((int)(((codes >> 16) & 255u) ^ 128u) - 128);
+    const float v3 = d * (float)((int)(((codes >> 24) & 255u) ^ 128u) - 128);
+    __nv_bfloat16* out = ple_emb_out + (size_t)b * PLE_IN_DIM + h * PLE_HEAD_DIM + 4u * l;
+    reinterpret_cast<__nv_bfloat162*>(out)[0] = __floats2bfloat162_rn(v0, v1);
+    reinterpret_cast<__nv_bfloat162*>(out)[1] = __floats2bfloat162_rn(v2, v3);
+}
+
+// BF16: 128-bit bitwise copy (sign of zero and subnormals preserved).
+__global__ void __launch_bounds__(32) k_ple_bf16_lookup(
+    const int64_t* __restrict__ token_ids,
+    const int64_t* __restrict__ prev_toks,
+    const int64_t* __restrict__ multipliers,
+    const int64_t* __restrict__ offsets,
+    const int64_t* __restrict__ vocab_sizes,
+    const uint8_t* __restrict__ ple_tbl,   // [rows, 256] in zero-copy UVA pinned RAM!
+    __nv_bfloat16* __restrict__ ple_emb_out,   // [B, 2048]
+    const TreeSpecIQ* __restrict__ tree_spec = nullptr
+) {
+    const int b = blockIdx.x;
+    const int h = blockIdx.y;
+    const unsigned l = threadIdx.x;
+    const int64_t row = ple_row_iq(b, h, token_ids, prev_toks, multipliers,
+                                   offsets, vocab_sizes, tree_spec);
+    if (l < 16) {
+        const uint4* src = reinterpret_cast<const uint4*>(ple_tbl + (size_t)row * 256u);
+        __nv_bfloat16* out = ple_emb_out + (size_t)b * PLE_IN_DIM + h * PLE_HEAD_DIM;
+        reinterpret_cast<uint4*>(out + 8u * l)[0] = src[l];
+    }
+}
+
+// F16: 128-bit load per lane, half2 -> float2 -> BF16 RN-even, unrolled.
+__device__ __forceinline__ __half2 ple_half2_of(uint32_t w) {
+    return make_half2(__ushort_as_half(static_cast<uint16_t>(w)),
+                      __ushort_as_half(static_cast<uint16_t>(w >> 16)));
+}
+
+__global__ void __launch_bounds__(32) k_ple_f16_lookup(
+    const int64_t* __restrict__ token_ids,
+    const int64_t* __restrict__ prev_toks,
+    const int64_t* __restrict__ multipliers,
+    const int64_t* __restrict__ offsets,
+    const int64_t* __restrict__ vocab_sizes,
+    const uint8_t* __restrict__ ple_tbl,   // [rows, 256] in zero-copy UVA pinned RAM!
+    __nv_bfloat16* __restrict__ ple_emb_out,   // [B, 2048]
+    const TreeSpecIQ* __restrict__ tree_spec = nullptr
+) {
+    const int b = blockIdx.x;
+    const int h = blockIdx.y;
+    const unsigned l = threadIdx.x;
+    const int64_t row = ple_row_iq(b, h, token_ids, prev_toks, multipliers,
+                                   offsets, vocab_sizes, tree_spec);
+    if (l < 16) {
+        const uint4* src = reinterpret_cast<const uint4*>(ple_tbl + (size_t)row * 256u);
+        const uint4 v = src[l];
+        const float2 f0 = __half22float2(ple_half2_of(v.x));
+        const float2 f1 = __half22float2(ple_half2_of(v.y));
+        const float2 f2 = __half22float2(ple_half2_of(v.z));
+        const float2 f3 = __half22float2(ple_half2_of(v.w));
+        __nv_bfloat16* out = ple_emb_out + (size_t)b * PLE_IN_DIM + h * PLE_HEAD_DIM + 8u * l;
+        reinterpret_cast<__nv_bfloat162*>(out)[0] = __floats2bfloat162_rn(f0.x, f0.y);
+        reinterpret_cast<__nv_bfloat162*>(out)[1] = __floats2bfloat162_rn(f1.x, f1.y);
+        reinterpret_cast<__nv_bfloat162*>(out)[2] = __floats2bfloat162_rn(f2.x, f2.y);
+        reinterpret_cast<__nv_bfloat162*>(out)[3] = __floats2bfloat162_rn(f3.x, f3.y);
+    }
+}
+
+// Host switch on the validated table type; no format branch inside a warp.
+// IQ4_NL keeps its original 128-thread kernel and launch geometry.
+inline void launch_ple_lookup(int B, const int64_t* token_ids, const int64_t* prev_toks,
+                              const int64_t* multipliers, const int64_t* offsets,
+                              const int64_t* vocab_sizes, uint32_t ggml_type,
+                              const uint8_t* table_bytes, __nv_bfloat16* ple_emb_out,
+                              const TreeSpecIQ* tree_spec, cudaStream_t stream) {
+    switch (ggml_type) {
+        case GGML_TYPE_IQ4_NL:
+            k_ple_iq4_nl_lookup<<<dim3(B, 16), 128, 0, stream>>>(
+                token_ids, prev_toks, multipliers, offsets, vocab_sizes,
+                reinterpret_cast<const block_iq4_nl*>(table_bytes), ple_emb_out, tree_spec);
+            return;
+        case GGML_TYPE_Q8_0:
+            if ((reinterpret_cast<uintptr_t>(table_bytes) & 7u) != 0) {
+                std::fprintf(stderr, "ERROR: launch_ple_lookup: Q8_0 table base not 8B-aligned\n");
+                std::exit(1);
+            }
+            k_ple_q8_0_lookup<<<dim3(B, 16), 32, 0, stream>>>(
+                token_ids, prev_toks, multipliers, offsets, vocab_sizes,
+                table_bytes, ple_emb_out, tree_spec);
+            return;
+        case GGML_TYPE_BF16:
+            if ((reinterpret_cast<uintptr_t>(table_bytes) & 15u) != 0) {
+                std::fprintf(stderr, "ERROR: launch_ple_lookup: BF16 table base not 16B-aligned\n");
+                std::exit(1);
+            }
+            k_ple_bf16_lookup<<<dim3(B, 16), 32, 0, stream>>>(
+                token_ids, prev_toks, multipliers, offsets, vocab_sizes,
+                table_bytes, ple_emb_out, tree_spec);
+            return;
+        case GGML_TYPE_F16:
+            if ((reinterpret_cast<uintptr_t>(table_bytes) & 15u) != 0) {
+                std::fprintf(stderr, "ERROR: launch_ple_lookup: F16 table base not 16B-aligned\n");
+                std::exit(1);
+            }
+            k_ple_f16_lookup<<<dim3(B, 16), 32, 0, stream>>>(
+                token_ids, prev_toks, multipliers, offsets, vocab_sizes,
+                table_bytes, ple_emb_out, tree_spec);
+            return;
+        default:
+            std::fprintf(stderr, "ERROR: launch_ple_lookup: unsupported PLE type %u\n", ggml_type);
+            std::exit(1);
+    }
 }
 
 // ============================================================================
