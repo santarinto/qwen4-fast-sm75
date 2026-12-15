@@ -129,8 +129,17 @@ class S3DumpIndexingTests(unittest.TestCase):
 
     def test_s3_script_indexes_logits_by_dump_lengths(self):
         script = (ROOT / 'tools/verify_sm75_s3_prefill.sh').read_text()
-        self.assertIn('for n in short_lengths:', script)
-        self.assertIn('if pos != dump_total:', script)
+        # The generation-lengths loop must not touch the logits dumps at
+        # all (that reuse was the ad1e8b4 regression); the separate
+        # dump-lengths loop below it owns the dump offset and must assert
+        # exact exhaustion of the dump row count.
+        gen_loop = script.split('for i, n in enumerate(lengths):', 1)[1]
+        gen_loop = gen_loop.split('# Logits rows are laid out', 1)[0]
+        self.assertNotIn('logits[', gen_loop)
+        dump_loop = script.split('# Logits rows are laid out', 1)[1]
+        self.assertIn('for n in short_lengths:', dump_loop)
+        self.assertIn('pos += n', dump_loop)
+        self.assertIn('if pos != dump_total:', dump_loop)
 
 
 if __name__ == '__main__':
