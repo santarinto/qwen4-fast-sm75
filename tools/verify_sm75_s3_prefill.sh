@@ -11,6 +11,8 @@
 # span 255..513 so FULL merge windows (512 rows = 8x64) are compared, not
 # only tiny slices (P1-2).
 set -euo pipefail
+# The verifier parses merged-arena diagnostics, which are opt-in via Q4SM_DEBUG.
+export Q4SM_DEBUG=1
 engine=${1:?Usage: verify_sm75_s3_prefill.sh ENGINE MODEL PLE_GGUF}
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT

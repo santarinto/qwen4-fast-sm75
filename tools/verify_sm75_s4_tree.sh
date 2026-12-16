@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Phase 2a stand gate: bounded suffix lookup with DFlash2 fallback on sm_75.
 set -euo pipefail
+# This check parses graph-status diagnostics, which are opt-in via Q4SM_DEBUG.
+export Q4SM_DEBUG=1
 engine=${1:?Usage: verify_sm75_s4_tree.sh ENGINE_OR_build MODEL PLE_GGUF DFLASH [EXTRA_IDS_FILE]}
 args=(--model "${2:?missing model}" --ple-gguf "${3:?missing PLE}" --kv bf16
       --max-seq 4096 --max-new 33 --temp 0 --stop-ids -1)

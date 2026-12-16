@@ -166,6 +166,16 @@ static constexpr int DF_SEL_TOPK       = 16;
 static constexpr float RMS_NORM_EPS  = 1e-6f;
 static constexpr float ROPE_THETA    = 10000000.0f;
 
+// Shared leaf-first tree width cost model (ms per verify step) used by
+// both the host tree builder/selector (mode C) and the device confidence
+// selector: T ∈ {2,4,6,8}. Single source prevents host/device drift (M5).
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+static inline constexpr float kLeafCostMs(int idx) {
+    return idx == 0 ? 11.26f : (idx == 1 ? 12.59f : (idx == 2 ? 13.80f : 14.88f));
+}
+
 // Wave 24D: Compact 192-byte GPU-resident B=8 Lattice-DDTree specification (pre-order DFS!)
 struct alignas(16) TreeSpecIQ {
     int8_t   parent[8];       // parent DFS index (-1 for root 0)
