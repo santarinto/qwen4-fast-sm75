@@ -1259,8 +1259,8 @@ struct Qwen4IQEngine {
             return (int)n;
         };
         {
-            const char* dbg = std::getenv("Q4SM_DEBUG");
-            debug_log = dbg && dbg[0] != '\0' && std::strcmp(dbg, "0") != 0;
+            int dbg = parse_flag_env("Q4SM_DEBUG");
+            if (dbg >= 0) debug_log = (dbg != 0);
             int v = parse_flag_env("Q4SM_RESET_SYNC_ALL");
             if (v >= 0) reset_sync_all = (v != 0);
             v = parse_flag_env("Q4SM_PF_EVENT");
@@ -3835,8 +3835,8 @@ struct Qwen4IQEngine {
                 }
             } else {
                 float sel_conf = df_conf_thresh;
-                if (is_sm75 && (sm75_teach_mode || sm75_leaf_sel_now)) sel_conf = -2.0f;
-                else if (is_sm75 && sm75_conf_T_mode) sel_conf = -1.0f;
+                if (is_sm75 && sm75_verify_T <= 0 && (sm75_teach_mode || sm75_leaf_sel_now)) sel_conf = -2.0f;
+                else if (is_sm75 && sm75_verify_T <= 0 && sm75_conf_T_mode) sel_conf = -1.0f;
                 k_df_selector_greedy_iq<<<1, 512, 0, stream>>>(
                     d_df_anchor, d_df_top16_i, d_df_top16_v, d_df_hproj, d_df_pred_cb, d_df_succ_cb, d_df_block,
                     d_df_verify_len, sel_conf);
@@ -4335,7 +4335,8 @@ struct Qwen4IQEngine {
         const bool tree_active = (has_dflash && use_tree && df_conf_thresh <= 0.0f);
         const float eff_sp = (tree_stop_p >= 0.0f) ? tree_stop_p : (hybrid_offload ? 0.22f : 0.0f);
         const bool tree_adapt = (tree_active && eff_sp > 0.0f);
-        const bool leaf_bc = is_sm75 && (sm75_leaf_mode >= 1) && has_dflash &&
+        const bool leaf_bc = is_sm75 && (sm75_verify_T <= 0) && !sm75_teach_mode &&
+                             (sm75_leaf_mode >= 1) && has_dflash &&
                              !use_prompt_lookup && !use_sampling && kv_mode == 1;
         if (tree_active && d_tree_temp != nullptr) {
             float eff_tt = use_sampling ? tree_temp_sample : tree_temp;
@@ -4518,7 +4519,7 @@ struct Qwen4IQEngine {
                         }
                         sm75_leaf_steps++;
                         sm75_conf_T_counts[step_T]++;
-                    } else if (sm75_teach_mode) {
+                    } else if (sm75_teach_mode && sm75_verify_T <= 0) {
                         CUDA_CHECK(cudaMemcpyAsync(h_df_verify_len_pin, d_df_verify_len, 22 * sizeof(int),
                                                    cudaMemcpyDeviceToHost, stream));
                         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -4529,7 +4530,7 @@ struct Qwen4IQEngine {
                         }
                         CUDA_CHECK(cudaMemcpyAsync(draft_blk, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                         T = 1; // TEACH: cap eligible/commit to one input row
-                    } else if (sm75_conf_T_mode) {
+                    } else if (sm75_conf_T_mode && sm75_verify_T <= 0) {
                         CUDA_CHECK(cudaMemcpyAsync(h_df_verify_len_pin, d_df_verify_len, sizeof(int),
                                                    cudaMemcpyDeviceToHost, stream));
                         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -4612,7 +4613,7 @@ struct Qwen4IQEngine {
             }
             CUDA_CHECK(cudaStreamSynchronize(stream));
 
-            if (sm75_teach_mode && !got_lookup) {
+            if (sm75_teach_mode && sm75_verify_T <= 0 && !got_lookup) {
                 float pv[7], pav[7];
                 for (int s = 0; s < 7; ++s) {
                     unsigned int ub = (unsigned int)h_df_verify_len_pin[1 + s];
