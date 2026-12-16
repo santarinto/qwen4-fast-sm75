@@ -451,7 +451,14 @@ static void leaf_build_tree(const int* vi, const int64_t* block8, int mode,
     float cum = 1.0f;
     for (int j = 0; j < 7; ++j) {
         cand[nc++] = {cum * h[j], j, 0, block8[1 + j]};
-        if (j < 6) cand[nc++] = {cum * f[j], j, 1, (int64_t)vi[8 + j]};
+        if (j < 6) {
+            int64_t side_tok = (int64_t)vi[8 + j];
+            // Overlapping LM-head tiles can yield the main token as the
+            // second candidate; do not rank that duplicate side leaf.
+            if (side_tok != block8[1 + j]) {
+                cand[nc++] = {cum * f[j], j, 1, side_tok};
+            }
+        }
         cum *= h[j];
     }
     std::stable_sort(cand, cand + nc, [](const LeafCand& a, const LeafCand& b) {
@@ -591,6 +598,7 @@ struct Qwen4IQEngine {
     cudaEvent_t  ev_stage_join = nullptr;
     bool         adapt_dma_pending = false;
     bool         debug_log = false;       // Q4SM_DEBUG: verbose diagnostics
+    bool         serve_stdin_mode = false; // set by CLI before init() for histogram gating
     bool         reset_sync_all = false;  // Q4SM_RESET_SYNC_ALL: diagnostic stream joins
     bool         pf_event_timing = false; // Q4SM_PF_EVENT: cudaEvent around prefill()
     bool         merged_par_shared_warned = false;
@@ -617,14 +625,17 @@ struct Qwen4IQEngine {
     bool sm75_eager_verify = false;
     int  sm75_verify_T = 0; // 0 = adaptive linear verify width on sm_75
     // Defaults reproduce the op8 benchmark configuration (GU D, CONF_T=1,
-    // leaf C, merged MoE 16 slices). Old behavior is available via
-    // Q4SM_SM75_GU_MODE=A, Q4SM_SM75_CONF_T=0, Q4SM_SM75_LEAF_MODE=A,
-    // Q4SM_MOE_MERGE=8.
+    // leaf C, merged MoE 16 slices). Legacy GU, confidence, leaf-first,
+    // merged-window and fixed-width verification settings can be selected
+    // via Q4SM_SM75_GU_MODE=A, Q4SM_SM75_CONF_T=0, Q4SM_SM75_LEAF_MODE=A,
+    // Q4SM_MOE_MERGE=8, Q4SM_SM75_VERIFY_T=8; those overrides are not a
+    // full rollback of the other changes in this release.
     bool sm75_conf_T_mode = true;    // confidence-based verify T (Q4SM_SM75_CONF_T)
     bool sm75_no_extra_mode = false; // suppress add_df_extra (Q4SM_SM75_NO_EXTRA)
     uint64_t sm75_conf_T_counts[9]{}; // selected T frequency (2,4,6,8)
     int sm75_gu_mode = 3;  // GU geometry A=0/B=1/C=2/D=3 (Q4SM_SM75_GU_MODE)
     bool sm75_teach_mode = false; // TEACH non-speed trace mode (Q4SM_SM75_TEACH)
+    bool sm75_debug_extra = false; // Q4SM_SM75_DEBUG_EXTRA diagnostic print
     int sm75_leaf_mode = 2; // leaf-first tree: 0=A/off, 1=B, 2=C
     bool sm75_leaf_sel_now = false;
     uint64_t sm75_leaf_steps = 0, sm75_leaf_tree_steps = 0;
@@ -1288,6 +1299,8 @@ struct Qwen4IQEngine {
             }
             f = parse_flag_env("Q4SM_SM75_TEACH");
             if (f >= 0) sm75_teach_mode = (f != 0);
+            f = parse_flag_env("Q4SM_SM75_DEBUG_EXTRA");
+            if (f >= 0) sm75_debug_extra = (f != 0);
             if (const char* v = std::getenv("Q4SM_SM75_LEAF_MODE")) {
                 if      (!std::strcmp(v, "A") || !std::strcmp(v, "0")) sm75_leaf_mode = 0;
                 else if (!std::strcmp(v, "B") || !std::strcmp(v, "1")) sm75_leaf_mode = 1;
@@ -1303,18 +1316,29 @@ struct Qwen4IQEngine {
                        sm75_gu_mode, (int)sm75_conf_T_mode,
                        sm75_leaf_mode == 0 ? 'A' : (sm75_leaf_mode == 1 ? 'B' : 'C'));
             }
+            if ((router_hist_enabled || !router_hist_out_path.empty()) && !serve_stdin_mode) {
+                fprintf(stderr, "ERROR: Q4SM_ROUTER_HIST and Q4SM_HIST_OUT require --serve-stdin.\n");
+                std::exit(1);
+            }
         }
         // I8: dynamic high-ID shortlist indexes LM-head tiles as tok>>4; the
-        // base shortlist boundary must be a tile multiple, otherwise the
-        // boundary tile would be evaluated both in the 98K shortlist and as
-        // an extra tile (duplicate top-16 candidates).
-        if (df_vocab_limit <= 0 || df_vocab_limit > VOCAB_SIZE ||
-            (df_vocab_limit % 16) != 0) {
-            fprintf(stderr, "ERROR: df_vocab_limit (%d) must be in [1,%d] and divisible by 16.\n",
+        // sm_75 DFlash2 extra-tile shortlist requires the base boundary to be
+        // a tile multiple, otherwise the boundary tile can be evaluated twice
+        // (duplicate top-16 candidates). Other architectures and nospec-only
+        // runs keep the base tile rounding behavior.
+        if (df_vocab_limit <= 0 || df_vocab_limit > VOCAB_SIZE) {
+            fprintf(stderr, "ERROR: df_vocab_limit (%d) must be in [1,%d].\n",
                     df_vocab_limit, VOCAB_SIZE);
             std::exit(1);
         }
-        assert(df_vocab_limit > 0 && df_vocab_limit <= VOCAB_SIZE && (df_vocab_limit % 16) == 0);
+        if (is_sm75 && !dflash_path.empty() && df_vocab_limit < VOCAB_SIZE &&
+            (df_vocab_limit % 16) != 0) {
+            fprintf(stderr,
+                    "ERROR: df_vocab_limit (%d) must be divisible by 16 on the sm_75 DFlash2 shortlist path.\n",
+                    df_vocab_limit);
+            std::exit(1);
+        }
+        assert(df_vocab_limit > 0 && df_vocab_limit <= VOCAB_SIZE);
         CUDA_CHECK(cudaStreamCreate(&stream));
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream_aux, cudaStreamNonBlocking));
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream_copy, cudaStreamNonBlocking));
@@ -1962,6 +1986,10 @@ struct Qwen4IQEngine {
                 }
                 build_partition();
             }
+        }
+        if (hybrid_offload && (router_hist_enabled || !router_hist_out_path.empty())) {
+            fprintf(stderr, "ERROR: Q4SM_ROUTER_HIST and Q4SM_HIST_OUT are not supported with hybrid-offload experts.\n");
+            std::exit(1);
         }
         if (vram_exp_bytes > 0) CUDA_CHECK(cudaMalloc(&d_exp_vram, vram_exp_bytes));
         if (!hybrid_offload && uva_exp_bytes > 0) {
@@ -3656,26 +3684,45 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaMemsetAsync(d_router_hist, 0, hsz * sizeof(unsigned int), stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
-    void router_hist_write() {
-        if (!router_hist_enabled) return;
+    bool router_hist_write() {
+        if (!router_hist_enabled) return true;
         uint64_t grand = 0;
         for (uint64_t v : router_hist_total) grand += v;
         printf("HIST_TOTAL sum=%llu\n", (unsigned long long)grand);
         fflush(stdout);
-        if (!router_hist_out_path.empty()) {
-            FILE* f = fopen(router_hist_out_path.c_str(), "w");
-            if (!f) { fprintf(stderr, "Cannot open hist out %s\n", router_hist_out_path.c_str()); return; }
-            fprintf(f, "{\n  \"B_count\": 9,\n  \"ta_count\": 257,\n  \"stride\": 257,\n  \"widths\": [0,1,2,3,4,5,6,7,8],\n  \"counts\": [\n");
-            for (int b = 0; b < 9; ++b) {
-                fprintf(f, "    [");
-                for (int ta = 0; ta < 257; ++ta) {
-                    fprintf(f, "%s%llu", ta ? "," : "", (unsigned long long)router_hist_total[(size_t)b * 257 + ta]);
-                }
-                fprintf(f, "]%s\n", (b == 8) ? "" : ",");
+        if (router_hist_out_path.empty()) return true;
+        std::string payload;
+        payload.reserve(4096);
+        payload += "{\n  \"B_count\": 9,\n  \"ta_count\": 257,\n  \"stride\": 257,\n"
+                   "  \"widths\": [0,1,2,3,4,5,6,7,8],\n  \"counts\": [\n";
+        for (int b = 0; b < 9; ++b) {
+            payload += "    [";
+            for (int ta = 0; ta < 257; ++ta) {
+                if (ta) payload += ',';
+                payload += std::to_string(router_hist_total[(size_t)b * 257 + ta]);
             }
-            fprintf(f, "  ]\n}\n");
-            fclose(f);
+            payload += (b == 8) ? "]\n" : "],\n";
         }
+        payload += "  ]\n}\n";
+        FILE* f = fopen(router_hist_out_path.c_str(), "wb");
+        if (!f) {
+            fprintf(stderr, "ERROR: cannot open hist out %s\n", router_hist_out_path.c_str());
+            return false;
+        }
+        bool ok = true;
+        if (fwrite(payload.data(), 1, payload.size(), f) != payload.size()) {
+            fprintf(stderr, "ERROR: failed to write hist out %s\n", router_hist_out_path.c_str());
+            ok = false;
+        }
+        if (fflush(f) != 0) {
+            fprintf(stderr, "ERROR: failed to flush hist out %s\n", router_hist_out_path.c_str());
+            ok = false;
+        }
+        if (fclose(f) != 0) {
+            fprintf(stderr, "ERROR: failed to close hist out %s\n", router_hist_out_path.c_str());
+            ok = false;
+        }
+        return ok;
     }
     void enable_expert_profiler() {
         if (!d_exp_hist) {
@@ -4291,16 +4338,13 @@ struct Qwen4IQEngine {
         for (int64_t t : prompt_ids) add_df_extra(t);
         add_df_extra(anchor);
         flush_df_extra();
-        {
-            const char* dbg = std::getenv("Q4SM_SM75_DEBUG_EXTRA");
-            if (dbg && dbg[0] != '0' && dbg[0] != '\0' && df_extra_on) {
-                CUDA_CHECK(cudaStreamSynchronize(stream));
-                int dev_n = -1;
-                CUDA_CHECK(cudaMemcpy(&dev_n, d_df_num_extra, sizeof(int), cudaMemcpyDeviceToHost));
-                fprintf(stderr, "DEBUG_EXTRA n_host=%d n_device=%d extra_on=%d\n",
-                        (int)df_extra_tiles.size(), dev_n, (int)df_extra_on);
-                fflush(stderr);
-            }
+        if (sm75_debug_extra && df_extra_on) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            int dev_n = -1;
+            CUDA_CHECK(cudaMemcpy(&dev_n, d_df_num_extra, sizeof(int), cudaMemcpyDeviceToHost));
+            fprintf(stderr, "DEBUG_EXTRA n_host=%d n_device=%d extra_on=%d\n",
+                    (int)df_extra_tiles.size(), dev_n, (int)df_extra_on);
+            fflush(stderr);
         }
 
         // Wave 4.5: 4-gram Multi-Slot Context Match + AIMD Adaptive Window (8 -> 16 -> 32 -> 64)!
@@ -5075,6 +5119,7 @@ int main(int argc, char** argv) {
     }
 
     Qwen4IQEngine eng;
+    eng.serve_stdin_mode = serve_stdin;
     eng.df_vocab_limit = df_vocab;
     eng.use_tree = use_tree && (tree_temp > 0.0f);
     eng.tree_temp = tree_temp;
@@ -5233,7 +5278,8 @@ int main(int argc, char** argv) {
             fflush(stdout);
             if (eng.router_hist_enabled) eng.router_hist_flush_request();
         }
-        if (eng.router_hist_enabled) eng.router_hist_write();
+        bool hist_ok = true;
+        if (eng.router_hist_enabled) hist_ok = eng.router_hist_write();
         if (eng.debug_log) {
             if (eng.sm75_conf_T_mode) {
                 unsigned long long tot = 0;
@@ -5260,7 +5306,7 @@ int main(int argc, char** argv) {
                 fflush(stderr);
             }
         }
-        return 0;
+        return hist_ok ? 0 : 1;
     }
 
     std::vector<std::vector<int64_t>> prompts;

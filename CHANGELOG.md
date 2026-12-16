@@ -9,9 +9,12 @@
   mode `LEAF=C` (`Q4SM_SM75_LEAF_MODE=C`), confidence-based verify width
   `CONF_T=1` (`Q4SM_SM75_CONF_T=1`), and GU geometry `D`
   (`Q4SM_SM75_GU_MODE=D`).
-- To restore the previous behavior, set all four variables explicitly:
-  `Q4SM_MOE_MERGE=8`, `Q4SM_SM75_LEAF_MODE=A`, `Q4SM_SM75_CONF_T=0`,
-  `Q4SM_SM75_GU_MODE=A`.
+- To select the previous settings for these knobs, set all five variables
+  explicitly: `Q4SM_MOE_MERGE=8`, `Q4SM_SM75_LEAF_MODE=A`,
+  `Q4SM_SM75_CONF_T=0`, `Q4SM_SM75_GU_MODE=A`, and
+  `Q4SM_SM75_VERIFY_T=8`. These overrides restore the legacy GU, confidence,
+  leaf-first, merged-window, and fixed-width verification settings; they do
+  not revert the other changes in this release.
 
 ### Fixes
 
@@ -29,6 +32,10 @@
 - **Diagnostics:** verbose startup and per-run diagnostics are emitted only
   when `Q4SM_DEBUG` is enabled. The merged-slice arena emits a loud warning
   if it is degraded below 16 slices.
+- **Router histogram mode:** `Q4SM_ROUTER_HIST` and `Q4SM_HIST_OUT` are
+  accepted only with `--serve-stdin` and are rejected with hybrid-offload
+  experts. Histogram write, flush, and close failures now propagate a
+  nonzero exit status.
 
 ### Architecture-specific change
 
