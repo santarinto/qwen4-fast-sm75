@@ -1190,6 +1190,61 @@ __global__ void __launch_bounds__(128) k_lmhead_packed_argmax(
         float acc[BT][4];
         #pragma unroll
         for (int bt = 0; bt < BT; ++bt) acc[bt][0] = acc[bt][1] = acc[bt][2] = acc[bt][3] = 0.0f;
+        // I5: Q6_K 2-block raw-tile prefetch is sm_75-only. Other architectures
+        // (including sm_86) keep the original ad1e8b4 single-block loop below.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750)
+        if constexpr (GTYPE == GGML_TYPE_Q6_K) {
+            // 2-block raw-tile prefetch for the Q6_K LM-head: same arithmetic
+            // order (bit-exact), two weight-tile loads in flight per warp.
+            for (int blk0 = 0; blk0 < n_blks; blk0 += 2) {
+                uint2 ql[2];
+                uint32_t qh[2];
+                half2 sc0[2], sc1[2];
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    int blk = blk0 + j;
+                    const s8tc_tile_q6_K* t = reinterpret_cast<const s8tc_tile_q6_K*>(tp) + blk;
+                    ql[j] = t->ql[lane];
+                    qh[j] = t->qh[lane];
+                    sc0[j] = t->sc[gid];
+                    sc1[j] = t->sc[gid + 8];
+                }
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    int blk = blk0 + j;
+                    uint2 q = ql[j];
+                    uint32_t qh_ = qh[j];
+                    uint32_t a0 = (uint32_t)__vsub4((int)(((q.x >> 0) & 0x0F0F0F0Fu) | ((qh_ << 4) & 0x30303030u)), 0x20202020);
+                    uint32_t a2 = (uint32_t)__vsub4((int)(((q.x >> 4) & 0x0F0F0F0Fu) | ((qh_ << 2) & 0x30303030u)), 0x20202020);
+                    uint32_t a1 = (uint32_t)__vsub4((int)(((q.y >> 0) & 0x0F0F0F0Fu) | ((qh_ >> 0) & 0x30303030u)), 0x20202020);
+                    uint32_t a3 = (uint32_t)__vsub4((int)(((q.y >> 4) & 0x0F0F0F0Fu) | ((qh_ >> 2) & 0x30303030u)), 0x20202020);
+                    float2 f0 = __half22float2(sc0[j]), f1 = __half22float2(sc1[j]);
+                    float dw0 = f0.x, dm0 = f0.y, dw1 = f1.x, dm1 = f1.y;
+                    #pragma unroll
+                    for (int bt = 0; bt < BT; ++bt) {
+                        int b_base = bt * 8, tb_g = b_base + gid;
+                        uint32_t b0 = 0u, b1 = 0u;
+                        if (tb_g < loc_B) {
+                            const block_q8_1* bx = X_sub + (size_t)tb_g * n_blks + blk;
+                            b0 = (uint32_t)get_int_b4(bx->qs, gth);
+                            b1 = (uint32_t)get_int_b4(bx->qs, gth + 4);
+                        }
+                        int t0 = b_base + 2 * gth, t1 = t0 + 1;
+                        float2 ds0 = (t0 < loc_B) ? __half22float2(X_sub[(size_t)t0 * n_blks + blk].ds) : make_float2(0.0f, 0.0f);
+                        float2 ds1 = (t1 < loc_B) ? __half22float2(X_sub[(size_t)t1 * n_blks + blk].ds) : make_float2(0.0f, 0.0f);
+                        int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+                        mma_m16n8k32_s8(s0, s1, s2, s3, a0, a1, 0u, 0u, b0, 0u);
+                        int h0 = 0, h1 = 0, h2 = 0, h3 = 0;
+                        mma_m16n8k32_s8(h0, h1, h2, h3, 0u, 0u, a2, a3, 0u, b1);
+                        acc[bt][0] += ds0.x * (dw0 * (float)s0 + dm0 * (float)h0);
+                        acc[bt][1] += ds1.x * (dw0 * (float)s1 + dm0 * (float)h1);
+                        acc[bt][2] += ds0.x * (dw1 * (float)s2 + dm1 * (float)h2);
+                        acc[bt][3] += ds1.x * (dw1 * (float)s3 + dm1 * (float)h3);
+                    }
+                }
+            }
+        } else
+#endif
         for (int blk = 0; blk < n_blks; ++blk) {
             mma_packed_tile_step<GTYPE, BT>(tp + (size_t)blk * TB, X_sub, n_blks, blk, loc_B, lane, gid, gth, acc);
         }
@@ -1247,7 +1302,9 @@ __global__ void __launch_bounds__(256) k_df_lmhead_topk16_stage1_packed(
     float* __restrict__ part_vals,        // [7, DF_TOPK_BLOCKS_IQ, 16]
     int* __restrict__ part_ids,           // [7, DF_TOPK_BLOCKS_IQ, 16]
     int vocab_limit = VOCAB_SIZE,
-    bool compact_specials = false
+    bool compact_specials = false,
+    const int* __restrict__ extra_tiles = nullptr,
+    const int* __restrict__ d_num_extra = nullptr
 ) {
     int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int gid = lane >> 2, gth = lane & 3;
@@ -1319,6 +1376,13 @@ __global__ void __launch_bounds__(256) k_df_lmhead_topk16_stage1_packed(
     if (vocab_limit < 248096 && gw < 4) {
         int src_tile = compact_specials ? (n_tiles + gw) : ((248032 / 16) + gw);
         process_tile(src_tile, 248032 + gw * 16);
+    }
+    if (extra_tiles != nullptr && d_num_extra != nullptr) {
+        int n_extra = d_num_extra[0];
+        for (int e = gw; e < n_extra; e += tw) {
+            int t = extra_tiles[e];
+            if (t >= 0 && t < (VOCAB_SIZE >> 4)) process_tile(t, t * 16);
+        }
     }
 
     __syncthreads();
@@ -2385,6 +2449,212 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
     }
 }
 
+// sm_75 prefill GQA-8 INT8-KV variant L+S: single shared K/V panel (15776 B) +
+// ldmatrix.sync.aligned.m8n8.x4.trans V fragment load. Bitwise-identical to <1>,
+// used only for sm75 prefill B>=32, KV_MODE=1.
+__global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_ls_iq(
+    const __nv_bfloat16* __restrict__ Q,
+    const void* __restrict__ K_cache,
+    const void* __restrict__ V_cache,
+    const half* __restrict__ K_scales,
+    const half* __restrict__ V_scales,
+    const int* __restrict__ topk_grp,
+    float* __restrict__ part_O,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    const int* __restrict__ d_base_pos, int base_pos_imm, int n_splits,
+    const TreeSpecIQ* __restrict__ tree_spec = nullptr
+) {
+    int b  = blockIdx.x;
+    int kh = blockIdx.y;
+    int sp = blockIdx.z;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int gid = lane >> 2;
+    int gth = lane & 3;
+    int base_pos = (d_base_pos != nullptr) ? d_base_pos[0] : base_pos_imm;
+    const bool do_tree = (tree_spec != nullptr && !tree_spec->is_linear);
+
+    int valid_len   = do_tree ? (base_pos + (int)tree_spec->depth[b] + 1) : (base_pos + b + 1);
+    int tail_start  = valid_len & ~3;
+    int tail_len    = valid_len - tail_start;
+    int n_grp_items = (topk_grp != nullptr) ? min(valid_len >> 2, 512) : 0;
+    int n_items     = (topk_grp != nullptr) ? (n_grp_items * 4 + tail_len) : valid_len;
+    const int64_t chunk = ((int64_t)n_items + n_splits - 1) / n_splits;
+    const int64_t i0 = (int64_t)sp * chunk;
+    const int64_t i1 = (i0 + chunk < (int64_t)n_items) ? (i0 + chunk) : (int64_t)n_items;
+
+    alignas(16) __shared__ half sQ[8][264];
+    alignas(16) __shared__ half sK[16][264];
+    alignas(16) __shared__ float sS_part[4][16][8];
+    alignas(16) __shared__ float sS[16][8];
+    alignas(16) __shared__ half sP[8][24];
+    alignas(16) __shared__ float s_alpha[8];
+    alignas(16) __shared__ float s_m[8];
+    alignas(16) __shared__ float s_l[8];
+    alignas(16) __shared__ int s_pos[16];
+
+    for (int idx = tid; idx < 8 * 32; idx += 128) {
+        int qh_l = idx >> 5, c = (idx & 31) * 8;
+        uint4 qv = *reinterpret_cast<const uint4*>(Q + ((size_t)b * 16 + kh * 8 + qh_l) * 256 + c);
+        const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&qv);
+        half2 h[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = __bfloat1622float2(q2[j]);
+            h[j] = __floats2half2_rn(f.x * 0.0625f, f.y * 0.0625f);
+        }
+        *reinterpret_cast<uint4*>(&sQ[qh_l][c]) = *reinterpret_cast<const uint4*>(h);
+    }
+    if (tid < 8) { s_m[tid] = -1e30f; s_l[tid] = 0.0f; }
+    __syncthreads();
+
+    float acc_o[4][4] = {{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
+    int d_base = wid * 64;
+    const int* grp_ptr = (topk_grp != nullptr) ? (topk_grp + (size_t)b * 512) : nullptr;
+
+    for (int64_t ii = i0; ii < i1; ii += 16) {
+        if (tid < 16) {
+            const int64_t idx = ii + tid;
+            int pos = -1;
+            if (idx < i1) {
+                if (grp_ptr != nullptr) {
+                    if (idx < (int64_t)n_grp_items * 4) { int g = grp_ptr[idx >> 2]; if (g >= 0) pos = (int)(((int64_t)g << 2) + (idx & 3)); }
+                    else pos = tail_start + (int)(idx - (int64_t)n_grp_items * 4);
+                } else pos = (int)idx;
+            }
+            if (pos >= 0 && pos < valid_len) {
+                if (do_tree && pos >= base_pos) {
+                    pos = base_pos + (int)tree_spec->anc[b][pos - base_pos];
+                }
+                s_pos[tid] = pos;
+            } else {
+                s_pos[tid] = -1;
+            }
+        }
+        __syncthreads();
+
+        uint2 vraw[4];
+        half  vsc[4];
+        #pragma unroll
+        for (int pass = 0; pass < 4; ++pass) {
+            int idx = tid + pass * 128;
+            int kt = idx >> 5, c = (idx & 31) * 8;
+            int pos = s_pos[kt];
+            if (pos >= 0) {
+                size_t kv_base = (size_t)pos * 2 + kh;
+                int blk32 = c >> 5;
+                half2 ksc2 = __half2half2(K_scales[kv_base * 8 + blk32]);
+                half ksv = V_scales[kv_base * 8 + blk32];
+                uint2 ku = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(K_cache) + kv_base * 256 + c);
+                uint2 vu = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(V_cache) + kv_base * 256 + c);
+                vraw[pass] = vu;
+                vsc[pass] = ksv;
+                const int8_t* kp = reinterpret_cast<const int8_t*>(&ku);
+                half2 hk[4];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    hk[j] = __hmul2(__halves2half2(__int2half_rn((int)kp[2*j]), __int2half_rn((int)kp[2*j+1])), ksc2);
+                }
+                *reinterpret_cast<uint4*>(&sK[kt][c]) = *reinterpret_cast<const uint4*>(hk);
+            } else {
+                *reinterpret_cast<uint4*>(&sK[kt][c]) = make_uint4(0,0,0,0);
+                vraw[pass] = make_uint2(0,0);
+                vsc[pass] = __float2half_rn(0.0f);
+            }
+        }
+        __syncthreads();
+
+        float sc[4] = {0,0,0,0};
+        #pragma unroll
+        for (int kk = 0; kk < 64; kk += 16) {
+            int c0 = d_base + kk + gth * 2, c1 = c0 + 8;
+            uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sK[gid    ][c0]);
+            uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sK[gid + 8][c0]);
+            uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sK[gid    ][c1]);
+            uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sK[gid + 8][c1]);
+            uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sQ[gid][c0]);
+            uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sQ[gid][c1]);
+            mma_m16n8k16_f16(sc[0], sc[1], sc[2], sc[3], a0, a1, a2, a3, b0, b1);
+        }
+        sS_part[wid][gid    ][2*gth+0] = sc[0]; sS_part[wid][gid    ][2*gth+1] = sc[1];
+        sS_part[wid][gid + 8][2*gth+0] = sc[2]; sS_part[wid][gid + 8][2*gth+1] = sc[3];
+        __syncthreads();
+
+        #pragma unroll
+        for (int pass = 0; pass < 4; ++pass) {
+            int idx = tid + pass * 128;
+            int kt = idx >> 5, c = (idx & 31) * 8;
+            const int8_t* vp = reinterpret_cast<const int8_t*>(&vraw[pass]);
+            half2 vsc2 = __half2half2(vsc[pass]);
+            half2 hv[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                hv[j] = __hmul2(__halves2half2(__int2half_rn((int)vp[2*j]),
+                                                __int2half_rn((int)vp[2*j+1])), vsc2);
+            }
+            *reinterpret_cast<uint4*>(&sK[kt][c]) = *reinterpret_cast<const uint4*>(hv);
+        }
+        int kv_r = tid >> 3, qh_l = tid & 7;
+        float tot = (sS_part[0][kv_r][qh_l] + sS_part[1][kv_r][qh_l]) + (sS_part[2][kv_r][qh_l] + sS_part[3][kv_r][qh_l]);
+        sS[kv_r][qh_l] = (s_pos[kv_r] >= 0) ? tot : -1e30f;
+        __syncthreads();
+
+        if (tid < 8) {
+            int qh_l = tid;
+            float m_old = s_m[qh_l], m_new = m_old;
+            #pragma unroll
+            for (int k = 0; k < 16; ++k) m_new = fmaxf(m_new, sS[k][qh_l]);
+            float alpha = (s_l[qh_l] > 0.0f) ? __expf(m_old - m_new) : 0.0f;
+            float l_add = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                float p = (s_pos[k] >= 0) ? __expf(sS[k][qh_l] - m_new) : 0.0f;
+                sP[qh_l][k] = __float2half(p);
+                l_add += p;
+            }
+            s_alpha[qh_l] = alpha;
+            s_m[qh_l] = m_new;
+            s_l[qh_l] = fmaf(s_l[qh_l], alpha, l_add);
+        }
+        __syncthreads();
+
+        float al0 = s_alpha[2*gth + 0], al1 = s_alpha[2*gth + 1];
+        uint32_t pb0 = *reinterpret_cast<const uint32_t*>(&sP[gid][gth * 2]);
+        uint32_t pb1 = *reinterpret_cast<const uint32_t*>(&sP[gid][gth * 2 + 8]);
+        #pragma unroll
+        for (int im = 0; im < 4; ++im) {
+            acc_o[im][0] *= al0; acc_o[im][1] *= al1;
+            acc_o[im][2] *= al0; acc_o[im][3] *= al1;
+            uint32_t va0, va1, va2, va3;
+            uint32_t smem_addr = (uint32_t)__cvta_generic_to_shared(
+                &sK[(lane & 7) + 8 * (lane >> 4)][d_base + 16 * im + 8 * ((lane >> 3) & 1)]);
+            asm volatile(
+                "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                : "=r"(va0), "=r"(va1), "=r"(va2), "=r"(va3)
+                : "r"(smem_addr));
+            mma_m16n8k16_f16(acc_o[im][0], acc_o[im][1], acc_o[im][2], acc_o[im][3], va0, va1, va2, va3, pb0, pb1);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int im = 0; im < 4; ++im) {
+        int d0 = d_base + im * 16 + gid, d1 = d0 + 8;
+        int q0 = kh * 8 + 2 * gth + 0, q1 = q0 + 1;
+        part_O[(((size_t)b * 16 + q0) * n_splits + sp) * 256 + d0] = acc_o[im][0];
+        part_O[(((size_t)b * 16 + q1) * n_splits + sp) * 256 + d0] = acc_o[im][1];
+        part_O[(((size_t)b * 16 + q0) * n_splits + sp) * 256 + d1] = acc_o[im][2];
+        part_O[(((size_t)b * 16 + q1) * n_splits + sp) * 256 + d1] = acc_o[im][3];
+    }
+    if (tid < 8) {
+        size_t oi = ((size_t)b * 16 + kh * 8 + tid) * n_splits + sp;
+        part_m[oi] = s_m[tid];
+        part_l[oi] = s_l[tid];
+    }
+}
+
 // ============================================================================
 // 6. Zero-Stack Arbitrary-Length GDN Conv1D Commit (acc_len = 1..64!)
 // ============================================================================
@@ -3204,6 +3474,8 @@ __global__ void __launch_bounds__(256) k_moe_merge_split_lists(
     const int* __restrict__ slice_slot,  // [S][512]
     int S, int base0, int base1, int base2, int base3,
     int base4, int base5, int base6, int base7,
+    int base8, int base9, int base10, int base11,
+    int base12, int base13, int base14, int base15,
     int thr_gu, int thr_dn,
     int* __restrict__ win_off,           // [257]
     int* __restrict__ win_tok,           // [8*W]
@@ -3215,50 +3487,113 @@ __global__ void __launch_bounds__(256) k_moe_merge_split_lists(
     int* __restrict__ tile_exp_d, int* __restrict__ tile_start_d, int* __restrict__ tile_cnt_d,
     int* __restrict__ n_tiles_d
 ) {
-    __shared__ int s_seg[8 * 256];
-    __shared__ int s_cnt[8 * 256];
-    int tid = threadIdx.x;
-    if (tid == 0) {
-        int run = 0, npg = 0, ntg = 0, npd = 0, ntd = 0;
-        for (int e = 0; e < 256; ++e) {
-            win_off[e] = run;
-            int eoff = run;
-            for (int s = 0; s < S; ++s) {
-                int c = slice_off[s * 257 + e + 1] - slice_off[s * 257 + e];
-                s_cnt[s * 256 + e] = c;
-                s_seg[s * 256 + e] = eoff;
-                eoff += c;
-            }
-            int cnt = eoff - run;
-            if (cnt > 0) {
-                if (cnt > thr_gu) {
-                    for (int o = 0; o < cnt; o += 64) {
-                        tile_exp_g[ntg] = e; tile_start_g[ntg] = run + o;
-                        tile_cnt_g[ntg] = min(64, cnt - o); ++ntg;
-                    }
-                } else plain_act_gu[npg++] = e;
-                if (cnt > thr_dn) {
-                    for (int o = 0; o < cnt; o += 64) {
-                        tile_exp_d[ntd] = e; tile_start_d[ntd] = run + o;
-                        tile_cnt_d[ntd] = min(64, cnt - o); ++ntd;
-                    }
-                } else plain_act_dn[npd++] = e;
-            }
-            run = eoff;
+    __shared__ int s_seg[16 * 256];
+    __shared__ int s_cnt[16 * 256];
+    __shared__ int s_wsum[5][8];
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5, lane = tid & 31;
+    const int e = tid; // 0..255: one thread per expert (parallel merge)
+    int cnt = 0;
+    for (int s = 0; s < S; ++s) {
+        int c = slice_off[s * 257 + e + 1] - slice_off[s * 257 + e];
+        s_cnt[s * 256 + e] = c;
+        cnt += c;
+    }
+    // Exclusive prefix sum of per-expert totals (win_off) and classifications.
+    int p = cnt;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        int v = __shfl_up_sync(0xFFFFFFFFu, p, off);
+        if (lane >= off) p += v;
+    }
+    if (lane == 31) s_wsum[4][wid] = p;
+    __syncthreads();
+    if (wid == 0 && lane < 8) {
+        int wc = s_wsum[4][lane], tc = wc;
+        #pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            int x = __shfl_up_sync(0xFFu, tc, off);
+            if (lane >= off) tc += x;
         }
-        win_off[256] = run;
-        n_plain_gu[0] = npg; n_tiles_g[0] = ntg;
-        n_plain_dn[0] = npd; n_tiles_d[0] = ntd;
+        s_wsum[4][lane] = tc - wc;
+        if (lane == 7) win_off[256] = tc;
     }
     __syncthreads();
-    int wid = tid >> 5, lane = tid & 31;
+    int run = s_wsum[4][wid] + (p - cnt);
+    win_off[e] = run;
+    int cur = run;
+    for (int s = 0; s < S; ++s) {
+        s_seg[s * 256 + e] = cur;
+        cur += s_cnt[s * 256 + e];
+    }
+
+    int v0 = (cnt > 0 && cnt <= thr_gu) ? 1 : 0;             // plain GU
+    int v1 = (cnt > thr_gu) ? ((cnt + 63) >> 6) : 0;         // GU pf tiles
+    int v2 = (cnt > 0 && cnt <= thr_dn) ? 1 : 0;             // plain DN
+    int v3 = (cnt > thr_dn) ? ((cnt + 63) >> 6) : 0;         // DN pf tiles
+    int a0 = v0, a1 = v1, a2 = v2, a3 = v3;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        int x0 = __shfl_up_sync(0xFFFFFFFFu, a0, off); if (lane >= off) a0 += x0;
+        int x1 = __shfl_up_sync(0xFFFFFFFFu, a1, off); if (lane >= off) a1 += x1;
+        int x2 = __shfl_up_sync(0xFFFFFFFFu, a2, off); if (lane >= off) a2 += x2;
+        int x3 = __shfl_up_sync(0xFFFFFFFFu, a3, off); if (lane >= off) a3 += x3;
+    }
+    if (lane == 31) {
+        s_wsum[0][wid] = a0; s_wsum[1][wid] = a1;
+        s_wsum[2][wid] = a2; s_wsum[3][wid] = a3;
+    }
+    __syncthreads();
+    if (wid == 0 && lane < 8) {
+        int w0 = s_wsum[0][lane], t0 = w0;
+        int w1 = s_wsum[1][lane], t1 = w1;
+        int w2 = s_wsum[2][lane], t2 = w2;
+        int w3 = s_wsum[3][lane], t3 = w3;
+        #pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            int x0 = __shfl_up_sync(0xFFu, t0, off); if (lane >= off) t0 += x0;
+            int x1 = __shfl_up_sync(0xFFu, t1, off); if (lane >= off) t1 += x1;
+            int x2 = __shfl_up_sync(0xFFu, t2, off); if (lane >= off) t2 += x2;
+            int x3 = __shfl_up_sync(0xFFu, t3, off); if (lane >= off) t3 += x3;
+        }
+        s_wsum[0][lane] = t0 - w0; s_wsum[1][lane] = t1 - w1;
+        s_wsum[2][lane] = t2 - w2; s_wsum[3][lane] = t3 - w3;
+        if (lane == 7) {
+            n_plain_gu[0] = t0; n_tiles_g[0] = t1;
+            n_plain_dn[0] = t2; n_tiles_d[0] = t3;
+        }
+    }
+    __syncthreads();
+    int o0 = s_wsum[0][wid] + (a0 - v0);
+    int o1 = s_wsum[1][wid] + (a1 - v1);
+    int o2 = s_wsum[2][wid] + (a2 - v2);
+    int o3 = s_wsum[3][wid] + (a3 - v3);
+    if (v0) plain_act_gu[o0] = e;
+    if (v1) {
+        for (int k = 0; k < v1; ++k) {
+            tile_exp_g[o1 + k]   = e;
+            tile_start_g[o1 + k] = run + k * 64;
+            tile_cnt_g[o1 + k]   = min(64, cnt - k * 64);
+        }
+    }
+    if (v2) plain_act_dn[o2] = e;
+    if (v3) {
+        for (int k = 0; k < v3; ++k) {
+            tile_exp_d[o3 + k]   = e;
+            tile_start_d[o3 + k] = run + k * 64;
+            tile_cnt_d[o3 + k]   = min(64, cnt - k * 64);
+        }
+    }
+    __syncthreads();
     for (int seg = wid; seg < S * 256; seg += 8) {
         int s = seg >> 8, e = seg & 255;
         int c = s_cnt[seg];
         if (c <= 0) continue;
         int src = slice_off[s * 257 + e], dst = s_seg[seg];
         int base = (s == 0) ? base0 : (s == 1) ? base1 : (s == 2) ? base2 : (s == 3) ? base3 :
-                   (s == 4) ? base4 : (s == 5) ? base5 : (s == 6) ? base6 : base7;
+                   (s == 4) ? base4 : (s == 5) ? base5 : (s == 6) ? base6 : (s == 7) ? base7 :
+                   (s == 8) ? base8 : (s == 9) ? base9 : (s == 10) ? base10 : (s == 11) ? base11 :
+                   (s == 12) ? base12 : (s == 13) ? base13 : (s == 14) ? base14 : base15;
         for (int i = lane; i < c; i += 32) {
             win_tok[dst + i]  = slice_tok[s * 512 + src + i] + base;
             win_slot[dst + i] = slice_slot[s * 512 + src + i];
@@ -3276,7 +3611,8 @@ __global__ void __launch_bounds__(256) k_router_topk8_group_b8_iq(
     int* __restrict__ active_exps,    // [256]
     int* __restrict__ n_active_out,   // [1]
     int* __restrict__ sorted_tok,     // [B * 8]
-    int* __restrict__ sorted_slot     // [B * 8]
+    int* __restrict__ sorted_slot,    // [B * 8]
+    unsigned int* __restrict__ router_hist = nullptr // optional [9][257] verify histogram
 ) {
     int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     __shared__ int s_ids[64];
@@ -3378,6 +3714,7 @@ __global__ void __launch_bounds__(256) k_router_topk8_group_b8_iq(
             s_off[256]      = tc;
             exp_offsets[256]= tc;
             n_active_out[0] = ta;
+            if (router_hist != nullptr) atomicAdd(&router_hist[(size_t)B * 257 + ta], 1u);
         }
     }
     __syncthreads();
