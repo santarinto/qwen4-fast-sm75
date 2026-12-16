@@ -1,0 +1,50 @@
+{
+  "task": "Q4SM-32",
+  "date": "2026-12-12",
+  "gpu": "Quadro RTX 6000 (sm_75, 23040 MiB)",
+  "cuda": "12.8.1",
+  "driver": "620.73.04",
+  "kind": "gsm8k-200",
+  "protocol": "tools/eval_accuracy.py --suite gsm8k --mode nospec --configs CUSTOM, greedy (thinking off), max_new 512, BF16 KV, max_seq 4096, first 200 test rows of pinned GSM8K subset (raw test sha256 3730d312f6e3440559ace48831e51066acaca737f6eabec99bccb9e4b3c39d14)",
+  "results": {
+    "current_GSQ_RCO_IQ3_XXS": {
+      "correct": 195,
+      "total": 200,
+      "accuracy_pct": 97.5,
+      "avg_tok_s": 108.2,
+      "wall_s": 252.8,
+      "wrong_indices": [
+        12,
+        30,
+        87,
+        119,
+        159
+      ],
+      "mode": "nospec"
+    },
+    "candidate_UD_IQ4_XS": {
+      "correct": 197,
+      "total": 200,
+      "accuracy_pct": 98.5,
+      "avg_tok_s": 111.3,
+      "wall_s": 267.4,
+      "wrong_indices": [
+        87,
+        119,
+        147
+      ],
+      "mode": "nospec"
+    }
+  },
+  "prompt_inputs": {
+    "dataset": "openai/grade-school-math test split, first 200 rows",
+    "raw_test_sha256": "3730d312f6e3440559ace48831e51066acaca737f6eabec99bccb9e4b3c39d14",
+    "chat_format": "chat template with reasoning/thinking disabled",
+    "generation": {
+      "max_new": 512,
+      "temperature": 0,
+      "kv": "bf16",
+      "max_seq": 4096
+    }
+  }
+}

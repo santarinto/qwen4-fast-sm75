@@ -1,0 +1,2 @@
+=== GSM8K-200 Summary (max_new=512, greedy) ===
+  CUSTOM      : acc=196/200 (98.00%) | exact_vs_ref=200/200 | avg_tps= 373.5 | avg_accept=5.573 | wall=118.2s
