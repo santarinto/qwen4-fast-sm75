@@ -3388,9 +3388,11 @@ __global__ void __launch_bounds__(128, 4) k_gdn_recurrence_iq_leaf(
     const size_t s_off = ((size_t)vh * 128 + v_idx) * 128 + k0;
     const float4* s_in_p = reinterpret_cast<const float4*>(state_in + s_off);
     float S[8];
-    float4 f0 = s_in_p[0], f1 = s_in_p[1];
-    S[0]=f0.x; S[1]=f0.y; S[2]=f0.z; S[3]=f0.w;
-    S[4]=f1.x; S[5]=f1.y; S[6]=f1.z; S[7]=f1.w;
+    {
+        float4 f0 = s_in_p[0], f1 = s_in_p[1];
+        S[0]=f0.x; S[1]=f0.y; S[2]=f0.z; S[3]=f0.w;
+        S[4]=f1.x; S[5]=f1.y; S[6]=f1.z; S[7]=f1.w;
+    }
     if (state_backup != nullptr) {
         float4* bk_p = reinterpret_cast<float4*>(state_backup + s_off);
         bk_p[0] = make_float4(S[0], S[1], S[2], S[3]);

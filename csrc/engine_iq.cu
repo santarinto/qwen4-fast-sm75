@@ -1275,14 +1275,16 @@ struct Qwen4IQEngine {
             if (f >= 0) sm75_conf_T_mode = (f != 0);
             f = parse_flag_env("Q4SM_SM75_NO_EXTRA");
             if (f >= 0) sm75_no_extra_mode = (f != 0);
-            const char* gm = std::getenv("Q4SM_SM75_GU_MODE");
-            if (!gm) gm = std::getenv("Q4SM_GU_MODE");
-            if (gm) {
-                if      (!std::strcmp(gm, "A") || !std::strcmp(gm, "0")) sm75_gu_mode = 0;
-                else if (!std::strcmp(gm, "B") || !std::strcmp(gm, "1")) sm75_gu_mode = 1;
-                else if (!std::strcmp(gm, "C") || !std::strcmp(gm, "2")) sm75_gu_mode = 2;
-                else if (!std::strcmp(gm, "D") || !std::strcmp(gm, "3")) sm75_gu_mode = 3;
-                else { fprintf(stderr, "ERROR: Q4SM_SM75_GU_MODE must be A/B/C/D or 0..3.\n"); std::exit(1); }
+            {
+                const char* gm = std::getenv("Q4SM_SM75_GU_MODE");
+                if (!gm) gm = std::getenv("Q4SM_GU_MODE");
+                if (gm) {
+                    if      (!std::strcmp(gm, "A") || !std::strcmp(gm, "0")) sm75_gu_mode = 0;
+                    else if (!std::strcmp(gm, "B") || !std::strcmp(gm, "1")) sm75_gu_mode = 1;
+                    else if (!std::strcmp(gm, "C") || !std::strcmp(gm, "2")) sm75_gu_mode = 2;
+                    else if (!std::strcmp(gm, "D") || !std::strcmp(gm, "3")) sm75_gu_mode = 3;
+                    else { fprintf(stderr, "ERROR: Q4SM_SM75_GU_MODE must be A/B/C/D or 0..3.\n"); std::exit(1); }
+                }
             }
             f = parse_flag_env("Q4SM_SM75_TEACH");
             if (f >= 0) sm75_teach_mode = (f != 0);
@@ -2873,20 +2875,22 @@ struct Qwen4IQEngine {
             }
         };
 
-        if (!merged) {
-            // 1. Embed + widen to 4 streams [B, 8192]
-            k_embed_widen_iq<<<dim3(B, 8), 256, 0, stream>>>(d_tok_ids, d_embed, d_hyper);
-            // Initial grouped RMSNorm for Layer 0 attn HC
-            k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(d_hyper, layers[0].ahc_norm, d_normed, need_dense_q8 ? d_q8_8192 : nullptr);
-        } else {
-            // Embed + Layer-0 norm per slice straight into the arena ranges.
-            for (int s = 0; s < n_slices; ++s) {
-                int Bs = slice_rows_h[s], off = slice_off_h[s];
-                mg_set_slice(off, s);
-                k_embed_widen_iq<<<dim3(Bs, 8), 256, 0, stream>>>(d_mg_tok_ids + off, d_embed, d_hyper);
-                k_grouped_rmsnorm_2048_iq<<<dim3(Bs, 4), 256, 0, stream>>>(d_hyper, layers[0].ahc_norm, d_normed, d_q8_8192);
+        {
+            if (!merged) {
+                // 1. Embed + widen to 4 streams [B, 8192]
+                k_embed_widen_iq<<<dim3(B, 8), 256, 0, stream>>>(d_tok_ids, d_embed, d_hyper);
+                // Initial grouped RMSNorm for Layer 0 attn HC
+                k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(d_hyper, layers[0].ahc_norm, d_normed, need_dense_q8 ? d_q8_8192 : nullptr);
+            } else {
+                // Embed + Layer-0 norm per slice straight into the arena ranges.
+                for (int s = 0; s < n_slices; ++s) {
+                    int Bs = slice_rows_h[s], off = slice_off_h[s];
+                    mg_set_slice(off, s);
+                    k_embed_widen_iq<<<dim3(Bs, 8), 256, 0, stream>>>(d_mg_tok_ids + off, d_embed, d_hyper);
+                    k_grouped_rmsnorm_2048_iq<<<dim3(Bs, 4), 256, 0, stream>>>(d_hyper, layers[0].ahc_norm, d_normed, d_q8_8192);
+                }
+                mg_restore();
             }
-            mg_restore();
         }
 
         int tap_idx = 0; // GDN/QSA layer indices are pure functions of l (below)
@@ -2965,8 +2969,10 @@ struct Qwen4IQEngine {
             }
 
             // Attention Hyper-Connection Input Mix
-            run_hc_down_inj(lw.ahc_down_inj);
-            run_hc_up_mix(lw.ahc_up, need_dense_q8 ? d_q8_2048 : nullptr);
+            {
+                run_hc_down_inj(lw.ahc_down_inj);
+                run_hc_up_mix(lw.ahc_up, need_dense_q8 ? d_q8_2048 : nullptr);
+            }
 
             // Capture DFlash2 target taps at layers {20, 24, 28, 32, 36}!
             if (has_dflash && tap_idx < DF_NUM_TAPS && l == DF_TAP_LAYERS[tap_idx]) {
@@ -2998,166 +3004,182 @@ struct Qwen4IQEngine {
                 __nv_bfloat16* qkvz_buf = is_verify ? d_gdn_qkvz_save[gi] : d_gdn_qkvz;
                 float*         ba_buf   = is_verify ? d_gdn_ba_save[gi]   : d_gdn_ba_f32;
                 bool par_ba = (exact_path && B <= 16);
-                if (par_ba) {
-                    CUDA_CHECK(cudaEventRecord(ev_fork, stream));
-                    CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
-                    matmul_iq(lw.gdn_ba, d_mixed, d_q8_2048, ba_buf, B, true, false, exact_path, stream_aux);
-                    CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
-                }
-                matmul_iq(lw.gdn_qkvz, d_mixed, d_q8_2048, qkvz_buf, B, false, false, exact_path);
-                if (!par_ba) {
-                    matmul_iq(lw.gdn_ba, d_mixed, d_q8_2048, ba_buf, B, true, false, exact_path);
-                }
-            if (!is_sm75 && !is_verify && B >= 64 && d_wy_W != nullptr) {
-                // Wave 4.5: Chunk-64 Schur-Complement WY Gated DeltaNet Prefill (53ms -> ~15ms!)
-                int n_ch  = (B + 63) / 64;
-                int C_pad = n_ch * 64;
-                k_pf_gdn_conv1d_save_halo_iq<<<dim3(64, n_ch + 1), 128, 0, stream>>>(
-                    qkvz_buf, d_gdn_conv_state[gi], d_wy_halo, B, n_ch);
-                k_pf_gdn_conv1d_silu_par_iq<<<dim3(64, n_ch), 128, 0, stream>>>(
-                    qkvz_buf, lw.gdn_conv, d_wy_halo, d_gdn_conv_state[gi], B, n_ch);
-                k_pf_gdn_wy_prep_iq<<<dim3(32, n_ch), 128, 0, stream>>>(
-                    qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
-                    d_wy_W, d_wy_U, d_wy_Q, d_wy_K, d_wy_Mqk, d_wy_Glast, B, C_pad, n_ch);
-                k_pf_gdn_wy_state_and_out_iq<<<dim3(32, 4), 256, 0, stream>>>(
-                    d_wy_W, d_wy_U, d_wy_Q, d_wy_K, d_wy_Mqk, d_wy_Glast,
-                    d_gdn_state[gi], d_gdn_state[gi], d_gdn_core, B, C_pad, n_ch);
-            } else {
-                k_gdn_conv1d_silu_fast_iq<<<128, 64, 0, stream>>>(
-                    qkvz_buf, lw.gdn_conv, d_gdn_conv_state[gi],
-                    is_verify ? d_gdn_preconv[gi] : nullptr, B, is_verify ? 0 : B, ts);
-                if (par_ba) {
-                    CUDA_CHECK(cudaStreamWaitEvent(stream, ev_join, 0));
-                }
-                // Unified 8-token chunked exact GDN recurrence (TREE_MODE=true for Wave 24D Lattice-DDTree!)
-                if (ts != nullptr) {
-                    if (is_sm75 && sm75_leaf_mode >= 1) {
-                        k_gdn_recurrence_iq_leaf<<<dim3(32, 16), 128, 0, stream>>>(
-                            qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
-                            d_gdn_state[gi], nullptr, nullptr, d_gdn_core, B, ts);
-                    } else {
-                        k_gdn_recurrence_iq<true><<<dim3(32, 16), 128, 0, stream>>>(
-                            qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
-                            d_gdn_state[gi], nullptr, nullptr, d_gdn_core, B, ts);
+                {
+                    if (par_ba) {
+                        CUDA_CHECK(cudaEventRecord(ev_fork, stream));
+                        CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
+                        matmul_iq(lw.gdn_ba, d_mixed, d_q8_2048, ba_buf, B, true, false, exact_path, stream_aux);
+                        CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
                     }
-                } else {
-                    k_gdn_recurrence_iq<false><<<dim3(32, 16), 128, 0, stream>>>(
-                        qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
-                        d_gdn_state[gi], is_verify ? nullptr : d_gdn_state[gi], nullptr,
-                        d_gdn_core, B, nullptr);
+                    matmul_iq(lw.gdn_qkvz, d_mixed, d_q8_2048, qkvz_buf, B, false, false, exact_path);
+                    if (!par_ba) {
+                        matmul_iq(lw.gdn_ba, d_mixed, d_q8_2048, ba_buf, B, true, false, exact_path);
+                    }
                 }
-            }
-                k_gdn_norm_gate_q8<<<dim3(B, 32), 128, 0, stream>>>(d_gdn_core, qkvz_buf, lw.gdn_norm, need_dense_q8 ? d_q8_4096 : nullptr);
-                used_sk2_out = launch_out_sk2(lw.gdn_out);
-                if (!used_sk2_out) {
-                    matmul_iq(lw.gdn_out, d_gdn_core, need_dense_q8 ? d_q8_4096 : nullptr, d_block_out, B, false, false, exact_path);
+                {
+                if (!is_sm75 && !is_verify && B >= 64 && d_wy_W != nullptr) {
+                    // Wave 4.5: Chunk-64 Schur-Complement WY Gated DeltaNet Prefill (53ms -> ~15ms!)
+                    int n_ch  = (B + 63) / 64;
+                    int C_pad = n_ch * 64;
+                    k_pf_gdn_conv1d_save_halo_iq<<<dim3(64, n_ch + 1), 128, 0, stream>>>(
+                        qkvz_buf, d_gdn_conv_state[gi], d_wy_halo, B, n_ch);
+                    k_pf_gdn_conv1d_silu_par_iq<<<dim3(64, n_ch), 128, 0, stream>>>(
+                        qkvz_buf, lw.gdn_conv, d_wy_halo, d_gdn_conv_state[gi], B, n_ch);
+                    k_pf_gdn_wy_prep_iq<<<dim3(32, n_ch), 128, 0, stream>>>(
+                        qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
+                        d_wy_W, d_wy_U, d_wy_Q, d_wy_K, d_wy_Mqk, d_wy_Glast, B, C_pad, n_ch);
+                    k_pf_gdn_wy_state_and_out_iq<<<dim3(32, 4), 256, 0, stream>>>(
+                        d_wy_W, d_wy_U, d_wy_Q, d_wy_K, d_wy_Mqk, d_wy_Glast,
+                        d_gdn_state[gi], d_gdn_state[gi], d_gdn_core, B, C_pad, n_ch);
+                } else {
+                    k_gdn_conv1d_silu_fast_iq<<<128, 64, 0, stream>>>(
+                        qkvz_buf, lw.gdn_conv, d_gdn_conv_state[gi],
+                        is_verify ? d_gdn_preconv[gi] : nullptr, B, is_verify ? 0 : B, ts);
+                    if (par_ba) {
+                        CUDA_CHECK(cudaStreamWaitEvent(stream, ev_join, 0));
+                    }
+                    // Unified 8-token chunked exact GDN recurrence (TREE_MODE=true for Wave 24D Lattice-DDTree!)
+                    if (ts != nullptr) {
+                        if (is_sm75 && sm75_leaf_mode >= 1) {
+                            k_gdn_recurrence_iq_leaf<<<dim3(32, 16), 128, 0, stream>>>(
+                                qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
+                                d_gdn_state[gi], nullptr, nullptr, d_gdn_core, B, ts);
+                        } else {
+                            k_gdn_recurrence_iq<true><<<dim3(32, 16), 128, 0, stream>>>(
+                                qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
+                                d_gdn_state[gi], nullptr, nullptr, d_gdn_core, B, ts);
+                        }
+                    } else {
+                        k_gdn_recurrence_iq<false><<<dim3(32, 16), 128, 0, stream>>>(
+                            qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
+                            d_gdn_state[gi], is_verify ? nullptr : d_gdn_state[gi], nullptr,
+                            d_gdn_core, B, nullptr);
+                    }
+                }
+                }
+                {
+                    k_gdn_norm_gate_q8<<<dim3(B, 32), 128, 0, stream>>>(d_gdn_core, qkvz_buf, lw.gdn_norm, need_dense_q8 ? d_q8_4096 : nullptr);
+                    used_sk2_out = launch_out_sk2(lw.gdn_out);
+                    if (!used_sk2_out) {
+                        matmul_iq(lw.gdn_out, d_gdn_core, need_dense_q8 ? d_q8_4096 : nullptr, d_block_out, B, false, false, exact_path);
+                    }
                 }
             } else {
                 int qi = l / 4; // sequential QSA-layer index (run_pre may run per slice)
                 bool par_qsa = (exact_path && B <= 16);
-                if (par_qsa) {
-                    CUDA_CHECK(cudaEventRecord(ev_fork, stream));
-                    CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
-                    matmul_iq(lw.attn_k,      d_mixed, d_q8_2048, d_k_raw,  B, false, false, exact_path, stream_aux);
-                    matmul_iq(lw.attn_v,      d_mixed, d_q8_2048, d_v_raw,  B, false, false, exact_path, stream_aux);
-                    matmul_iq(lw.attn_idx_qk, d_mixed, d_q8_2048, d_idx_qk, B, false, false, exact_path, stream_aux);
-                    CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
-                    matmul_iq(lw.attn_q,      d_mixed, d_q8_2048, d_q_raw,  B, false, false, exact_path);
-                    CUDA_CHECK(cudaStreamWaitEvent(stream, ev_join, 0));
-                } else {
-                    matmul_iq(lw.attn_q,      d_mixed, d_q8_2048, d_q_raw, B, false, false, exact_path);
-                    matmul_iq(lw.attn_k,      d_mixed, d_q8_2048, d_k_raw, B, false, false, exact_path);
-                    matmul_iq(lw.attn_v,      d_mixed, d_q8_2048, d_v_raw, B, false, false, exact_path);
-                    matmul_iq(lw.attn_idx_qk, d_mixed, d_q8_2048, d_idx_qk, B, false, false, exact_path);
-                }
-
-            k_qsa_qkv_rope_store_kv_iq<<<dim3(B, 25), 256, 0, stream>>>(
-                d_q_raw, d_k_raw, d_v_raw, d_idx_qk,
-                lw.attn_q_norm, lw.attn_k_norm, lw.attn_idx_qn, lw.attn_idx_kn,
-                d_idx_tail[qi], d_q_rot, d_q_gate, d_idx_q_s8, d_idx_q_sc,
-                d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi],
-                d_idx_k_grp[qi], d_idx_k_sc[qi],
-                is_verify ? d_idx_raw_save[qi] : nullptr,
-                pos_ptr, pos_imm, kv_mode, ts,
-                ts ? d_idx_spec_k_s8 : nullptr, ts ? d_idx_spec_k_sc : nullptr);
-            if (!is_verify) {
-                k_qsa_idx_tail_commit<<<1, 128, 0, stream>>>(
-                    d_idx_tail[qi], d_idx_qk, 640, 512, pos_ptr, pos_imm, B);
-            }
-
-            // Native QSA Top-512 Groups Sparse Selection when use_sparse (else exact dense!)
-            const int* topk_arg = nullptr;
-            if (use_sparse) {
-                if (B == 1) {
-                    k_qsa_idx_score_s8tc<1><<<256, 128, 0, stream>>>(
-                        d_idx_q_s8, d_idx_q_sc, d_idx_k_grp[qi], d_idx_k_sc[qi],
-                        d_qsa_scores, pos_ptr, pos_imm, max_groups, 1, nullptr);
-                    k_qsa_topk_512grp_iq<<<1, 512, 0, stream>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, max_groups, nullptr);
-                } else if (B <= 8) {
-                    k_qsa_idx_score_s8tc<8><<<256, 128, 0, stream>>>(
-                        d_idx_q_s8, d_idx_q_sc, d_idx_k_grp[qi], d_idx_k_sc[qi],
-                        d_qsa_scores, pos_ptr, pos_imm, max_groups, B, ts);
-                    if (ts != nullptr) {
-                        k_qsa_idx_score_spec_tail_iq<<<dim3(B, 2), 128, 0, stream>>>(
-                            d_idx_q_s8, d_idx_q_sc, d_idx_spec_k_s8, d_idx_spec_k_sc,
-                            d_qsa_scores, pos_ptr, pos_imm, max_groups, ts);
-                    }
-                    k_qsa_topk_512grp_iq<<<B, 512, 0, stream>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, max_groups, ts);
-                } else {
-                    // Wave 4.5: Batched 64-query concurrent QSA indexer (27ms -> ~3ms at B=1024!)
-                    for (int q0 = 0; q0 < B; q0 += idx_batch) {
-                        int qb = std::min(idx_batch, B - q0);
-                        int n_q8 = (qb + 7) / 8;
-                        int n_sp = (n_q8 >= 4) ? 64 : 128;
-                        k_qsa_idx_score_s8tc_batched<<<dim3(n_sp, n_q8), 128, 0, stream>>>(
-                            d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
-                            d_idx_k_grp[qi], d_idx_k_sc[qi], d_qsa_scores,
-                            pos_ptr, pos_imm + q0, max_groups, qb);
-                        k_qsa_topk_512grp_iq<<<qb, 512, 0, stream>>>(
-                            d_qsa_scores, d_qsa_topk + (size_t)q0 * 512, pos_ptr, pos_imm + q0, max_groups, nullptr);
+                {
+                    if (par_qsa) {
+                        CUDA_CHECK(cudaEventRecord(ev_fork, stream));
+                        CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
+                        matmul_iq(lw.attn_k,      d_mixed, d_q8_2048, d_k_raw,  B, false, false, exact_path, stream_aux);
+                        matmul_iq(lw.attn_v,      d_mixed, d_q8_2048, d_v_raw,  B, false, false, exact_path, stream_aux);
+                        matmul_iq(lw.attn_idx_qk, d_mixed, d_q8_2048, d_idx_qk, B, false, false, exact_path, stream_aux);
+                        CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
+                        matmul_iq(lw.attn_q,      d_mixed, d_q8_2048, d_q_raw,  B, false, false, exact_path);
+                        CUDA_CHECK(cudaStreamWaitEvent(stream, ev_join, 0));
+                    } else {
+                        matmul_iq(lw.attn_q,      d_mixed, d_q8_2048, d_q_raw, B, false, false, exact_path);
+                        matmul_iq(lw.attn_k,      d_mixed, d_q8_2048, d_k_raw, B, false, false, exact_path);
+                        matmul_iq(lw.attn_v,      d_mixed, d_q8_2048, d_v_raw, B, false, false, exact_path);
+                        matmul_iq(lw.attn_idx_qk, d_mixed, d_q8_2048, d_idx_qk, B, false, false, exact_path);
                     }
                 }
-                topk_arg = d_qsa_topk;
-            }
 
-            // Wave 5/24D: Universal GQA-8 FP16-TC QSA Attention (0-overhead 1-CTA-per-query Tree-QSA!)
-            int n_splits = (is_sm75 || is_verify || B == 1) ? 16 : 1;
-            if (kv_mode == 0) {
-                k_qsa_gqa8_f16tc_iq<0><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
-                    d_q_rot, d_k_cache[qi], d_v_cache[qi], nullptr, nullptr, topk_arg,
-                    d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, ts);
-            } else if (kv_mode == 1) {
-                if (is_sm75 && !is_verify && B >= 32 && ts == nullptr) {
-                    k_qsa_gqa8_f16tc_ls_iq<<<dim3(B, 2, n_splits), 128, 0, stream>>>(
-                        d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
+                {
+                k_qsa_qkv_rope_store_kv_iq<<<dim3(B, 25), 256, 0, stream>>>(
+                    d_q_raw, d_k_raw, d_v_raw, d_idx_qk,
+                    lw.attn_q_norm, lw.attn_k_norm, lw.attn_idx_qn, lw.attn_idx_kn,
+                    d_idx_tail[qi], d_q_rot, d_q_gate, d_idx_q_s8, d_idx_q_sc,
+                    d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi],
+                    d_idx_k_grp[qi], d_idx_k_sc[qi],
+                    is_verify ? d_idx_raw_save[qi] : nullptr,
+                    pos_ptr, pos_imm, kv_mode, ts,
+                    ts ? d_idx_spec_k_s8 : nullptr, ts ? d_idx_spec_k_sc : nullptr);
+                if (!is_verify) {
+                    k_qsa_idx_tail_commit<<<1, 128, 0, stream>>>(
+                        d_idx_tail[qi], d_idx_qk, 640, 512, pos_ptr, pos_imm, B);
+                }
+
+                // Native QSA Top-512 Groups Sparse Selection when use_sparse (else exact dense!)
+                const int* topk_arg = nullptr;
+                if (use_sparse) {
+                    if (B == 1) {
+                        k_qsa_idx_score_s8tc<1><<<256, 128, 0, stream>>>(
+                            d_idx_q_s8, d_idx_q_sc, d_idx_k_grp[qi], d_idx_k_sc[qi],
+                            d_qsa_scores, pos_ptr, pos_imm, max_groups, 1, nullptr);
+                        k_qsa_topk_512grp_iq<<<1, 512, 0, stream>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, max_groups, nullptr);
+                    } else if (B <= 8) {
+                        k_qsa_idx_score_s8tc<8><<<256, 128, 0, stream>>>(
+                            d_idx_q_s8, d_idx_q_sc, d_idx_k_grp[qi], d_idx_k_sc[qi],
+                            d_qsa_scores, pos_ptr, pos_imm, max_groups, B, ts);
+                        if (ts != nullptr) {
+                            k_qsa_idx_score_spec_tail_iq<<<dim3(B, 2), 128, 0, stream>>>(
+                                d_idx_q_s8, d_idx_q_sc, d_idx_spec_k_s8, d_idx_spec_k_sc,
+                                d_qsa_scores, pos_ptr, pos_imm, max_groups, ts);
+                        }
+                        k_qsa_topk_512grp_iq<<<B, 512, 0, stream>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, max_groups, ts);
+                    } else {
+                        // Wave 4.5: Batched 64-query concurrent QSA indexer (27ms -> ~3ms at B=1024!)
+                        for (int q0 = 0; q0 < B; q0 += idx_batch) {
+                            int qb = std::min(idx_batch, B - q0);
+                            int n_q8 = (qb + 7) / 8;
+                            int n_sp = (n_q8 >= 4) ? 64 : 128;
+                            k_qsa_idx_score_s8tc_batched<<<dim3(n_sp, n_q8), 128, 0, stream>>>(
+                                d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
+                                d_idx_k_grp[qi], d_idx_k_sc[qi], d_qsa_scores,
+                                pos_ptr, pos_imm + q0, max_groups, qb);
+                            k_qsa_topk_512grp_iq<<<qb, 512, 0, stream>>>(
+                                d_qsa_scores, d_qsa_topk + (size_t)q0 * 512, pos_ptr, pos_imm + q0, max_groups, nullptr);
+                        }
+                    }
+                    topk_arg = d_qsa_topk;
+                }
+
+                // Wave 5/24D: Universal GQA-8 FP16-TC QSA Attention (0-overhead 1-CTA-per-query Tree-QSA!)
+                int n_splits = (is_sm75 || is_verify || B == 1) ? 16 : 1;
+                if (kv_mode == 0) {
+                    k_qsa_gqa8_f16tc_iq<0><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
+                        d_q_rot, d_k_cache[qi], d_v_cache[qi], nullptr, nullptr, topk_arg,
                         d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, ts);
+                } else if (kv_mode == 1) {
+                    if (is_sm75 && !is_verify && B >= 32 && ts == nullptr) {
+                        k_qsa_gqa8_f16tc_ls_iq<<<dim3(B, 2, n_splits), 128, 0, stream>>>(
+                            d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
+                            d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, ts);
+                    } else {
+                        k_qsa_gqa8_f16tc_iq<1><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
+                            d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
+                            d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, ts);
+                    }
                 } else {
-                    k_qsa_gqa8_f16tc_iq<1><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
+                    k_qsa_gqa8_f16tc_iq<2><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
                         d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
                         d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, ts);
                 }
-            } else {
-                k_qsa_gqa8_f16tc_iq<2><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
-                    d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
-                    d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, ts);
-            }
-            k_qsa_splitkv_stage2_gate_q8<<<dim3(B, 16), 256, 0, stream>>>(
-                d_part_O, d_part_m, d_part_l, d_q_gate, d_attn_out, need_dense_q8 ? d_q8_4096 : nullptr, n_splits);
-                used_sk2_out = launch_out_sk2(lw.attn_o);
-                if (!used_sk2_out) {
-                    matmul_iq(lw.attn_o, d_attn_out, need_dense_q8 ? d_q8_4096 : nullptr, d_block_out, B, false, false, exact_path);
+                k_qsa_splitkv_stage2_gate_q8<<<dim3(B, 16), 256, 0, stream>>>(
+                    d_part_O, d_part_m, d_part_l, d_q_gate, d_attn_out, need_dense_q8 ? d_q8_4096 : nullptr, n_splits);
+                }
+                {
+                    used_sk2_out = launch_out_sk2(lw.attn_o);
+                    if (!used_sk2_out) {
+                        matmul_iq(lw.attn_o, d_attn_out, need_dense_q8 ? d_q8_4096 : nullptr, d_block_out, B, false, false, exact_path);
+                    }
                 }
             }
 
             // Attn HC Combine (fused Split-K=2 sum!) + Next FFN HC Norm + Inline Q8_1
-            k_hc_combine_cvec_norm_q8<<<dim3(B, 4), 256, 0, stream>>>(
-                d_hyper, d_block_out, nullptr, nullptr, nullptr, d_inj_w,
-                nullptr, 0.0f, lw.mhc_norm, d_normed, need_dense_q8 ? d_q8_8192 : nullptr,
-                used_sk2_out ? d_sk2_part : nullptr, used_sk2_out ? B : 0);
+            {
+                k_hc_combine_cvec_norm_q8<<<dim3(B, 4), 256, 0, stream>>>(
+                    d_hyper, d_block_out, nullptr, nullptr, nullptr, d_inj_w,
+                    nullptr, 0.0f, lw.mhc_norm, d_normed, need_dense_q8 ? d_q8_8192 : nullptr,
+                    used_sk2_out ? d_sk2_part : nullptr, used_sk2_out ? B : 0);
+            }
 
             // FFN Hyper-Connection Input Mix (always emit d_q8_2048 for MoE_GU!)
-            run_hc_down_inj(lw.mhc_down_inj);
-            run_hc_up_mix(lw.mhc_up, d_q8_2048);
+            {
+                run_hc_down_inj(lw.mhc_down_inj);
+                run_hc_up_mix(lw.mhc_up, d_q8_2048);
+            }
 
             // Wave 7: Overlap Shared Expert on stream_aux concurrently behind Router + topk8 + group + MoE!
             bool par_shared = (exact_path && (B <= 8 || lw.moe_sh_d.is_s8tc));
@@ -3178,26 +3200,28 @@ struct Qwen4IQEngine {
                 CUDA_CHECK(cudaEventRecord(ev_fork, stream));
                 CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
             }
-            k_sh_gate_dot_f32<<<B, 256, 0, sh_st>>>(lw.moe_sh_gate, d_mixed, d_sh_gate_f32);
-            if (exact_path && lw.moe_sh_g.is_s8tc && lw.moe_sh_u.is_s8tc
-                && lw.moe_sh_g.gtype == lw.moe_sh_u.gtype && lw.moe_sh_g.N == lw.moe_sh_u.N && lw.moe_sh_g.K == lw.moe_sh_u.K) {
-                int dual_g = 2 * ((lw.moe_sh_g.N + 15) >> 4); // 64 blocks = 78% SM in 1 launch!
-                auto launch_sh_dual = [&](auto bt_tag) {
-                    constexpr int BT = decltype(bt_tag)::value;
-                    int gy = (B + BT * 8 - 1) / (BT * 8);
-                    #define CALL_SH_DUAL(GT) k_s8tc_packed_dual_16r_sk4<GT, BT><<<dim3(dual_g, gy), 128, 0, sh_st>>>(lw.moe_sh_g.ptr, lw.moe_sh_u.ptr, d_q8_2048, d_sh_g, d_sh_u, lw.moe_sh_g.N, lw.moe_sh_g.K, B)
-                    DISPATCH_S8TC_TYPE(lw.moe_sh_g.gtype, CALL_SH_DUAL);
-                    #undef CALL_SH_DUAL
-                };
-                if      (B <= 8)  launch_sh_dual(std::integral_constant<int, 1>{});
-                else if (B <= 16) launch_sh_dual(std::integral_constant<int, 2>{});
-                else              launch_sh_dual(std::integral_constant<int, 4>{});
-            } else {
-                matmul_iq(lw.moe_sh_g, d_mixed, d_q8_2048, d_sh_g, B, false, false, exact_path, sh_st);
-                matmul_iq(lw.moe_sh_u, d_mixed, d_q8_2048, d_sh_u, B, false, false, exact_path, sh_st);
+            {
+                k_sh_gate_dot_f32<<<B, 256, 0, sh_st>>>(lw.moe_sh_gate, d_mixed, d_sh_gate_f32);
+                if (exact_path && lw.moe_sh_g.is_s8tc && lw.moe_sh_u.is_s8tc
+                    && lw.moe_sh_g.gtype == lw.moe_sh_u.gtype && lw.moe_sh_g.N == lw.moe_sh_u.N && lw.moe_sh_g.K == lw.moe_sh_u.K) {
+                    int dual_g = 2 * ((lw.moe_sh_g.N + 15) >> 4); // 64 blocks = 78% SM in 1 launch!
+                    auto launch_sh_dual = [&](auto bt_tag) {
+                        constexpr int BT = decltype(bt_tag)::value;
+                        int gy = (B + BT * 8 - 1) / (BT * 8);
+                        #define CALL_SH_DUAL(GT) k_s8tc_packed_dual_16r_sk4<GT, BT><<<dim3(dual_g, gy), 128, 0, sh_st>>>(lw.moe_sh_g.ptr, lw.moe_sh_u.ptr, d_q8_2048, d_sh_g, d_sh_u, lw.moe_sh_g.N, lw.moe_sh_g.K, B)
+                        DISPATCH_S8TC_TYPE(lw.moe_sh_g.gtype, CALL_SH_DUAL);
+                        #undef CALL_SH_DUAL
+                    };
+                    if      (B <= 8)  launch_sh_dual(std::integral_constant<int, 1>{});
+                    else if (B <= 16) launch_sh_dual(std::integral_constant<int, 2>{});
+                    else              launch_sh_dual(std::integral_constant<int, 4>{});
+                } else {
+                    matmul_iq(lw.moe_sh_g, d_mixed, d_q8_2048, d_sh_g, B, false, false, exact_path, sh_st);
+                    matmul_iq(lw.moe_sh_u, d_mixed, d_q8_2048, d_sh_u, B, false, false, exact_path, sh_st);
+                }
+                k_swiglu_512_to_q8<<<dim3(B, 16), 32, 0, sh_st>>>(d_sh_g, d_sh_u, d_sh_act, need_dense_q8 ? d_q8_512 : nullptr);
+                matmul_iq(lw.moe_sh_d, d_sh_act, need_dense_q8 ? d_q8_512 : nullptr, d_sh_out, B, false, false, exact_path, sh_st);
             }
-            k_swiglu_512_to_q8<<<dim3(B, 16), 32, 0, sh_st>>>(d_sh_g, d_sh_u, d_sh_act, need_dense_q8 ? d_q8_512 : nullptr);
-            matmul_iq(lw.moe_sh_d, d_sh_act, need_dense_q8 ? d_q8_512 : nullptr, d_sh_out, B, false, false, exact_path, sh_st);
             if (par_shared) {
                 CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
             }
@@ -3210,38 +3234,40 @@ struct Qwen4IQEngine {
             use_hyb_dn   = use_stile_dn || gtype_supports_moe_s8tc(lw.dn_type);
             use_hybrid_dec = (hybrid_offload && exact_path && B <= 8 && d_exp_hist == nullptr && use_hyb_gu && use_hyb_dn);
             use_fused_rg   = (exact_path && B <= 8 && d_exp_hist == nullptr && (use_stile_gu || use_stile_dn));
-            if (use_hybrid_dec) {
-                size_t bsz_a = align256(lw.blob_bytes);
-                k_router_topk8_group_hybrid_iq<<<1, 256, 0, stream>>>(
-                    d_router_logits, B, l, d_exp_in_vram + l * NUM_EXPERTS, d_q8_2048,
-                    d_topk_w, d_exp_off, d_act_exp, d_n_act, d_sorted_tok, d_sorted_slot,
-                    d_step_exp_hits + l * NUM_EXPERTS, d_doorbell_seq, d_doorbell_exp_seq, d_doorbell,
-                    lw.d_exp_ptrs, d_dec_exp_ptrs, d_gpu_cold_ids, d_pf_stage[0], bsz_a, PF_STAGE_CAP, uva_cold_min, gpu_cold_pct);
-                // Wave 12.5: 16 persistent blocks on stream_copy (saturates 25 GB/s PCIe with ZERO SM starvation of HOT MoE!)
-                CUDA_CHECK(cudaEventRecord(ev_stage_fork, stream));
-                CUDA_CHECK(cudaStreamWaitEvent(stream_copy, ev_stage_fork, 0));
-                k_stage_uva_cold_iq<<<16, 256, 0, stream_copy>>>(
-                    lw.d_exp_ptrs, d_gpu_cold_ids, d_doorbell_exp_seq, d_pf_stage[0], lw.blob_bytes, bsz_a);
-                CUDA_CHECK(cudaEventRecord(ev_stage_join, stream_copy));
-            } else if (use_fused_rg) {
-                unsigned int* rh = (is_verify && router_hist_enabled) ? d_router_hist : nullptr;
-                k_router_topk8_group_b8_iq<<<1, 256, 0, stream>>>(
-                    d_router_logits, B, d_topk_w, d_exp_off, d_act_exp, d_n_act, d_sorted_tok, d_sorted_slot, rh);
-            } else {
-                k_router_topk8_1bar_iq<<<(B + 7) / 8, 256, 0, stream>>>(d_router_logits, d_topk_ids, d_topk_w, B);
-                if (d_exp_hist != nullptr && !is_verify) {
-                    launch_acc_exp_hist(l, B);
+            {
+                if (use_hybrid_dec) {
+                    size_t bsz_a = align256(lw.blob_bytes);
+                    k_router_topk8_group_hybrid_iq<<<1, 256, 0, stream>>>(
+                        d_router_logits, B, l, d_exp_in_vram + l * NUM_EXPERTS, d_q8_2048,
+                        d_topk_w, d_exp_off, d_act_exp, d_n_act, d_sorted_tok, d_sorted_slot,
+                        d_step_exp_hits + l * NUM_EXPERTS, d_doorbell_seq, d_doorbell_exp_seq, d_doorbell,
+                        lw.d_exp_ptrs, d_dec_exp_ptrs, d_gpu_cold_ids, d_pf_stage[0], bsz_a, PF_STAGE_CAP, uva_cold_min, gpu_cold_pct);
+                    // Wave 12.5: 16 persistent blocks on stream_copy (saturates 25 GB/s PCIe with ZERO SM starvation of HOT MoE!)
+                    CUDA_CHECK(cudaEventRecord(ev_stage_fork, stream));
+                    CUDA_CHECK(cudaStreamWaitEvent(stream_copy, ev_stage_fork, 0));
+                    k_stage_uva_cold_iq<<<16, 256, 0, stream_copy>>>(
+                        lw.d_exp_ptrs, d_gpu_cold_ids, d_doorbell_exp_seq, d_pf_stage[0], lw.blob_bytes, bsz_a);
+                    CUDA_CHECK(cudaEventRecord(ev_stage_join, stream_copy));
+                } else if (use_fused_rg) {
+                    unsigned int* rh = (is_verify && router_hist_enabled) ? d_router_hist : nullptr;
+                    k_router_topk8_group_b8_iq<<<1, 256, 0, stream>>>(
+                        d_router_logits, B, d_topk_w, d_exp_off, d_act_exp, d_n_act, d_sorted_tok, d_sorted_slot, rh);
+                } else {
+                    k_router_topk8_1bar_iq<<<(B + 7) / 8, 256, 0, stream>>>(d_router_logits, d_topk_ids, d_topk_w, B);
+                    if (d_exp_hist != nullptr && !is_verify) {
+                        launch_acc_exp_hist(l, B);
+                    }
                 }
-            }
-            // Grouping launched here (was at the head of the MoE section);
-            // the exact B==1 non-stile T1 branch below never grouped.
-            bool t1_branch = (exact_path && B == 1 && !use_stile_gu && !use_stile_dn && !use_hybrid_dec);
-            if (!t1_branch && !use_fused_rg && !use_hybrid_dec) {
-                bool use_wl = (!exact_path);
-                k_moe_group_tokens_wl<<<1, 256, 0, stream>>>(
-                    d_topk_ids, B, d_exp_cnt, d_exp_off, d_act_exp, d_n_act, d_sorted_tok, d_sorted_slot,
-                    use_wl ? d_tile_exp : nullptr, use_wl ? d_tile_start : nullptr,
-                    use_wl ? d_tile_cnt : nullptr, use_wl ? d_n_tiles : nullptr);
+                // Grouping launched here (was at the head of the MoE section);
+                // the exact B==1 non-stile T1 branch below never grouped.
+                bool t1_branch = (exact_path && B == 1 && !use_stile_gu && !use_stile_dn && !use_hybrid_dec);
+                if (!t1_branch && !use_fused_rg && !use_hybrid_dec) {
+                    bool use_wl = (!exact_path);
+                    k_moe_group_tokens_wl<<<1, 256, 0, stream>>>(
+                        d_topk_ids, B, d_exp_cnt, d_exp_off, d_act_exp, d_n_act, d_sorted_tok, d_sorted_slot,
+                        use_wl ? d_tile_exp : nullptr, use_wl ? d_tile_start : nullptr,
+                        use_wl ? d_tile_cnt : nullptr, use_wl ? d_n_tiles : nullptr);
+                }
             }
             l_par_shared = par_shared;
             };
@@ -3280,34 +3306,38 @@ struct Qwen4IQEngine {
                 if (exact_path) {
                     // 1. Run HOT VRAM experts IMMEDIATELY on `stream` (100% pure HBM, overlapped with cold PCIe staging + CPU!)
                     const uint8_t* const* hot_ptrs = lw.d_exp_ptrs;
-                    if (use_stile_gu) {
-                        if (sm75_gu_geom) {
-                            // sm75 all-resident IQ4_XS verify B=2..8 GU geometry:
-                            // grids scale with physical SM count (num_sms*k), never hardcoded card constants.
-                            if (sm75_gu_mode == 0) {
-                                k_moe_gu_silu_s8tc_stile<GGML_TYPE_IQ4_XS, 32><<<num_sms * 4, 256, 0, stream>>>(hot_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.up_off);
+                    {
+                        if (use_stile_gu) {
+                            if (sm75_gu_geom) {
+                                // sm75 all-resident IQ4_XS verify B=2..8 GU geometry:
+                                // grids scale with physical SM count (num_sms*k), never hardcoded card constants.
+                                if (sm75_gu_mode == 0) {
+                                    k_moe_gu_silu_s8tc_stile<GGML_TYPE_IQ4_XS, 32><<<num_sms * 4, 256, 0, stream>>>(hot_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.up_off);
+                                } else {
+                                    int gg = (sm75_gu_mode == 1) ? (num_sms * 2) : (sm75_gu_mode == 2) ? (num_sms * 3) : (16 * 8 * B);
+                                    k_moe_gu_silu_s8tc_stile<GGML_TYPE_IQ4_XS, 36><<<gg, 256, 0, stream>>>(hot_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.up_off);
+                                }
                             } else {
-                                int gg = (sm75_gu_mode == 1) ? (num_sms * 2) : (sm75_gu_mode == 2) ? (num_sms * 3) : (16 * 8 * B);
-                                k_moe_gu_silu_s8tc_stile<GGML_TYPE_IQ4_XS, 36><<<gg, 256, 0, stream>>>(hot_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.up_off);
+                                #define CALL_MOE_GU_ST(GT) k_moe_gu_silu_s8tc_stile<GT><<<gu_grid, 256, 0, stream>>>(hot_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.up_off)
+                                DISPATCH_MOE_STILE_TYPE(lw.gu_type, CALL_MOE_GU_ST);
+                                #undef CALL_MOE_GU_ST
                             }
                         } else {
-                            #define CALL_MOE_GU_ST(GT) k_moe_gu_silu_s8tc_stile<GT><<<gu_grid, 256, 0, stream>>>(hot_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.up_off)
-                            DISPATCH_MOE_STILE_TYPE(lw.gu_type, CALL_MOE_GU_ST);
-                            #undef CALL_MOE_GU_ST
+                            #define CALL_MOE_GU_PF8(GT) k_moe_gu_silu_q8_pf<GT><<<dim3(max_exp_grid, 16), 256, 0, stream>>>(hot_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
+                            DISPATCH_GGML_TYPE(lw.gu_type, CALL_MOE_GU_PF8);
+                            #undef CALL_MOE_GU_PF8
                         }
-                    } else {
-                        #define CALL_MOE_GU_PF8(GT) k_moe_gu_silu_q8_pf<GT><<<dim3(max_exp_grid, 16), 256, 0, stream>>>(hot_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
-                        DISPATCH_GGML_TYPE(lw.gu_type, CALL_MOE_GU_PF8);
-                        #undef CALL_MOE_GU_PF8
                     }
-                    if (use_stile_dn) {
-                        #define CALL_MOE_DN_ST(GT) k_moe_down_s8tc_stile<GT><<<dn_grid, 128, 0, stream>>>(hot_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_off)
-                        DISPATCH_MOE_STILE_TYPE(lw.dn_type, CALL_MOE_DN_ST);
-                        #undef CALL_MOE_DN_ST
-                    } else {
-                        #define CALL_MOE_DN_GRP(GT) k_moe_down_grouped<GT><<<dim3(max_exp_grid, 256), 128, 0, stream>>>(hot_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off)
-                        DISPATCH_GGML_TYPE(lw.dn_type, CALL_MOE_DN_GRP);
-                        #undef CALL_MOE_DN_GRP
+                    {
+                        if (use_stile_dn) {
+                            #define CALL_MOE_DN_ST(GT) k_moe_down_s8tc_stile<GT><<<dn_grid, 128, 0, stream>>>(hot_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_off)
+                            DISPATCH_MOE_STILE_TYPE(lw.dn_type, CALL_MOE_DN_ST);
+                            #undef CALL_MOE_DN_ST
+                        } else {
+                            #define CALL_MOE_DN_GRP(GT) k_moe_down_grouped<GT><<<dim3(max_exp_grid, 256), 128, 0, stream>>>(hot_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off)
+                            DISPATCH_GGML_TYPE(lw.dn_type, CALL_MOE_DN_GRP);
+                            #undef CALL_MOE_DN_GRP
+                        }
                     }
                     if (use_hybrid_dec) {
                         // 2. Join overlapped PCIe staging on stream_copy -> compute STAGED cold experts from pure HBM!
@@ -3537,18 +3567,20 @@ struct Qwen4IQEngine {
                     // Shared-expert outputs are written directly to this
                     // slice's arena range on stream_aux; no join/copy here.
                 }
-                k_moe_merge_split_lists<<<1, 256, 0, stream>>>(
-                    d_mg_slice_off, d_mg_slice_tok, d_mg_slice_slot, n_slices,
-                    slice_off_h[0], slice_off_h[1], slice_off_h[2], slice_off_h[3],
-                    slice_off_h[4], slice_off_h[5], slice_off_h[6], slice_off_h[7],
-                    slice_off_h[8], slice_off_h[9], slice_off_h[10], slice_off_h[11],
-                    slice_off_h[12], slice_off_h[13], slice_off_h[14], slice_off_h[15],
-                    pf_gu_thresh, pf_dn_thresh,
-                    d_mg_win_off, d_mg_win_tok, d_mg_win_slot,
-                    d_mg_plain_act_gu, d_mg_n_plain_gu,
-                    d_mg_tile_exp_g, d_mg_tile_start_g, d_mg_tile_cnt_g, d_mg_n_tiles_g,
-                    d_mg_plain_act_dn, d_mg_n_plain_dn,
-                    d_mg_tile_exp_d, d_mg_tile_start_d, d_mg_tile_cnt_d, d_mg_n_tiles_d);
+                {
+                    k_moe_merge_split_lists<<<1, 256, 0, stream>>>(
+                        d_mg_slice_off, d_mg_slice_tok, d_mg_slice_slot, n_slices,
+                        slice_off_h[0], slice_off_h[1], slice_off_h[2], slice_off_h[3],
+                        slice_off_h[4], slice_off_h[5], slice_off_h[6], slice_off_h[7],
+                        slice_off_h[8], slice_off_h[9], slice_off_h[10], slice_off_h[11],
+                        slice_off_h[12], slice_off_h[13], slice_off_h[14], slice_off_h[15],
+                        pf_gu_thresh, pf_dn_thresh,
+                        d_mg_win_off, d_mg_win_tok, d_mg_win_slot,
+                        d_mg_plain_act_gu, d_mg_n_plain_gu,
+                        d_mg_tile_exp_g, d_mg_tile_start_g, d_mg_tile_cnt_g, d_mg_n_tiles_g,
+                        d_mg_plain_act_dn, d_mg_n_plain_dn,
+                        d_mg_tile_exp_d, d_mg_tile_start_d, d_mg_tile_cnt_d, d_mg_n_tiles_d);
+                }
                 {
                     const int mg_gu_grid = num_sms * 4;
                     const int mg_dn_grid = num_sms * 8;
@@ -3556,18 +3588,22 @@ struct Qwen4IQEngine {
                     // cap the grid there instead of always launching 384 blocks.
                     const int win_rows = slice_off_h[n_slices - 1] + slice_rows_h[n_slices - 1];
                     const int mg_pf_grid = std::min(384, 256 + win_rows * TOP_K / 64);
-                    #define CALL_MG_GU_PLAIN(GT) k_moe_gu_silu_s8tc_stile<GT><<<mg_gu_grid, 256, 0, stream>>>(lw.d_exp_ptrs, d_mg_plain_act_gu, d_mg_n_plain_gu, d_mg_win_off, d_mg_win_tok, d_mg_q8, d_mg_inter, lw.up_off)
-                    DISPATCH_MOE_STILE_TYPE(lw.gu_type, CALL_MG_GU_PLAIN);
-                    #undef CALL_MG_GU_PLAIN
-                    #define CALL_MG_GU_PF(GT) k_moe_gu_silu_s8tc_pf_stile<GT><<<dim3(mg_pf_grid, 16), 256, 0, stream>>>(lw.d_exp_ptrs, d_mg_tile_exp_g, d_mg_tile_start_g, d_mg_tile_cnt_g, d_mg_n_tiles_g, d_mg_win_tok, d_mg_q8, d_mg_inter, lw.up_off)
-                    DISPATCH_MOE_STILE_TYPE(lw.gu_type, CALL_MG_GU_PF);
-                    #undef CALL_MG_GU_PF
-                    #define CALL_MG_DN_PLAIN(GT) k_moe_down_s8tc_stile<GT><<<mg_dn_grid, 128, 0, stream>>>(lw.d_exp_ptrs, d_mg_plain_act_dn, d_mg_n_plain_dn, d_mg_win_off, d_mg_win_tok, d_mg_win_slot, d_mg_topkw, d_mg_inter, d_mg_part8, lw.dn_off)
-                    DISPATCH_MOE_STILE_TYPE(lw.dn_type, CALL_MG_DN_PLAIN);
-                    #undef CALL_MG_DN_PLAIN
-                    #define CALL_MG_DN_PF(GT) k_moe_down_s8tc_pf_stile<GT><<<dim3(mg_pf_grid, 64), 256, 0, stream>>>(lw.d_exp_ptrs, d_mg_tile_exp_d, d_mg_tile_start_d, d_mg_tile_cnt_d, d_mg_n_tiles_d, d_mg_win_tok, d_mg_win_slot, d_mg_topkw, d_mg_inter, d_mg_part8, lw.dn_off)
-                    DISPATCH_MOE_STILE_TYPE(lw.dn_type, CALL_MG_DN_PF);
-                    #undef CALL_MG_DN_PF
+                    {
+                        #define CALL_MG_GU_PLAIN(GT) k_moe_gu_silu_s8tc_stile<GT><<<mg_gu_grid, 256, 0, stream>>>(lw.d_exp_ptrs, d_mg_plain_act_gu, d_mg_n_plain_gu, d_mg_win_off, d_mg_win_tok, d_mg_q8, d_mg_inter, lw.up_off)
+                        DISPATCH_MOE_STILE_TYPE(lw.gu_type, CALL_MG_GU_PLAIN);
+                        #undef CALL_MG_GU_PLAIN
+                        #define CALL_MG_GU_PF(GT) k_moe_gu_silu_s8tc_pf_stile<GT><<<dim3(mg_pf_grid, 16), 256, 0, stream>>>(lw.d_exp_ptrs, d_mg_tile_exp_g, d_mg_tile_start_g, d_mg_tile_cnt_g, d_mg_n_tiles_g, d_mg_win_tok, d_mg_q8, d_mg_inter, lw.up_off)
+                        DISPATCH_MOE_STILE_TYPE(lw.gu_type, CALL_MG_GU_PF);
+                        #undef CALL_MG_GU_PF
+                    }
+                    {
+                        #define CALL_MG_DN_PLAIN(GT) k_moe_down_s8tc_stile<GT><<<mg_dn_grid, 128, 0, stream>>>(lw.d_exp_ptrs, d_mg_plain_act_dn, d_mg_n_plain_dn, d_mg_win_off, d_mg_win_tok, d_mg_win_slot, d_mg_topkw, d_mg_inter, d_mg_part8, lw.dn_off)
+                        DISPATCH_MOE_STILE_TYPE(lw.dn_type, CALL_MG_DN_PLAIN);
+                        #undef CALL_MG_DN_PLAIN
+                        #define CALL_MG_DN_PF(GT) k_moe_down_s8tc_pf_stile<GT><<<dim3(mg_pf_grid, 64), 256, 0, stream>>>(lw.d_exp_ptrs, d_mg_tile_exp_d, d_mg_tile_start_d, d_mg_tile_cnt_d, d_mg_n_tiles_d, d_mg_win_tok, d_mg_win_slot, d_mg_topkw, d_mg_inter, d_mg_part8, lw.dn_off)
+                        DISPATCH_MOE_STILE_TYPE(lw.dn_type, CALL_MG_DN_PF);
+                        #undef CALL_MG_DN_PF
+                    }
                 }
                 if (l_par_shared) {
                     // stream_aux executed all slices' shared experts in order;
@@ -3592,7 +3628,9 @@ struct Qwen4IQEngine {
             const __nv_bfloat16* norm_src = merged
                 ? d_mg_normed + (size_t)(slice_off_h[n_slices - 1] + B - lm_B) * HC_DIM
                 : d_normed + (size_t)(B - lm_B) * HC_DIM;
-            launch_output_hc_and_lmhead(norm_src, lm_B);
+            {
+                launch_output_hc_and_lmhead(norm_src, lm_B);
+            }
         }
     }
 
@@ -3715,85 +3753,97 @@ struct Qwen4IQEngine {
     }
 
     void dflash2_draft_body(const int* ctx_len_ptr, int ctx_len_imm) {
-        k_df_embed_block_iq<<<dim3(8, 8), 256, 0, stream>>>(d_df_anchor, d_embed, d_df_x);
-        k_df_plain_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_x, df_layers[0].in_norm, d_df_xn, nullptr);
+        {
+            k_df_embed_block_iq<<<dim3(8, 8), 256, 0, stream>>>(d_df_anchor, d_embed, d_df_x);
+            k_df_plain_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_x, df_layers[0].in_norm, d_df_xn, nullptr);
+        }
 
         for (int l = 0; l < DF_NUM_LAYERS; ++l) {
             const auto& dl = df_layers[l];
-            GMat ac_m{reinterpret_cast<const uint8_t*>(dl.aconv_proj), GGML_TYPE_BF16, 512, 2048, 4096, 512*4096, false};
-            matmul_iq(ac_m, d_df_xn, nullptr, d_df_coeffs, 8, false);
-            k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_xn, d_df_coeffs, dl.aconv_base, d_df_c1, d_df_q8_2048, 0);
+            {
+                GMat ac_m{reinterpret_cast<const uint8_t*>(dl.aconv_proj), GGML_TYPE_BF16, 512, 2048, 4096, 512*4096, false};
+                matmul_iq(ac_m, d_df_xn, nullptr, d_df_coeffs, 8, false);
+                k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_xn, d_df_coeffs, dl.aconv_base, d_df_c1, d_df_q8_2048, 0);
+            }
 
-            matmul_iq(dl.qkv, d_df_c1, d_df_q8_2048, d_df_qkv, 8, false, true);
-            // Wave 5: Shared-KV Batched B=8 x GQA-8 FP16-TC Split-KV DFlash2 Attention (1.74ms -> ~0.10ms at 18K!)
-            k_df_attn_qkv_prep_iq<<<dim3(8, 18), 128, 0, stream>>>(
-                d_df_qkv, dl.q_norm, dl.k_norm, d_df_q_rot, d_df_k_draft, ctx_len_ptr, ctx_len_imm);
-            k_df_attn_gqa8_b8_f16tc_iq<<<dim3(2, DF_ATTN_SPLITS), 256, 0, stream>>>(
-                d_df_q_rot, d_df_k_draft, d_df_qkv, d_df_k_cache[l], d_df_v_cache[l],
-                d_part_O, d_df_part_m, d_df_part_l, ctx_len_ptr, ctx_len_imm);
-            k_df_attn_splitkv_reduce_iq<<<dim3(8, 16), 128, 0, stream>>>(
-                d_part_O, d_df_part_m, d_df_part_l, d_df_attn);
-            k_quantize_bf16_to_q8_1<<<dim3(8, 2048 / 128), 128, 0, stream>>>(d_df_attn, d_df_q8_2048, 2048);
-            matmul_iq(dl.o, d_df_attn, d_df_q8_2048, d_df_o, 8, false, true);
+            {
+                matmul_iq(dl.qkv, d_df_c1, d_df_q8_2048, d_df_qkv, 8, false, true);
+                // Wave 5: Shared-KV Batched B=8 x GQA-8 FP16-TC Split-KV DFlash2 Attention (1.74ms -> ~0.10ms at 18K!)
+                k_df_attn_qkv_prep_iq<<<dim3(8, 18), 128, 0, stream>>>(
+                    d_df_qkv, dl.q_norm, dl.k_norm, d_df_q_rot, d_df_k_draft, ctx_len_ptr, ctx_len_imm);
+                k_df_attn_gqa8_b8_f16tc_iq<<<dim3(2, DF_ATTN_SPLITS), 256, 0, stream>>>(
+                    d_df_q_rot, d_df_k_draft, d_df_qkv, d_df_k_cache[l], d_df_v_cache[l],
+                    d_part_O, d_df_part_m, d_df_part_l, ctx_len_ptr, ctx_len_imm);
+                k_df_attn_splitkv_reduce_iq<<<dim3(8, 16), 128, 0, stream>>>(
+                    d_part_O, d_df_part_m, d_df_part_l, d_df_attn);
+                k_quantize_bf16_to_q8_1<<<dim3(8, 2048 / 128), 128, 0, stream>>>(d_df_attn, d_df_q8_2048, 2048);
+                matmul_iq(dl.o, d_df_attn, d_df_q8_2048, d_df_o, 8, false, true);
+            }
 
-            k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_o, d_df_coeffs, dl.aconv_base, d_df_c1, nullptr, 1);
-            k_df_add_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_c1, d_df_x, dl.post_norm, d_df_xn, nullptr);
+            {
+                k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_o, d_df_coeffs, dl.aconv_base, d_df_c1, nullptr, 1);
+                k_df_add_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_c1, d_df_x, dl.post_norm, d_df_xn, nullptr);
 
-            GMat mc_m{reinterpret_cast<const uint8_t*>(dl.mconv_proj), GGML_TYPE_BF16, 512, 2048, 4096, 512*4096, false};
-            matmul_iq(mc_m, d_df_xn, nullptr, d_df_coeffs, 8, false);
-            k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_xn, d_df_coeffs, dl.mconv_base, d_df_c1, d_df_q8_2048, 0);
-            matmul_iq(dl.gu, d_df_c1, d_df_q8_2048, d_df_gu, 8, false, true);
-            k_df_swiglu_6144_q8<<<dim3(8, 192), 32, 0, stream>>>(d_df_gu, d_df_q8_6144);
-            matmul_iq(dl.dn, nullptr, d_df_q8_6144, d_df_dn, 8, false, true);
+                GMat mc_m{reinterpret_cast<const uint8_t*>(dl.mconv_proj), GGML_TYPE_BF16, 512, 2048, 4096, 512*4096, false};
+                matmul_iq(mc_m, d_df_xn, nullptr, d_df_coeffs, 8, false);
+                k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_xn, d_df_coeffs, dl.mconv_base, d_df_c1, d_df_q8_2048, 0);
+                matmul_iq(dl.gu, d_df_c1, d_df_q8_2048, d_df_gu, 8, false, true);
+                k_df_swiglu_6144_q8<<<dim3(8, 192), 32, 0, stream>>>(d_df_gu, d_df_q8_6144);
+                matmul_iq(dl.dn, nullptr, d_df_q8_6144, d_df_dn, 8, false, true);
 
-            k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_dn, d_df_coeffs, dl.mconv_base, d_df_c1, nullptr, 1);
-            const __nv_bfloat16* next_n = (l + 1 < DF_NUM_LAYERS) ? df_layers[l + 1].in_norm : df_norm;
-            k_df_add_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_c1, d_df_x, next_n, d_df_xn, (l + 1 == DF_NUM_LAYERS) ? d_df_q8_2048 : nullptr);
-        }
-
-        // Wave 4/8: 8-Warp High-Occupancy Coalesced INT8-TC DFlash2 Top-16 LM-Head (~0.16 ms @ 98K vocab!)
-        if (d_df_lm_q4 != nullptr) {
-            k_df_lmhead_topk16_stage1_packed<GGML_TYPE_Q4_0><<<DF_TOPK_BLOCKS_IQ, 256, 0, stream>>>(
-                d_df_lm_q4, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, df_vocab_limit, df_lm_q4_compact,
-                is_sm75 ? d_df_extra_tiles : nullptr, is_sm75 ? d_df_num_extra : nullptr);
-        } else if (w_lm_head.is_s8tc) {
-            #define CALL_DFLM_P(GT) k_df_lmhead_topk16_stage1_packed<GT><<<DF_TOPK_BLOCKS_IQ, 256, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, df_vocab_limit, false)
-            DISPATCH_S8TC_TYPE(w_lm_head.gtype, CALL_DFLM_P);
-            #undef CALL_DFLM_P
-        } else {
-            switch (w_lm_head.gtype) {
-                case GGML_TYPE_Q4_0:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q4_0>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
-                case GGML_TYPE_Q6_K:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q6_K>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
-                case GGML_TYPE_Q8_0:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q8_0>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
-                case GGML_TYPE_Q4_K:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q4_K>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
-                case GGML_TYPE_Q5_K:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q5_K>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
-                case GGML_TYPE_IQ4_XS: k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_IQ4_XS><<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
-                default: fprintf(stderr, "Unsupported lm_head gtype %u\n", w_lm_head.gtype); std::exit(1);
+                k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_dn, d_df_coeffs, dl.mconv_base, d_df_c1, nullptr, 1);
+                const __nv_bfloat16* next_n = (l + 1 < DF_NUM_LAYERS) ? df_layers[l + 1].in_norm : df_norm;
+                k_df_add_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_c1, d_df_x, next_n, d_df_xn, (l + 1 == DF_NUM_LAYERS) ? d_df_q8_2048 : nullptr);
             }
         }
-        k_df_lmhead_topk16_stage2_iq<<<7, 256, 0, stream>>>(d_df_part_v, d_df_part_i, d_df_top16_v, d_df_top16_i);
 
-        GMat hp_m{reinterpret_cast<const uint8_t*>(df_sel_hproj), GGML_TYPE_BF16, 256, 2048, 4096, 256*4096, false};
-        matmul_iq(hp_m, d_df_xn + HIDDEN_SIZE, nullptr, d_df_hproj, 7, false);
-        if (use_tree && df_conf_thresh <= 0.0f) {
-            float eff_sp = (tree_stop_p >= 0.0f) ? tree_stop_p : (hybrid_offload ? 0.22f : 0.0f);
-            k_df_selector_tree_iq<<<1, 512, 0, stream>>>(
-                d_df_anchor, d_df_top16_i, d_df_top16_v, d_df_hproj, d_df_pred_cb, d_df_succ_cb,
-                d_df_block, d_tree_spec, d_tree_temp, tree_decay, tree_max_width, d_suf_hint,
-                d_df_verify_len, eff_sp);
-            if (eff_sp > 0.0f) {
-                CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
+        {
+            // Wave 4/8: 8-Warp High-Occupancy Coalesced INT8-TC DFlash2 Top-16 LM-Head (~0.16 ms @ 98K vocab!)
+            if (d_df_lm_q4 != nullptr) {
+                k_df_lmhead_topk16_stage1_packed<GGML_TYPE_Q4_0><<<DF_TOPK_BLOCKS_IQ, 256, 0, stream>>>(
+                    d_df_lm_q4, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, df_vocab_limit, df_lm_q4_compact,
+                    is_sm75 ? d_df_extra_tiles : nullptr, is_sm75 ? d_df_num_extra : nullptr);
+            } else if (w_lm_head.is_s8tc) {
+                #define CALL_DFLM_P(GT) k_df_lmhead_topk16_stage1_packed<GT><<<DF_TOPK_BLOCKS_IQ, 256, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, df_vocab_limit, false)
+                DISPATCH_S8TC_TYPE(w_lm_head.gtype, CALL_DFLM_P);
+                #undef CALL_DFLM_P
+            } else {
+                switch (w_lm_head.gtype) {
+                    case GGML_TYPE_Q4_0:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q4_0>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
+                    case GGML_TYPE_Q6_K:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q6_K>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
+                    case GGML_TYPE_Q8_0:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q8_0>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
+                    case GGML_TYPE_Q4_K:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q4_K>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
+                    case GGML_TYPE_Q5_K:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q5_K>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
+                    case GGML_TYPE_IQ4_XS: k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_IQ4_XS><<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
+                    default: fprintf(stderr, "Unsupported lm_head gtype %u\n", w_lm_head.gtype); std::exit(1);
+                }
             }
-        } else {
-            float sel_conf = df_conf_thresh;
-            if (is_sm75 && (sm75_teach_mode || sm75_leaf_sel_now)) sel_conf = -2.0f;
-            else if (is_sm75 && sm75_conf_T_mode) sel_conf = -1.0f;
-            k_df_selector_greedy_iq<<<1, 512, 0, stream>>>(
-                d_df_anchor, d_df_top16_i, d_df_top16_v, d_df_hproj, d_df_pred_cb, d_df_succ_cb, d_df_block,
-                d_df_verify_len, sel_conf);
-            if (d_tree_spec != nullptr) k_set_linear_tree_spec_iq<<<1, 32, 0, stream>>>(d_tree_spec);
-            if (df_conf_thresh > 0.0f) {
-                CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
+            k_df_lmhead_topk16_stage2_iq<<<7, 256, 0, stream>>>(d_df_part_v, d_df_part_i, d_df_top16_v, d_df_top16_i);
+        }
+
+        {
+            GMat hp_m{reinterpret_cast<const uint8_t*>(df_sel_hproj), GGML_TYPE_BF16, 256, 2048, 4096, 256*4096, false};
+            matmul_iq(hp_m, d_df_xn + HIDDEN_SIZE, nullptr, d_df_hproj, 7, false);
+            if (use_tree && df_conf_thresh <= 0.0f) {
+                float eff_sp = (tree_stop_p >= 0.0f) ? tree_stop_p : (hybrid_offload ? 0.22f : 0.0f);
+                k_df_selector_tree_iq<<<1, 512, 0, stream>>>(
+                    d_df_anchor, d_df_top16_i, d_df_top16_v, d_df_hproj, d_df_pred_cb, d_df_succ_cb,
+                    d_df_block, d_tree_spec, d_tree_temp, tree_decay, tree_max_width, d_suf_hint,
+                    d_df_verify_len, eff_sp);
+                if (eff_sp > 0.0f) {
+                    CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
+                }
+            } else {
+                float sel_conf = df_conf_thresh;
+                if (is_sm75 && (sm75_teach_mode || sm75_leaf_sel_now)) sel_conf = -2.0f;
+                else if (is_sm75 && sm75_conf_T_mode) sel_conf = -1.0f;
+                k_df_selector_greedy_iq<<<1, 512, 0, stream>>>(
+                    d_df_anchor, d_df_top16_i, d_df_top16_v, d_df_hproj, d_df_pred_cb, d_df_succ_cb, d_df_block,
+                    d_df_verify_len, sel_conf);
+                if (d_tree_spec != nullptr) k_set_linear_tree_spec_iq<<<1, 32, 0, stream>>>(d_tree_spec);
+                if (df_conf_thresh > 0.0f) {
+                    CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
+                }
             }
         }
     }
@@ -4241,14 +4291,16 @@ struct Qwen4IQEngine {
         for (int64_t t : prompt_ids) add_df_extra(t);
         add_df_extra(anchor);
         flush_df_extra();
-        const char* dbg = std::getenv("Q4SM_SM75_DEBUG_EXTRA");
-        if (dbg && dbg[0] != '0' && dbg[0] != '\0' && df_extra_on) {
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            int dev_n = -1;
-            CUDA_CHECK(cudaMemcpy(&dev_n, d_df_num_extra, sizeof(int), cudaMemcpyDeviceToHost));
-            fprintf(stderr, "DEBUG_EXTRA n_host=%d n_device=%d extra_on=%d\n",
-                    (int)df_extra_tiles.size(), dev_n, (int)df_extra_on);
-            fflush(stderr);
+        {
+            const char* dbg = std::getenv("Q4SM_SM75_DEBUG_EXTRA");
+            if (dbg && dbg[0] != '0' && dbg[0] != '\0' && df_extra_on) {
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                int dev_n = -1;
+                CUDA_CHECK(cudaMemcpy(&dev_n, d_df_num_extra, sizeof(int), cudaMemcpyDeviceToHost));
+                fprintf(stderr, "DEBUG_EXTRA n_host=%d n_device=%d extra_on=%d\n",
+                        (int)df_extra_tiles.size(), dev_n, (int)df_extra_on);
+                fflush(stderr);
+            }
         }
 
         // Wave 4.5: 4-gram Multi-Slot Context Match + AIMD Adaptive Window (8 -> 16 -> 32 -> 64)!
@@ -4401,8 +4453,10 @@ struct Qwen4IQEngine {
                     if (sm75_verify_T > 0) T = sm75_verify_T;
                     else T = sm75_cur_T;
                     sm75_leaf_sel_now = leaf_bc;
-                    dflash2_draft_body(d_df_ctx_len, 0);
-                    CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
+                    {
+                        dflash2_draft_body(d_df_ctx_len, 0);
+                        CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
+                    }
                     sm75_leaf_sel_now = false;
                     if (leaf_bc) {
                         CUDA_CHECK(cudaMemcpyAsync(h_df_verify_len_pin, d_df_verify_len, 22 * sizeof(int),
@@ -4443,18 +4497,24 @@ struct Qwen4IQEngine {
                                                        cudaMemcpyHostToDevice, stream));
                             cudaGraphExec_t gt = (T == 4) ? graph_t4_tree_dense :
                                                  (T == 6) ? graph_t6_tree_dense : graph_t8_tree_dense;
-                            if (sm75_eager_verify || gt == nullptr)
-                                forward_target_body(T, true, false, d_pos, 0, true, true);
-                            else
-                                CUDA_CHECK(cudaGraphLaunch(gt, stream));
+                            {
+                                if (sm75_eager_verify || gt == nullptr)
+                                    forward_target_body(T, true, false, d_pos, 0, true, true);
+                                else
+                                    CUDA_CHECK(cudaGraphLaunch(gt, stream));
+                            }
                             leaf_tree_step = true;
                         } else if (can_linear_chosen) {
                             T = chosenT;
                             step_T = chosenT;
-                            T = verify_linear_sm75(T);
+                            {
+                                T = verify_linear_sm75(T);
+                            }
                         } else {
                             T = Tsel;
-                            T = verify_linear_sm75(T);
+                            {
+                                T = verify_linear_sm75(T);
+                            }
                         }
                         sm75_leaf_steps++;
                         sm75_conf_T_counts[step_T]++;
@@ -4464,7 +4524,9 @@ struct Qwen4IQEngine {
                         CUDA_CHECK(cudaStreamSynchronize(stream));
                         teach_chosen_T = h_df_verify_len_pin[0];
                         T = 2; // TEACH: force T=2 verify width
-                        T = verify_linear_sm75(T);
+                        {
+                            T = verify_linear_sm75(T);
+                        }
                         CUDA_CHECK(cudaMemcpyAsync(draft_blk, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                         T = 1; // TEACH: cap eligible/commit to one input row
                     } else if (sm75_conf_T_mode) {
@@ -4476,10 +4538,14 @@ struct Qwen4IQEngine {
                             T = Tsel;
                             sm75_conf_T_counts[Tsel]++;
                         }
-                        T = verify_linear_sm75(T);
+                        {
+                            T = verify_linear_sm75(T);
+                        }
                         CUDA_CHECK(cudaMemcpyAsync(draft_blk, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                     } else {
-                        T = verify_linear_sm75(T);
+                        {
+                            T = verify_linear_sm75(T);
+                        }
                         CUDA_CHECK(cudaMemcpyAsync(draft_blk, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                     }
                 } else if (df_conf_thresh > 0.0f) {

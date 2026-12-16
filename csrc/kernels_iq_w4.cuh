@@ -2596,9 +2596,11 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_ls_iq(
             }
             *reinterpret_cast<uint4*>(&sK[kt][c]) = *reinterpret_cast<const uint4*>(hv);
         }
-        int kv_r = tid >> 3, qh_l = tid & 7;
-        float tot = (sS_part[0][kv_r][qh_l] + sS_part[1][kv_r][qh_l]) + (sS_part[2][kv_r][qh_l] + sS_part[3][kv_r][qh_l]);
-        sS[kv_r][qh_l] = (s_pos[kv_r] >= 0) ? tot : -1e30f;
+        {
+            int kv_r = tid >> 3, qh_l = tid & 7;
+            float tot = (sS_part[0][kv_r][qh_l] + sS_part[1][kv_r][qh_l]) + (sS_part[2][kv_r][qh_l] + sS_part[3][kv_r][qh_l]);
+            sS[kv_r][qh_l] = (s_pos[kv_r] >= 0) ? tot : -1e30f;
+        }
         __syncthreads();
 
         if (tid < 8) {
