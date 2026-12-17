@@ -17,6 +17,7 @@
 #include <cassert>
 #include <cctype>
 #include <cstring>
+#include <cerrno>
 #include <cstdint>
 #include <cmath>
 #include <limits>
@@ -32,6 +33,7 @@
 #include <iostream>
 #include <sstream>
 #include <thread>
+#include <memory>
 #include <map>
 #ifdef _WIN32
 #define fseeko _fseeki64
@@ -72,6 +74,120 @@ static inline size_t align256(size_t x) { return (x + 255ULL) & ~255ULL; }
 static inline double now_sec() {
     using clk = std::chrono::steady_clock;
     return std::chrono::duration<double>(clk::now().time_since_epoch()).count();
+}
+
+// ============================================================================
+// PP2 prototype: device NUMA discovery and per-thread init/control binding.
+// ============================================================================
+#if defined(__linux__)
+static inline std::vector<int> pp2_parse_cpulist(const std::string& spec) {
+    std::vector<int> out;
+    std::stringstream ss(spec);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        if (item.empty()) continue;
+        const size_t dash = item.find('-');
+        try {
+            if (dash == std::string::npos) {
+                out.push_back(std::stoi(item));
+            } else {
+                const int a = std::stoi(item.substr(0, dash));
+                const int b = std::stoi(item.substr(dash + 1));
+                for (int c = a; c <= b; ++c) out.push_back(c);
+            }
+        } catch (...) {
+        }
+    }
+    return out;
+}
+#endif
+
+static inline int gpu_numa_node_for_device(int device) {
+#if defined(__linux__)
+    char bus[64] = {0};
+    if (cudaDeviceGetPCIBusId(bus, (int)sizeof(bus), device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -1;
+    }
+    auto read_node = [](const std::string& b) -> int {
+        std::ifstream in("/sys/bus/pci/devices/" + b + "/numa_node");
+        int node = -1;
+        if (in >> node) return node;
+        return -1;
+    };
+    std::string b(bus);
+    int node = read_node(b);
+    if (node < 0) {
+        const size_t pos = b.find(':');
+        if (pos != std::string::npos && pos > 0) {
+            char norm[16];
+            std::snprintf(norm, sizeof(norm), "%04x",
+                          (unsigned)std::strtoul(b.substr(0, pos).c_str(), nullptr, 16));
+            node = read_node(std::string(norm) + b.substr(pos));
+        }
+    }
+    return node;
+#else
+    (void)device;
+    return -1;
+#endif
+}
+
+static inline int pp2_bind_thread_to_numa_node(int node, const char* who) {
+#if defined(__linux__)
+    if (node < 0 || node > 63) {
+        std::fprintf(stderr, "ERROR: [PP2] %s: invalid NUMA node %d\n", who, node);
+        return -1;
+    }
+    std::ifstream in("/sys/devices/system/node/node" + std::to_string(node) + "/cpulist");
+    std::string spec;
+    if (!(in >> spec)) {
+        std::fprintf(stderr, "ERROR: [PP2] %s: cannot read cpus for NUMA node %d\n", who, node);
+        return -1;
+    }
+    const std::vector<int> cpus = pp2_parse_cpulist(spec);
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    const bool has_allowed = (sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
+    int chosen = -1;
+    for (int c : cpus) {
+        if (c >= 0 && c < CPU_SETSIZE && (!has_allowed || CPU_ISSET(c, &allowed))) {
+            chosen = c;
+            break;
+        }
+    }
+    if (chosen < 0) {
+        std::fprintf(stderr, "ERROR: [PP2] %s: no allowed CPU on NUMA node %d\n", who, node);
+        return -1;
+    }
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(chosen, &set);
+    if (sched_setaffinity(0, sizeof(set), &set) != 0) {
+        std::fprintf(stderr, "ERROR: [PP2] %s: sched_setaffinity(cpu=%d) failed: %s\n",
+                     who, chosen, std::strerror(errno));
+        return -1;
+    }
+#if defined(SYS_set_mempolicy)
+    unsigned long nodemask = 1UL << (unsigned)node;
+    if (syscall(SYS_set_mempolicy, 1UL /* MPOL_PREFERRED */, &nodemask, 64UL) != 0) {
+        std::fprintf(stderr, "ERROR: [PP2] %s: set_mempolicy(MPOL_PREFERRED, %d) failed: %s\n",
+                     who, node, std::strerror(errno));
+        return -1;
+    }
+#else
+    std::fprintf(stderr, "ERROR: [PP2] %s: set_mempolicy syscall is unavailable on this build\n", who);
+    return -1;
+#endif
+    std::printf("[PP2] %s: NUMA node=%d bound_cpu=%d policy=--cpunodebind=%d --preferred=%d (mempolicy MPOL_PREFERRED)\n",
+                who, node, chosen, node, node);
+    std::fflush(stdout);
+    return chosen;
+#else
+    (void)node;
+    (void)who;
+    return -1;
+#endif
 }
 
 // ============================================================================
@@ -622,6 +738,15 @@ struct Qwen4IQEngine {
     bool force_embed_uva = false;
     bool force_sm75_mmq = false;
     bool is_sm75 = false;
+    // Optional opt-in PP2 prototype stage (set before init(); false => unchanged
+    // single-card path). Stage 0 owns layers [0,20), PLE and embedding; stage 1
+    // owns layers [20,40), input norm, output HC and LM head.
+    static constexpr int PP2_SPLIT_LAYER = 20;
+    bool pp2_stage_mode = false;
+    int  pp2_stage = -1;             // 0 or 1
+    int  pp2_layer_begin = 0;
+    int  pp2_layer_end = NUM_LAYERS;
+    int  cuda_device = 0;            // device on which init() ran
     bool sm75_eager_verify = false;
     int  sm75_verify_T = 0; // 0 = adaptive linear verify width on sm_75
     // Defaults reproduce the op8 benchmark configuration (GU D, CONF_T=1,
@@ -1245,6 +1370,33 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaGetDevice(&init_device));
         CUDA_CHECK(cudaGetDeviceProperties(&init_prop, init_device));
         is_sm75 = (init_prop.major == 7 && init_prop.minor == 5);
+        cuda_device = init_device;
+        int exp_l_begin = 0, exp_l_end = NUM_LAYERS;
+        if (pp2_stage_mode) {
+            if (!is_sm75) {
+                std::fprintf(stderr, "ERROR: --pp2 currently supports sm_75 only (device sm_%d%d)\n",
+                             init_prop.major, init_prop.minor);
+                std::exit(1);
+            }
+            if (pp2_stage == 0) {
+                pp2_layer_begin = 0;
+                pp2_layer_end = PP2_SPLIT_LAYER;
+            } else if (pp2_stage == 1) {
+                pp2_layer_begin = PP2_SPLIT_LAYER;
+                pp2_layer_end = NUM_LAYERS;
+            } else {
+                std::fprintf(stderr, "ERROR: invalid PP2 stage %d (expected 0 or 1)\n", pp2_stage);
+                std::exit(1);
+            }
+            if (pp2_layer_begin < 0 || pp2_layer_end > NUM_LAYERS || pp2_layer_begin >= pp2_layer_end) {
+                std::fprintf(stderr, "ERROR: invalid PP2 layer range [%d,%d)\n",
+                             pp2_layer_begin, pp2_layer_end);
+                std::exit(1);
+            }
+            exp_l_begin = pp2_layer_begin;
+            exp_l_end = pp2_layer_end;
+            total_experts = (exp_l_end - exp_l_begin) * NUM_EXPERTS;
+        }
         auto parse_flag_env = [](const char* name) -> int {
             const char* v = std::getenv(name);
             if (!v) return -1;
@@ -1362,7 +1514,7 @@ struct Qwen4IQEngine {
         cvec_scale_mult = cvec_scale;
 
         cudaDeviceProp prop{};
-        CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+        CUDA_CHECK(cudaGetDeviceProperties(&prop, init_device));
         num_sms = std::max(1, prop.multiProcessorCount);
         size_t free_b = 0, total_b = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
@@ -1452,6 +1604,18 @@ struct Qwen4IQEngine {
                 v = env_int("Q4SM_PF_DN_THRESH", 0, 1024, "Q4SM_PF_DN_THRESH (pf DN iff expert count > value)");
                 if (v >= 0) pf_dn_thresh = v;
                 merge_slices_requested = merge_slices;
+            }
+            if (pp2_stage_mode) {
+                const char* merge_env = std::getenv("Q4SM_MOE_MERGE");
+                if (merge_env != nullptr && merge_slices != 0) {
+                    std::fprintf(stderr,
+                                 "ERROR: --pp2 prototype does not support merged-slice MoE; "
+                                 "set Q4SM_MOE_MERGE=0 (got %d).\n", merge_slices);
+                    std::exit(1);
+                }
+                merge_slices = 0;
+                merge_slices_requested = 0;
+                std::printf("[PP2] stage%d: merged MoE disabled (Q4SM_MOE_MERGE=0)\n", pp2_stage);
             }
             const char* mode = std::getenv("Q4SM_IQ_MATMUL_MODE");
             if (!mode) mode = "auto";
@@ -1560,7 +1724,11 @@ struct Qwen4IQEngine {
                 CUDA_CHECK(cudaFree(d_tmp));
             }
         }
-        if (embed_in_uva) {
+        if (pp2_stage_mode && pp2_stage == 1) {
+            h_embed_uva = nullptr;
+            d_embed = nullptr;
+            printf("[PP2] stage1: embed_tokens load skipped (owned by stage0)\n");
+        } else if (embed_in_uva) {
             const auto& e = mf.entry("embed_tokens");
             CUDA_CHECK(cudaHostAlloc(&h_embed_uva, e.nbytes, cudaHostAllocMapped));
             mf.read_tensor_host("embed_tokens", h_embed_uva);
@@ -1774,7 +1942,9 @@ struct Qwen4IQEngine {
         //    only ever cast according to the validated type. Allocation
         //    and stream policy are unchanged (anonymous mapped + register,
         //    main stream); only the element type dispatch is new.
-        {
+        if (pp2_stage_mode && pp2_stage == 1) {
+            std::printf("[PP2] stage1: PLE table load skipped (owned by stage0)\n");
+        } else {
             double tp = now_sec();
             FILE* pf = fopen(ple_gguf_path.c_str(), "rb");
             if (!pf) { fprintf(stderr, "Cannot open PLE GGUF %s\n", ple_gguf_path.c_str()); std::exit(1); }
@@ -1885,7 +2055,7 @@ struct Qwen4IQEngine {
         };
         size_t all_exp_aligned_bytes = 0, max_bsz_a = 0;
         bool all_hybrid = true;
-        for (int l = 0; l < NUM_LAYERS; ++l) {
+        for (int l = exp_l_begin; l < exp_l_end; ++l) {
             size_t bsz_a = align256(layers[l].blob_bytes);
             all_exp_aligned_bytes += (size_t)NUM_EXPERTS * bsz_a;
             if (bsz_a > max_bsz_a) max_bsz_a = bsz_a;
@@ -1894,6 +2064,20 @@ struct Qwen4IQEngine {
             }
         }
         bool want_hybrid = (all_exp_aligned_bytes > avail_for_exp) && all_hybrid;
+        if (pp2_stage_mode) {
+            if (all_exp_aligned_bytes > avail_for_exp) {
+                std::fprintf(stderr,
+                             "ERROR: [PP2] stage%d layers [%d,%d): %d experts need %.2f GiB VRAM, "
+                             "only %.2f GiB available after %zu MiB reserve. "
+                             "Refusing PP2 start with offload/UVA experts.\n",
+                             pp2_stage, exp_l_begin, exp_l_end,
+                             (exp_l_end - exp_l_begin) * NUM_EXPERTS,
+                             all_exp_aligned_bytes / 1073741824.0,
+                             avail_for_exp / 1073741824.0, (size_t)vram_reserve_mb);
+                std::exit(1);
+            }
+            want_hybrid = false;
+        }
         // Decide hybrid before subtracting the staging reserve / building
         // the partition: if the host-RAM headroom check disables hybrid,
         // the reserve stays in the placement budget (review: stage_reserve
@@ -1913,7 +2097,7 @@ struct Qwen4IQEngine {
 
         // Build priority order of (layer, expert) from Q4EP measured histogram if present!
         std::vector<std::pair<int, int>> order;
-        order.reserve(NUM_LAYERS * NUM_EXPERTS);
+        order.reserve((exp_l_end - exp_l_begin) * NUM_EXPERTS);
         std::vector<uint32_t> prof_cnts(NUM_LAYERS * NUM_EXPERTS, 0);
         bool loaded_prof = false;
         if (!exp_prof_path.empty()) {
@@ -1929,7 +2113,11 @@ struct Qwen4IQEngine {
                         }
                         std::stable_sort(ranked.begin(), ranked.end(),
                             [](const auto& a, const auto& b){ return a.first > b.first; });
-                        for (const auto& r : ranked) order.push_back({r.second / NUM_EXPERTS, r.second % NUM_EXPERTS});
+                        for (const auto& r : ranked) {
+                            const int l = r.second / NUM_EXPERTS;
+                            if (l >= exp_l_begin && l < exp_l_end)
+                                order.push_back({l, r.second % NUM_EXPERTS});
+                        }
                         loaded_prof = true;
                     }
                 }
@@ -1939,7 +2127,7 @@ struct Qwen4IQEngine {
         if (!loaded_prof) {
             order.clear();
             for (int e = 0; e < NUM_EXPERTS; ++e)
-                for (int l = 0; l < NUM_LAYERS; ++l)
+                for (int l = exp_l_begin; l < exp_l_end; ++l)
                     order.push_back({l, e});
         }
 
@@ -1965,6 +2153,13 @@ struct Qwen4IQEngine {
             }
         };
         build_partition();
+        if (pp2_stage_mode && (uva_exp_bytes != 0 || vram_experts != total_experts)) {
+            std::fprintf(stderr,
+                         "ERROR: [PP2] stage%d internal placement check failed: "
+                         "vram_experts=%d total_experts=%d uva_exp_bytes=%zu\n",
+                         pp2_stage, vram_experts, total_experts, uva_exp_bytes);
+            std::exit(1);
+        }
 
         double te = now_sec();
         if (want_hybrid) {
@@ -2020,7 +2215,7 @@ struct Qwen4IQEngine {
         size_t v_cur = 0, u_cur = 0, all_cur = 0;
         int slot_cur = 0;
         std::vector<uint8_t> layer_buf;
-        for (int l = 0; l < NUM_LAYERS; ++l) {
+        for (int l = exp_l_begin; l < exp_l_end; ++l) {
             std::string bname = "L" + std::to_string(l) + ".moe.blobs";
             const auto& e_ent = mf.entry(bname);
             if (layer_buf.size() < e_ent.nbytes) layer_buf.resize(e_ent.nbytes);
@@ -2088,6 +2283,20 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMemcpy(layers[l].d_exp_ptrs, h_ptrs, NUM_EXPERTS * sizeof(uint8_t*), cudaMemcpyHostToDevice));
         }
         mf.close();
+
+        if (pp2_stage_mode) {
+            if (hybrid_offload || vram_experts != total_experts) {
+                std::fprintf(stderr,
+                             "ERROR: [PP2] stage%d expert placement is not fully VRAM-resident "
+                             "(vram_experts=%d total=%d hybrid=%d UVA=%zu bytes)\n",
+                             pp2_stage, vram_experts, total_experts, (int)hybrid_offload, uva_exp_bytes);
+                std::exit(1);
+            }
+            std::printf("[PP2] stage%d device=%d layers=[%d,%d): experts=%d/%d VRAM=%.2f GiB "
+                        "UVA=0 hybrid_offload=0\n",
+                        pp2_stage, cuda_device, exp_l_begin, exp_l_end,
+                        vram_experts, total_experts, vram_exp_bytes / 1073741824.0);
+        }
 
         if (hybrid_offload) {
             CUDA_CHECK(cudaMalloc(&d_exp_in_vram,   NUM_LAYERS * NUM_EXPERTS * sizeof(uint8_t)));
@@ -2836,6 +3045,11 @@ struct Qwen4IQEngine {
             fprintf(stderr, "ERROR: merged-slice forward is sm_75 prefill-only (window <= 1024 rows).\n");
             std::exit(1);
         }
+        if (pp2_stage_mode && merged) {
+            fprintf(stderr, "ERROR: --pp2 prototype does not support merged-slice forward.\n");
+            std::exit(1);
+        }
+        if (pp2_stage_mode && pp2_stage == 0) run_lm_head = false; // stage0 never owns output HC/LM head
         // Exact verify path (is_verify || B <= 64) guarantees 100% 0-DIFF across T=1, 8, 16, 32, 64, 128!
         // Prefill path (!is_verify && B > 64) uses 114-TFLOPS FP16-TC cuBLAS + Chunk-64 WY + 64-tok INT8-TC MoE!
         // Merged slices are each <=64 rows on the exact path.
@@ -2905,10 +3119,18 @@ struct Qwen4IQEngine {
 
         {
             if (!merged) {
-                // 1. Embed + widen to 4 streams [B, 8192]
-                k_embed_widen_iq<<<dim3(B, 8), 256, 0, stream>>>(d_tok_ids, d_embed, d_hyper);
-                // Initial grouped RMSNorm for Layer 0 attn HC
-                k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(d_hyper, layers[0].ahc_norm, d_normed, need_dense_q8 ? d_q8_8192 : nullptr);
+                if (pp2_stage_mode && pp2_stage == 1) {
+                    // Stage1 receives BF16 d_hyper from stage0; reproduce the
+                    // post-combine grouped RMSNorm/Q8_1 locally on GPU1.
+                    k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(
+                        d_hyper, layers[pp2_layer_begin].ahc_norm, d_normed,
+                        need_dense_q8 ? d_q8_8192 : nullptr);
+                } else {
+                    // 1. Embed + widen to 4 streams [B, 8192]
+                    k_embed_widen_iq<<<dim3(B, 8), 256, 0, stream>>>(d_tok_ids, d_embed, d_hyper);
+                    // Initial grouped RMSNorm for Layer 0 attn HC
+                    k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(d_hyper, layers[0].ahc_norm, d_normed, need_dense_q8 ? d_q8_8192 : nullptr);
+                }
             } else {
                 // Embed + Layer-0 norm per slice straight into the arena ranges.
                 for (int s = 0; s < n_slices; ++s) {
@@ -2963,7 +3185,9 @@ struct Qwen4IQEngine {
             }
         };
 
-        for (int l = 0; l < NUM_LAYERS; ++l) {
+        const int l_begin = pp2_stage_mode ? pp2_layer_begin : 0;
+        const int l_end   = pp2_stage_mode ? pp2_layer_end : NUM_LAYERS;
+        for (int l = l_begin; l < l_end; ++l) {
             const auto& lw = layers[l];
 
             // Per-slice pre-MoE section (PLE..router/group) and FFN
@@ -3932,6 +4156,12 @@ struct Qwen4IQEngine {
         for (int i = 0; i < 128; ++i) dummy[i] = 1;
         {
             PoolGuard _pg(cpu_pool, hybrid_offload);
+            if (pp2_stage_mode && pp2_stage == 1) {
+                const size_t hyper_bytes =
+                    (size_t)std::max(pf_chunk, max_verify_T) * HC_DIM * sizeof(__nv_bfloat16);
+                CUDA_CHECK(cudaMemsetAsync(d_hyper, 0, hyper_bytes, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, dummy, (size_t)max_verify_T * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
             forward_target_body(1, false, false, d_pos, 0, true);
             CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -4994,6 +5224,216 @@ void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts
 }
 
 // ============================================================================
+// PP2 prototype driver: sequential 20+20 schedule over two Qwen4IQEngine ranks.
+// Stage0 (GPU0) owns layers [0,20), PLE and embedding and never runs LM head.
+// Stage1 (GPU1) owns layers [20,40), repeats input norm, runs output HC/LM head.
+// The only inter-stage state is BF16 d_hyper (B*16384 bytes) copied through one
+// cudaHostAllocPortable buffer with D2H stream sync followed by H2D; the H2D
+// event is synchronized before the pinned buffer is reused.
+// ============================================================================
+struct PP2Runner {
+    Qwen4IQEngine* stages[2] = {nullptr, nullptr};
+    void* h_hyper = nullptr;
+    size_t h_hyper_bytes = 0;
+    cudaEvent_t ev_h2d = nullptr;
+    bool h2d_pending = false;
+    int pf_chunk = 0;
+    int max_seq = 0;
+
+    PP2Runner(Qwen4IQEngine* s0, Qwen4IQEngine* s1) {
+        stages[0] = s0;
+        stages[1] = s1;
+    }
+    ~PP2Runner() {
+        if (ev_h2d) {
+            if (stages[1]) (void)cudaSetDevice(stages[1]->cuda_device);
+            (void)cudaEventDestroy(ev_h2d);
+        }
+        if (h_hyper) (void)cudaFreeHost(h_hyper);
+    }
+
+    void init() {
+        Qwen4IQEngine* s0 = stages[0];
+        Qwen4IQEngine* s1 = stages[1];
+        if (s0 == nullptr || s1 == nullptr || !s0->pp2_stage_mode || !s1->pp2_stage_mode ||
+            s0->pp2_stage != 0 || s1->pp2_stage != 1 ||
+            s0->pp2_layer_begin != 0 || s0->pp2_layer_end != Qwen4IQEngine::PP2_SPLIT_LAYER ||
+            s1->pp2_layer_begin != Qwen4IQEngine::PP2_SPLIT_LAYER || s1->pp2_layer_end != NUM_LAYERS) {
+            std::fprintf(stderr, "ERROR: [PP2] invalid stage engines/ranges\n");
+            std::exit(1);
+        }
+        if (s0->cuda_device != 0 || s1->cuda_device != 1) {
+            std::fprintf(stderr, "ERROR: [PP2] expected stage0 on device 0 and stage1 on device 1\n");
+            std::exit(1);
+        }
+        if (s0->max_seq != s1->max_seq || s0->pf_chunk != s1->pf_chunk ||
+            s0->kv_mode != 1 || s1->kv_mode != 1 || s0->enable_sampling || s1->enable_sampling ||
+            s0->merge_slices != 0 || s1->merge_slices != 0) {
+            std::fprintf(stderr, "ERROR: [PP2] mismatched/unsupported stage configuration\n");
+            std::exit(1);
+        }
+        pf_chunk = s0->pf_chunk;
+        max_seq = s0->max_seq;
+        if (pf_chunk < 1 || pf_chunk > 64 || max_seq != 65536) {
+            std::fprintf(stderr, "ERROR: [PP2] expected pf_chunk<=64 and max_seq=65536 (got %d/%d)\n",
+                         pf_chunk, max_seq);
+            std::exit(1);
+        }
+        if (!s0->graphs_captured || !s1->graphs_captured ||
+            s0->graph_t1_dense == nullptr || s0->graph_t1_sparse == nullptr ||
+            s1->graph_t1_dense == nullptr || s1->graph_t1_sparse == nullptr) {
+            std::fprintf(stderr, "ERROR: [PP2] stage T1 dense/sparse graphs are not captured\n");
+            std::exit(1);
+        }
+        h_hyper_bytes = (size_t)pf_chunk * HC_DIM * sizeof(__nv_bfloat16); // B x 16384 bytes max
+        select_stage(0);
+        CUDA_CHECK(cudaHostAlloc(&h_hyper, h_hyper_bytes, cudaHostAllocPortable));
+        select_stage(1);
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_h2d, cudaEventDisableTiming));
+        std::printf("[PP2] runner ready: one portable pinned bridge %zu bytes (B<=%d, 16384 B/row), "
+                    "sequential 20+20 stages\n", h_hyper_bytes, pf_chunk);
+        std::fflush(stdout);
+    }
+
+    void select_stage(int idx) const {
+        CUDA_CHECK(cudaSetDevice(stages[idx]->cuda_device));
+    }
+
+    void wait_h2d_done() {
+        if (!h2d_pending) return;
+        select_stage(1);
+        CUDA_CHECK(cudaEventSynchronize(ev_h2d));
+        h2d_pending = false;
+    }
+
+    void reset_both() {
+        select_stage(0);
+        stages[0]->reset_state();
+        select_stage(1);
+        stages[1]->reset_state();
+    }
+
+    // D2H sync on stage0 stream -> H2D on stage1 stream. The recorded event
+    // proves stage1 finished reading the pinned buffer before the next reuse.
+    void transfer_hyper(int B) {
+        if (B < 1 || B > pf_chunk) {
+            std::fprintf(stderr, "ERROR: [PP2] transfer B=%d outside 1..%d\n", B, pf_chunk);
+            std::exit(1);
+        }
+        const size_t bytes = (size_t)B * HC_DIM * sizeof(__nv_bfloat16);
+        if (bytes > h_hyper_bytes) {
+            std::fprintf(stderr, "ERROR: [PP2] transfer bytes=%zu exceeds pinned buffer %zu\n",
+                         bytes, h_hyper_bytes);
+            std::exit(1);
+        }
+        wait_h2d_done();
+        select_stage(0);
+        CUDA_CHECK(cudaMemcpyAsync(h_hyper, stages[0]->d_hyper, bytes,
+                                   cudaMemcpyDeviceToHost, stages[0]->stream));
+        CUDA_CHECK(cudaStreamSynchronize(stages[0]->stream));
+        select_stage(1);
+        CUDA_CHECK(cudaMemcpyAsync(stages[1]->d_hyper, h_hyper, bytes,
+                                   cudaMemcpyHostToDevice, stages[1]->stream));
+        CUDA_CHECK(cudaEventRecord(ev_h2d, stages[1]->stream));
+        h2d_pending = true;
+    }
+
+    int64_t prefill(const std::vector<int64_t>& ids) {
+        reset_both();
+        const int N = (int)ids.size();
+        if (N <= 0) return PLE_EOS_ID;
+        Qwen4IQEngine* s0 = stages[0];
+        Qwen4IQEngine* s1 = stages[1];
+        for (int p = 0, B; p < N; p += B) {
+            B = s0->prefill_rows(p, N, pf_chunk);
+            if (B <= 0 || B != s1->prefill_rows(p, N, pf_chunk)) {
+                std::fprintf(stderr, "ERROR: [PP2] invalid prefill fragment p=%d B=%d N=%d\n", p, B, N);
+                std::exit(1);
+            }
+            const bool is_last = (p + B == N);
+            const bool sparse = (p + B > 2051);
+            select_stage(0);
+            CUDA_CHECK(cudaMemcpyAsync(s0->d_tok_ids, ids.data() + p,
+                                       (size_t)B * sizeof(int64_t), cudaMemcpyHostToDevice, s0->stream));
+            s0->forward_target_body(B, false, sparse, nullptr, p, false);
+            transfer_hyper(B);
+            select_stage(1);
+            s1->forward_target_body(B, false, sparse, nullptr, p, is_last);
+            CUDA_CHECK(cudaStreamSynchronize(s1->stream));
+        }
+        select_stage(1);
+        int64_t next_tok = 0;
+        CUDA_CHECK(cudaMemcpyAsync(&next_tok, s1->d_out_ids, sizeof(int64_t),
+                                   cudaMemcpyDeviceToHost, s1->stream));
+        CUDA_CHECK(cudaStreamSynchronize(s1->stream));
+        s0->cur_pos = s1->cur_pos = N;
+        return next_tok;
+    }
+
+    std::vector<int64_t> generate_nospec(const std::vector<int64_t>& prompt_ids, int max_new,
+                                         const std::vector<int64_t>& stop_ids, double& pf_sec,
+                                         double& dec_sec, bool stream_tokens = false) {
+        pf_sec = 0.0;
+        dec_sec = 1e-9;
+        if (max_new < 1 || prompt_ids.empty()) return {};
+        double t0 = now_sec();
+        int64_t tok = prefill(prompt_ids);
+        pf_sec = now_sec() - t0;
+        Qwen4IQEngine* s0 = stages[0];
+        Qwen4IQEngine* s1 = stages[1];
+        std::vector<int64_t> out;
+        out.reserve(max_new);
+        auto is_stop = [&](int64_t t) {
+            return std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end();
+        };
+        out.push_back(tok);
+        if (stream_tokens) {
+            std::printf("T %lld\n", (long long)tok);
+            std::fflush(stdout);
+        }
+        if (is_stop(tok) || max_new <= 1) return out;
+        int cur_pos = s0->cur_pos;
+        double td0 = now_sec();
+        while ((int)out.size() < max_new && cur_pos + 1 < max_seq) {
+            select_stage(0);
+            CUDA_CHECK(cudaMemcpyAsync(s0->d_tok_ids, &tok, sizeof(int64_t),
+                                       cudaMemcpyHostToDevice, s0->stream));
+            CUDA_CHECK(cudaMemcpyAsync(s0->d_pos, &cur_pos, sizeof(int),
+                                       cudaMemcpyHostToDevice, s0->stream));
+            cudaGraphExec_t g0 = (cur_pos + 1 > 2051) ? s0->graph_t1_sparse : s0->graph_t1_dense;
+            if (g0 == nullptr) {
+                std::fprintf(stderr, "ERROR: [PP2] stage0 T1 graph missing\n");
+                std::exit(1);
+            }
+            CUDA_CHECK(cudaGraphLaunch(g0, s0->stream));
+            transfer_hyper(1);
+            select_stage(1);
+            CUDA_CHECK(cudaMemcpyAsync(s1->d_pos, &cur_pos, sizeof(int),
+                                       cudaMemcpyHostToDevice, s1->stream));
+            cudaGraphExec_t g1 = (cur_pos + 1 > 2051) ? s1->graph_t1_sparse : s1->graph_t1_dense;
+            if (g1 == nullptr) {
+                std::fprintf(stderr, "ERROR: [PP2] stage1 T1 graph missing\n");
+                std::exit(1);
+            }
+            CUDA_CHECK(cudaGraphLaunch(g1, s1->stream));
+            CUDA_CHECK(cudaMemcpyAsync(&tok, s1->d_out_ids, sizeof(int64_t),
+                                       cudaMemcpyDeviceToHost, s1->stream));
+            CUDA_CHECK(cudaStreamSynchronize(s1->stream));
+            cur_pos += 1;
+            s0->cur_pos = s1->cur_pos = cur_pos;
+            out.push_back(tok);
+            if (stream_tokens) {
+                std::printf("T %lld\n", (long long)tok);
+                std::fflush(stdout);
+            }
+            if (is_stop(tok)) break;
+        }
+        dec_sec = now_sec() - td0;
+        return out;
+    }
+};
+
+// ============================================================================
 // CLI Driver
 // ============================================================================
 static std::vector<int64_t> parse_i64_csv(const std::string& s) {
@@ -5029,6 +5469,7 @@ int main(int argc, char** argv) {
     bool embed_uva = false;
     bool serve_stdin = false;
     bool allow_sampling = false;
+    bool pp2 = false;
     q4_sample::SampleConfig sample_cfg;
 
     for (int i = 1; i < argc; ++i) {
@@ -5066,6 +5507,7 @@ int main(int argc, char** argv) {
         else if (a == "--embed-uva")       embed_uva    = true;
         else if (a == "--serve-stdin")     serve_stdin  = true;
         else if (a == "--allow-sampling")  allow_sampling = true;
+        else if (a == "--pp2")             pp2          = true;
         else if (a == "--temp")            { sample_cfg.temp = std::stof(next()); if (sample_cfg.temp > 0.0f) allow_sampling = true; }
         else if (a == "--top-p")           sample_cfg.top_p = std::stof(next());
         else if (a == "--top-k")           sample_cfg.top_k = cli_int("--top-k");
@@ -5116,6 +5558,128 @@ int main(int argc, char** argv) {
         }
         use_tree = false;
         df_conf = 0.0f;
+    }
+
+    if (pp2) {
+        auto pp2_fail = [](const std::string& msg) -> int {
+            std::fprintf(stderr, "ERROR: %s\n", msg.c_str());
+            return 1;
+        };
+        if (!(cli_prop.major == 7 && cli_prop.minor == 5))
+            return pp2_fail("--pp2 currently supports sm_75 only");
+        if (mode != "nospec")
+            return pp2_fail("--pp2 prototype requires --mode nospec (dflash2/hybrid unsupported)");
+        if (!dflash_path.empty())
+            return pp2_fail("--pp2 prototype does not support --dflash");
+        if (!cvec_path.empty())
+            return pp2_fail("--pp2 prototype does not support --cvec");
+        if (serve_stdin)
+            return pp2_fail("--pp2 prototype does not support --serve-stdin (use --ids-file)");
+        if (profile_step || !dump_prof.empty() || !dump_logits.empty())
+            return pp2_fail("--pp2 prototype does not support profiling/logits dumps");
+        if (allow_sampling || sample_cfg.temp != 0.0f)
+            return pp2_fail("--pp2 prototype requires greedy temp=0 (sampling unsupported)");
+        if (kv_mode != 1)
+            return pp2_fail("--pp2 prototype requires --kv int8");
+        if (!embed_uva)
+            return pp2_fail("--pp2 prototype requires --embed-uva");
+        if (max_seq != 65536)
+            return pp2_fail("--pp2 prototype requires --max-seq 65536");
+        if (ids_file.empty())
+            return pp2_fail("--pp2 prototype requires --ids-file");
+        if (!ids_list_str.empty())
+            return pp2_fail("--pp2 prototype does not support --ids-list");
+        int pp2_dev_count = 0;
+        CUDA_CHECK(cudaGetDeviceCount(&pp2_dev_count));
+        if (pp2_dev_count < 2)
+            return pp2_fail("--pp2 requires two visible CUDA devices (CUDA_VISIBLE_DEVICES=0,1)");
+        const int node0 = gpu_numa_node_for_device(0);
+        const int node1 = gpu_numa_node_for_device(1);
+        if (node0 < 0 || node1 < 0)
+            return pp2_fail("--pp2 cannot resolve GPU NUMA nodes from PCI sysfs");
+        auto s0 = std::make_unique<Qwen4IQEngine>();
+        auto s1 = std::make_unique<Qwen4IQEngine>();
+        auto pp2_configure = [&](Qwen4IQEngine* e, int stage) {
+            e->serve_stdin_mode = false;
+            e->df_vocab_limit = df_vocab;
+            e->use_tree = false;
+            e->disable_wy = no_wy;
+            e->force_embed_uva = embed_uva;
+            e->enable_sampling = false;
+            e->sample_cfg = sample_cfg;
+            e->pp2_stage_mode = true;
+            e->pp2_stage = stage;
+            e->pp2_layer_begin = (stage == 0) ? 0 : Qwen4IQEngine::PP2_SPLIT_LAYER;
+            e->pp2_layer_end = (stage == 0) ? Qwen4IQEngine::PP2_SPLIT_LAYER : NUM_LAYERS;
+        };
+        std::thread init_stage0([&]() {
+            if (pp2_bind_thread_to_numa_node(node0, "stage0 init") < 0) std::exit(1);
+            CUDA_CHECK(cudaSetDevice(0));
+            pp2_configure(s0.get(), 0);
+            s0->init(model_path, ple_path, dflash_path, cvec_path, exp_prof,
+                     max_seq, kv_mode, vram_res, force_vram, cvec_scale);
+        });
+        init_stage0.join();
+        std::thread init_stage1([&]() {
+            if (pp2_bind_thread_to_numa_node(node1, "stage1 init") < 0) std::exit(1);
+            CUDA_CHECK(cudaSetDevice(1));
+            pp2_configure(s1.get(), 1);
+            s1->init(model_path, ple_path, dflash_path, cvec_path, exp_prof,
+                     max_seq, kv_mode, vram_res, force_vram, cvec_scale);
+        });
+        init_stage1.join();
+        if (pp2_bind_thread_to_numa_node(node0, "control thread") < 0)
+            return pp2_fail("--pp2 failed to bind control thread to GPU0 NUMA node");
+        for (int d = 0; d < 2; ++d) {
+            CUDA_CHECK(cudaSetDevice(d));
+            size_t free_b = 0, total_b = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+            std::printf("[PP2] VRAM after init device=%d used=%.2f/%.2f GiB free=%.2f GiB\n",
+                        d, (total_b - free_b) / 1073741824.0,
+                        total_b / 1073741824.0, free_b / 1073741824.0);
+        }
+        PP2Runner runner(s0.get(), s1.get());
+        runner.init();
+        std::printf("PP2_ACTIVE split=20+20 nospec sm75\n");
+        std::fflush(stdout);
+
+        std::vector<int64_t> pp2_stop_ids = parse_i64_csv(stop_str);
+        std::ifstream pp2_ifs(ids_file);
+        if (!pp2_ifs)
+            return pp2_fail("--pp2 cannot open --ids-file " + ids_file);
+        std::vector<std::vector<int64_t>> pp2_prompts;
+        std::string pp2_line;
+        while (std::getline(pp2_ifs, pp2_line)) {
+            if (!pp2_line.empty()) pp2_prompts.push_back(parse_i64_csv(pp2_line));
+        }
+        if (pp2_prompts.empty())
+            return pp2_fail("--pp2 --ids-file is empty");
+        for (size_t pi = 0; pi < pp2_prompts.size(); ++pi) {
+            std::string verr;
+            if (!validate_prompt_ids(pp2_prompts[pi], max_seq, VOCAB_SIZE, verr)) {
+                std::fprintf(stderr, "ERROR: --pp2 prompt %zu: %s\n", pi, verr.c_str());
+                return 1;
+            }
+        }
+        for (size_t pi = 0; pi < pp2_prompts.size(); ++pi) {
+            const auto& pr = pp2_prompts[pi];
+            std::printf("=== PROMPT_IDX %zu (%zu tokens) ===\n", pi, pr.size());
+            double pf_s = 0.0, dec_s = 0.0;
+            std::vector<int64_t> out = runner.generate_nospec(
+                pr, max_new, pp2_stop_ids, pf_s, dec_s, false);
+            const double dec_tps = (out.size() > 1) ? ((double)(out.size() - 1) / dec_s) : 0.0;
+            const double pf_tps = (pf_s > 0.0) ? ((double)pr.size() / pf_s) : 0.0;
+            std::printf("[NOSPEC]  %zu tokens | %.1f tok/s | prefill=%.1f tok/s (ttft=%.3fs) | first 16 ids:",
+                        out.size(), dec_tps, pf_tps, pf_s);
+            for (size_t k = 0; k < std::min<size_t>(16, out.size()); ++k)
+                std::printf(" %lld", (long long)out[k]);
+            std::printf("\nALL_NOSPEC_IDS:");
+            for (size_t k = 0; k < out.size(); ++k)
+                std::printf("%s%lld", k ? "," : "", (long long)out[k]);
+            std::printf("\n");
+            std::fflush(stdout);
+        }
+        return 0;
     }
 
     Qwen4IQEngine eng;
