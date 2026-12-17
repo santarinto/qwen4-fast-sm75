@@ -134,7 +134,7 @@ def load_protocol(prompts_dir, errors):
             "panel_ids_rounds_sha256": IDS_ROUNDS_SHA}, prompts, id_lists
 
 
-def child_env(visible):
+def child_env(visible, extra_env=None):
     env = {}
     for k, v in os.environ.items():
         if k == "Q4SM_RUN_DIR":
@@ -145,6 +145,9 @@ def child_env(visible):
             env[k] = v
     env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     env["CUDA_VISIBLE_DEVICES"] = str(visible)
+    if extra_env:
+        for k, v in extra_env.items():
+            env[k] = v
     return env
 
 
@@ -196,6 +199,9 @@ def engine_base_args(args):
            "--stop-ids", "-1", "--temp", "0", "--seed", "42", "--mode", args.mode]
     if args.mode == "dflash2":
         cmd += ["--no-tree", "--dflash", str(args.dflash)]
+    if getattr(args, "pp2_overlap", False):
+        cmd += ["--pp2-overlap"]
+    cmd += list(getattr(args, "engine_arg", []) or [])
     return cmd
 
 
@@ -998,7 +1004,24 @@ def parse_args():
                         "rounds until elapsed >= seconds; 0 keeps normal 4-round panel")
     p.add_argument("--reference-responses", default=None,
                    help="single-card reference responses.jsonl for per-response ID check in soak mode")
+    p.add_argument("--pp2-overlap", action="store_true",
+                   help="pass --pp2-overlap to the PP2 engine (layout pp2 only)")
+    p.add_argument("--engine-arg", action="append", default=[],
+                   help="extra explicit engine argument (repeatable; use --engine-arg=--flag form)")
+    p.add_argument("--engine-env", action="append", default=[],
+                   help="explicit Q4SM_*/QWEN4_* KEY=VALUE for the engine (repeatable)")
     args = p.parse_args()
+    if args.pp2_overlap and args.layout != "pp2":
+        raise SystemExit("--pp2-overlap requires --layout pp2")
+    env_map = {}
+    for kv in args.engine_env:
+        if "=" not in kv:
+            raise SystemExit(f"bad --engine-env {kv!r} (expected KEY=VALUE)")
+        k, v = kv.split("=", 1)
+        if not (k.startswith("Q4SM_") or k.startswith("QWEN4_")) or k == "Q4SM_RUN_DIR":
+            raise SystemExit(f"illegal --engine-env key {k!r}")
+        env_map[k] = v
+    args.engine_env_map = env_map
     if args.layout == "replicas":
         if args.transport not in (None, "serve-stdin"):
             raise SystemExit("--layout replicas requires --transport serve-stdin")
@@ -1144,7 +1167,7 @@ def main():
             base_cmd = engine_command(args, args.transport, ids_rounds)
             command = (numa_desc + base_cmd) if isinstance(numa_desc, list) else base_cmd
             numa_text = " ".join(numa_desc) if isinstance(numa_desc, list) else numa_desc
-            env = child_env(visible)
+            env = child_env(visible, args.engine_env_map)
             proc_info = {}
             manifest["processes"].append(proc_info)
             summary["gpus"] = gpus
@@ -1183,7 +1206,7 @@ def main():
             for gpu in (0, 1):
                 prefix = numa_prefix(gpu, args.numa, nodes) if args.numa == "auto" else []
                 commands.append(prefix + engine_command(args, "serve-stdin", ids_rounds))
-                envs.append(child_env(str(gpu)))
+                envs.append(child_env(str(gpu), args.engine_env_map))
                 numa_descs.append(prefix)
                 texts.append(" ".join(prefix) if prefix else "none")
             manifest["gpu_numa_nodes"] = nodes
