@@ -331,7 +331,7 @@ class EngineProcess:
             self.buf += block
         idx = self.buf.index(b"\n")
         line = self.buf[:idx].rstrip(b"\r")
-        del self.buf[:idx + 1]
+        self.buf = self.buf[idx + 1:]
         return line.decode("utf-8", "replace")
 
     def send(self, text):
