@@ -62,6 +62,20 @@ PROMPT_IDX_RE = re.compile(r"^=== PROMPT_IDX (\d+) \((\d+) tokens\) ===", re.M)
 READY_RE = re.compile(r"Ready! max_seq=(\d+) \((\w+) KV")
 RESIDENT_RE = re.compile(r"Experts resident: .*")
 DONE_RE = re.compile(r"^DONE (\d+) ([\d.]+) ([\d.]+) ([\d.]+)$")
+PP2_CONFIRM_RE = re.compile(r"^PP2_ACTIVE(?:\s|$)", re.M)
+
+
+def protocol_name(ple_path, transport):
+    """Return the exact protocol name for this PLE variant and transport."""
+    stem = Path(ple_path).name.lower()
+    if "iq4_nl" in stem:
+        base = "panel-rc5-iq4nl"
+    elif "bf16" in stem:
+        base = "panel-engine_rc5-v1"
+    else:
+        raise RuntimeError(
+            f"cannot determine PLE protocol from filename (expected IQ4_NL or BF16): {ple_path}")
+    return f"{base}-{transport}"
 
 
 def utc_now():
@@ -187,6 +201,8 @@ def engine_base_args(args):
 
 def engine_command(args, transport, ids_path=None):
     cmd = engine_base_args(args)
+    if args.layout == "pp2":
+        cmd += ["--pp2"]
     if transport == "ids-file":
         cmd += ["--max-new", str(args.max_new), "--ids-file", str(ids_path)]
     else:
@@ -296,12 +312,17 @@ class EngineProcess:
         self.raw_path = Path(raw_path)
         self.raw_path.parent.mkdir(parents=True, exist_ok=True)
         self.raw = self.raw_path.open("wb")
-        self.proc = subprocess.Popen([str(x) for x in self.command],
-                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.STDOUT, env=env, bufsize=0)
+        try:
+            self.proc = subprocess.Popen([str(x) for x in self.command],
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.STDOUT, env=env, bufsize=0)
+        except Exception:
+            self.raw.close()
+            raise
         self.buf = b""
         self.rc = None
         self.timeout = timeout
+        self.saw_pp2_active = False
 
     def remaining(self, deadline):
         rem = deadline - time.monotonic()
@@ -348,10 +369,14 @@ class EngineProcess:
                 self.rc = self.proc.returncode
             raise RuntimeError(f"{self.id}: engine stdin closed (rc={self.rc})") from e
 
-    def wait_ready(self, deadline):
+    def wait_ready(self, deadline, require_pp2=False):
         while True:
             line = self.read_line(deadline).strip()
+            if line == "PP2_ACTIVE" or line.startswith("PP2_ACTIVE "):
+                self.saw_pp2_active = True
             if line == "READY":
+                if require_pp2 and not self.saw_pp2_active:
+                    raise RuntimeError(f"{self.id}: engine did not emit PP2_ACTIVE confirmation")
                 return
             if line.startswith("ERR "):
                 raise RuntimeError(f"{self.id}: engine error: {line}")
@@ -514,6 +539,11 @@ def run_ids_file(args, proc_id, gpu, visible, command, env, out_dir, prompts, id
         errors.append(f"{proc_id}: engine exited rc={rc}")
     if rc != 0:
         return []
+    if args.layout == "pp2":
+        raw_text = raw_path.read_text(errors="replace")
+        if not PP2_CONFIRM_RE.search(raw_text):
+            errors.append(f"{proc_id}: missing explicit PP2_ACTIVE confirmation in engine log")
+            return []
     return parse_ids_file_log(raw_path, args.layout, args.mode, args.max_new, args.max_seq,
                               prompts, id_lists, proc_id, gpu, progress, errors)
 
@@ -528,7 +558,7 @@ def run_serve_single(args, proc_id, gpu, visible, command, env, out_dir, prompts
                           "raw_log": str(raw_path), "rc": None})
     records = []
     try:
-        proc.wait_ready(deadline)
+        proc.wait_ready(deadline, require_pp2=(args.layout == "pp2"))
         for idx, ids in enumerate(id_lists):
             rnd, pi = divmod(idx, len(prompts))
             p = prompts[pi]
@@ -567,17 +597,17 @@ def run_replicas(args, commands, envs, out_dir, prompts, id_lists, manifest_proc
                  progress, errors, numa_descs):
     deadline = time.monotonic() + args.timeout
     procs = []
-    for idx in range(2):
-        pid = f"gpu{idx}"
-        raw_path = out_dir / "raw" / f"{pid}.serve-stdin.log"
-        proc = EngineProcess(pid, idx, str(idx), commands[idx], envs[idx], raw_path, args.timeout)
-        manifest_procs.append({"id": pid, "gpu": idx, "visible_devices": str(idx),
-                               "command": [str(x) for x in commands[idx]],
-                               "numa_policy": numa_descs[idx], "raw_log": str(raw_path),
-                               "rc": None})
-        procs.append(proc)
     all_records = []
     try:
+        for idx in range(2):
+            pid = f"gpu{idx}"
+            raw_path = out_dir / "raw" / f"{pid}.serve-stdin.log"
+            proc = EngineProcess(pid, idx, str(idx), commands[idx], envs[idx], raw_path, args.timeout)
+            manifest_procs.append({"id": pid, "gpu": idx, "visible_devices": str(idx),
+                                   "command": [str(x) for x in commands[idx]],
+                                   "numa_policy": numa_descs[idx], "raw_log": str(raw_path),
+                                   "rc": None})
+            procs.append(proc)
         for proc in procs:
             proc.wait_ready(deadline)
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -613,6 +643,37 @@ def run_replicas(args, commands, envs, out_dir, prompts, id_lists, manifest_proc
     return all_records
 
 
+def build_round_wall(records, prompts, max_new, process_ids):
+    round_wall = []
+    expected_rows = len(process_ids) * len(prompts)
+    for ridx in MEASURED_ROUNDS:
+        rr = [r for r in records if r["round"] == ridx]
+        if len(rr) != expected_rows:
+            raise RuntimeError(f"round {ridx}: wall rows {len(rr)} != {expected_rows}")
+        if any(r["submitted"] is None or r["finished"] is None for r in rr):
+            raise RuntimeError(f"round {ridx}: missing host timestamps for wall")
+        start = min(r["submitted"] for r in rr)
+        end = max(r["finished"] for r in rr)
+        wall = end - start
+        total_tokens = expected_rows * max_new
+        per_proc_wall = {}
+        for pid in process_ids:
+            pr = [r for r in rr if r["process"] == pid]
+            if len(pr) != len(prompts):
+                raise RuntimeError(f"round {ridx}: process {pid} wall rows {len(pr)} != {len(prompts)}")
+            per_proc_wall[pid] = round(max(r["finished"] for r in pr) - min(r["submitted"] for r in pr), 6)
+        round_wall.append({
+            "round": ridx, "wall_s": round(wall, 6), "total_tokens": total_tokens,
+            "wall_tps": round(total_tokens / wall, 3) if wall > 0 else None,
+            "per_process_wall_s": per_proc_wall,
+        })
+    wall_vals = [x["wall_tps"] for x in round_wall if x["wall_tps"] is not None]
+    wall_med = statistics.median(wall_vals) if wall_vals else None
+    wall_disp = (round((max(wall_vals) - min(wall_vals)) / wall_med, 4)
+                 if len(wall_vals) == len(MEASURED_ROUNDS) and wall_med else None)
+    return round_wall, wall_med, wall_disp
+
+
 def summarize_replicas(records, prompts, max_new, mode):
     process_ids = ("gpu0", "gpu1")
     per_process = {}
@@ -635,30 +696,7 @@ def summarize_replicas(records, prompts, max_new, mode):
                     vals.append(rr["aggregate"][key])
             item[key] = round(sum(vals), 3) if len(vals) == len(process_ids) else None
         sum_active_rounds.append(item)
-    round_wall = []
-    for ridx in MEASURED_ROUNDS:
-        rr = [r for r in records if r["round"] == ridx]
-        if len(rr) != 2 * len(prompts):
-            raise RuntimeError(f"round {ridx}: wall rows {len(rr)} != {2 * len(prompts)}")
-        if any(r["submitted"] is None or r["finished"] is None for r in rr):
-            raise RuntimeError(f"round {ridx}: missing host timestamps for wall")
-        start = min(r["submitted"] for r in rr)
-        end = max(r["finished"] for r in rr)
-        wall = end - start
-        total_tokens = 2 * len(prompts) * max_new
-        per_proc_wall = {}
-        for pid in process_ids:
-            pr = [r for r in rr if r["process"] == pid]
-            per_proc_wall[pid] = round(max(r["finished"] for r in pr) - min(r["submitted"] for r in pr), 6)
-        round_wall.append({
-            "round": ridx, "wall_s": round(wall, 6), "total_tokens": total_tokens,
-            "wall_tps": round(total_tokens / wall, 3) if wall > 0 else None,
-            "per_process_wall_s": per_proc_wall,
-        })
-    wall_vals = [x["wall_tps"] for x in round_wall if x["wall_tps"] is not None]
-    wall_med = statistics.median(wall_vals) if wall_vals else None
-    wall_disp = (round((max(wall_vals) - min(wall_vals)) / wall_med, 4)
-                 if len(wall_vals) == len(MEASURED_ROUNDS) and wall_med else None)
+    round_wall, wall_med, wall_disp = build_round_wall(records, prompts, max_new, process_ids)
     return {
         "per_process": per_process,
         "sum_active": sum_active,
@@ -761,6 +799,11 @@ def main():
         if path is not None and not path.is_file():
             print(f"error: {label} not found: {path}", file=sys.stderr)
             return 2
+    try:
+        protocol = protocol_name(args.ple, args.transport)
+    except RuntimeError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
 
     errors = []
     lock = threading.Lock()
@@ -769,6 +812,7 @@ def main():
     manifest = {
         "status": "running", "started_utc": started, "run_dir": str(run_dir),
         "gpu_run_meta": meta, "script": str(Path(__file__).resolve()),
+        "protocol_name": protocol,
         "mode": args.mode, "layout": args.layout, "transport": args.transport,
         "paths": {
             "engine": dict(file_info(args.engine), sha256=sha256_file(args.engine)),
@@ -779,7 +823,7 @@ def main():
         "processes": [],
         "errors": errors,
     }
-    summary = {"protocol": "panel-engine_rc5-v1", "mode": args.mode, "layout": args.layout,
+    summary = {"protocol": protocol, "mode": args.mode, "layout": args.layout,
                "transport": args.transport, "max_new": args.max_new, "max_seq": args.max_seq,
                "errors": errors}
     try:
@@ -823,7 +867,20 @@ def main():
                                            visible, command, env, out_dir, prompts, id_lists,
                                            proc_info, progress, errors, numa_text)
             if records:
-                summary["metrics"] = summarize_records(records, prompts, max_new, args.mode)
+                metrics = summarize_records(records, prompts, max_new, args.mode)
+                if args.transport == "serve-stdin":
+                    pids = sorted({r["process"] for r in records})
+                    round_wall, wall_med, wall_disp = build_round_wall(
+                        records, prompts, max_new, pids)
+                    metrics["round_wall"] = round_wall
+                    metrics["wall_tps_median"] = round(wall_med, 3) if wall_med is not None else None
+                    metrics["wall_tps_dispersion"] = wall_disp
+                    metrics["notes"] = {
+                        "round_wall": "14*max_new tokens / actual round window "
+                                      "(first host submit to last DONE, measured rounds only)",
+                        "warmup": "round 0 (14 prompts) excluded from measured aggregates/wall",
+                    }
+                summary["metrics"] = metrics
             else:
                 summary["metrics"] = None
                 errors.append("no parsed records")
