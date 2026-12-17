@@ -5305,9 +5305,14 @@ void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts
 // PP2 prototype driver: sequential 20+20 schedule over two Qwen4IQEngine ranks.
 // Stage0 (GPU0) owns layers [0,20), PLE and embedding and never runs LM head.
 // Stage1 (GPU1) owns layers [20,40), repeats input norm, runs output HC/LM head.
-// The only inter-stage state is BF16 d_hyper (B*16384 bytes) copied through one
-// cudaHostAllocPortable buffer with D2H stream sync followed by H2D; the H2D
-// event is synchronized before the pinned buffer is reused.
+// The only inter-stage state is BF16 d_hyper (B*16384 bytes). With direct NVLink
+// P2P enabled (Q4SM_PP2_P2P=1 default when cudaDeviceCanAccessPeer and
+// cudaDeviceEnablePeerAccess succeed) it is copied with cudaMemcpyPeerAsync on
+// the stage1 stream with cross-device events; split DFlash2 verify/commit also
+// peer-copy their stage0->stage1 control buffers. Otherwise (Q4SM_PP2_P2P=0 or
+// peer access unavailable) it falls back to the host-staging path: D2H stream
+// sync into one cudaHostAllocPortable buffer followed by H2D; the H2D event is
+// synchronized before the pinned buffer is reused.
 // ============================================================================
 struct PP2Runner {
     Qwen4IQEngine* stages[2] = {nullptr, nullptr};
@@ -5321,6 +5326,11 @@ struct PP2Runner {
     int max_seq = 0;
     bool overlap = false;
     bool dflash_mode = false;
+    // Direct NVLink P2P transport (auto fallback to host staging).
+    bool p2p_enabled = false;
+    cudaEvent_t ev_p2p_src = nullptr; // stage0 source ready (recorded on device 0)
+    cudaEvent_t ev_p2p_dst = nullptr; // stage1 destination consumed (recorded on device 1)
+    cudaEvent_t ev_ctl_src = nullptr; // stage0 control buffer ready (recorded on device 0)
     uint64_t spec_steps = 0;
     uint64_t spec_acc = 0;
     // EXP-011 diagnostic window timing (OFF by default; env Q4SM_SM75_WINDOW_TIMING=1)
@@ -5380,6 +5390,15 @@ struct PP2Runner {
                 if (ot_ev1a[i]) (void)cudaEventDestroy(ot_ev1a[i]);
                 if (ot_ev1b[i]) (void)cudaEventDestroy(ot_ev1b[i]);
             }
+        }
+        if (ev_p2p_src || ev_ctl_src) {
+            if (stages[0]) (void)cudaSetDevice(stages[0]->cuda_device);
+            if (ev_p2p_src) (void)cudaEventDestroy(ev_p2p_src);
+            if (ev_ctl_src) (void)cudaEventDestroy(ev_ctl_src);
+        }
+        if (ev_p2p_dst) {
+            if (stages[1]) (void)cudaSetDevice(stages[1]->cuda_device);
+            (void)cudaEventDestroy(ev_p2p_dst);
         }
         if (h_hyper) (void)cudaFreeHost(h_hyper);
         if (h_tokens_pin) (void)cudaFreeHost(h_tokens_pin);
@@ -5502,6 +5521,62 @@ struct PP2Runner {
             CUDA_CHECK(cudaHostAlloc(&h_tree_pin, sizeof(TreeSpecIQ), cudaHostAllocPortable));
         select_stage(1);
         CUDA_CHECK(cudaEventCreateWithFlags(&ev_h2d, cudaEventDisableTiming));
+        // Direct NVLink P2P transport: Q4SM_PP2_P2P=1|0 (default 1).
+        // If peer access is unavailable or cannot be enabled, automatically
+        // fall back to the portable pinned host-staging path.
+        bool p2p_req = true;
+        if (const char* pv = std::getenv("Q4SM_PP2_P2P")) {
+            std::string s(pv);
+            for (char& ch : s) ch = (char)std::tolower((unsigned char)ch);
+            if (s.empty()) p2p_req = true;
+            else if (s == "0" || s == "false" || s == "no" || s == "off") p2p_req = false;
+            else if (s == "1" || s == "true" || s == "yes" || s == "on") p2p_req = true;
+            else {
+                std::fprintf(stderr, "ERROR: Q4SM_PP2_P2P must be a boolean: 0/1, "
+                                     "true/false, yes/no, or on/off (got '%s').\n", pv);
+                std::exit(1);
+            }
+        }
+        int can01 = 0, can10 = 0;
+        if (p2p_req) {
+            select_stage(0);
+            cudaError_t e = cudaDeviceCanAccessPeer(&can01, 0, 1);
+            if (e != cudaSuccess) { (void)cudaGetLastError(); can01 = 0; }
+            select_stage(1);
+            e = cudaDeviceCanAccessPeer(&can10, 1, 0);
+            if (e != cudaSuccess) { (void)cudaGetLastError(); can10 = 0; }
+        }
+        bool p2p_ok = p2p_req && can01 && can10;
+        if (p2p_ok) {
+            select_stage(0);
+            cudaError_t e0 = cudaDeviceEnablePeerAccess(1, 0);
+            if (e0 == cudaErrorPeerAccessAlreadyEnabled) { (void)cudaGetLastError(); e0 = cudaSuccess; }
+            select_stage(1);
+            cudaError_t e1 = cudaDeviceEnablePeerAccess(0, 0);
+            if (e1 == cudaErrorPeerAccessAlreadyEnabled) { (void)cudaGetLastError(); e1 = cudaSuccess; }
+            if (e0 != cudaSuccess || e1 != cudaSuccess) {
+                std::printf("[PP2] peer access enable failed (dev0->1: %s; dev1->0: %s); "
+                            "falling back to host-staging\n",
+                            cudaGetErrorString(e0), cudaGetErrorString(e1));
+                if (e0 != cudaSuccess) (void)cudaGetLastError();
+                if (e1 != cudaSuccess) (void)cudaGetLastError();
+                p2p_ok = false;
+            }
+        }
+        p2p_enabled = p2p_ok;
+        if (p2p_enabled) {
+            select_stage(0);
+            CUDA_CHECK(cudaEventCreateWithFlags(&ev_p2p_src, cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&ev_ctl_src, cudaEventDisableTiming));
+            select_stage(1);
+            CUDA_CHECK(cudaEventCreateWithFlags(&ev_p2p_dst, cudaEventDisableTiming));
+            std::printf("[PP2] transport: direct P2P NVLink (cudaMemcpyPeerAsync; "
+                        "Q4SM_PP2_P2P=1; can01=%d can10=%d)\n", can01, can10);
+        } else {
+            const char* why = !p2p_req ? "Q4SM_PP2_P2P=0" : "peer access unavailable";
+            std::printf("[PP2] transport: host-staging fallback (%s; can01=%d can10=%d)\n",
+                        why, can01, can10);
+        }
         const char* wt_env = std::getenv("Q4SM_SM75_WINDOW_TIMING");
         window_timing = wt_env && wt_env[0] && std::strcmp(wt_env, "0") != 0;
         if (window_timing) {
@@ -5532,9 +5607,9 @@ struct PP2Runner {
             std::printf("[PP2] overlap trace ON (diagnostic Q4SM_PP2_OVERLAP_TRACE; "
                         "per-device event elapsed + shared CPU monotonic timeline; JSON OT/OS lines)\n");
         }
-        std::printf("[PP2] runner ready: one portable pinned bridge %zu bytes (B<=%d, 16384 B/row), "
-                    "20+20 stages overlap=%d dflash=%d\n",
-                    h_hyper_bytes, pf_chunk, (int)overlap, (int)dflash_mode);
+        std::printf("[PP2] runner ready: portable pinned bridge %zu bytes (B<=%d, 16384 B/row), "
+                    "20+20 stages overlap=%d dflash=%d p2p=%d\n",
+                    h_hyper_bytes, pf_chunk, (int)overlap, (int)dflash_mode, (int)p2p_enabled);
         std::fflush(stdout);
     }
 
@@ -5574,6 +5649,28 @@ struct PP2Runner {
         const double t0 = wt ? now_sec() : 0.0;
         wait_h2d_done();
         const double t1 = wt ? now_sec() : 0.0;
+        if (p2p_enabled) {
+            // Direct stage0->stage1 NVLink copy on the stage1 stream. The
+            // source event orders the copy after stage0 forward; the
+            // destination event makes stage0's next forward wait until the
+            // copy has consumed d_hyper (single-buffer ping-pong ordering,
+            // preserving one-fragment prefill overlap).
+            select_stage(0);
+            CUDA_CHECK(cudaEventRecord(ev_p2p_src, stages[0]->stream));
+            const double t2 = wt ? now_sec() : 0.0;
+            select_stage(1);
+            CUDA_CHECK(cudaStreamWaitEvent(stages[1]->stream, ev_p2p_src, 0));
+            CUDA_CHECK(cudaMemcpyPeerAsync(stages[1]->d_hyper, 1,
+                                           stages[0]->d_hyper, 0, bytes,
+                                           stages[1]->stream));
+            CUDA_CHECK(cudaEventRecord(ev_p2p_dst, stages[1]->stream));
+            select_stage(0);
+            CUDA_CHECK(cudaStreamWaitEvent(stages[0]->stream, ev_p2p_dst, 0));
+            if (wt) {
+                wt[0] = t0; wt[1] = t1; wt[2] = t2; wt[3] = now_sec();
+            }
+            return;
+        }
         select_stage(0);
         CUDA_CHECK(cudaMemcpyAsync(h_hyper, stages[0]->d_hyper, bytes,
                                    cudaMemcpyDeviceToHost, stages[0]->stream));
@@ -5585,7 +5682,7 @@ struct PP2Runner {
         CUDA_CHECK(cudaEventRecord(ev_h2d, stages[1]->stream));
         h2d_pending = true;
         if (wt) {
-            wt[0] = t0; wt[1] = t1; wt[2] = t2; wt[3] = wt ? now_sec() : 0.0;
+            wt[0] = t0; wt[1] = t1; wt[2] = t2; wt[3] = now_sec();
         }
     }
 
@@ -5754,11 +5851,24 @@ struct PP2Runner {
         double tt[4] = {0.0, 0.0, 0.0, 0.0};
         transfer_hyper(T, wt ? tt : nullptr);
         select_stage(1);
-        CUDA_CHECK(cudaMemcpyAsync(s1->d_pos, &cur_pos, sizeof(int),
-                                   cudaMemcpyHostToDevice, s1->stream));
-        if (use_tree) {
-            CUDA_CHECK(cudaMemcpyAsync(s1->d_tree_spec, tree_host, sizeof(TreeSpecIQ),
+        if (p2p_enabled) {
+            // Split verify: stage0 already received pos/tree from host on its
+            // stream before the d_hyper source event; the stage1 stream waited
+            // on that event inside transfer_hyper(), so peer-copy the shared
+            // control state directly over NVLink instead of duplicating H2D.
+            CUDA_CHECK(cudaMemcpyPeerAsync(s1->d_pos, 1, s0->d_pos, 0,
+                                           sizeof(int), s1->stream));
+            if (use_tree) {
+                CUDA_CHECK(cudaMemcpyPeerAsync(s1->d_tree_spec, 1, s0->d_tree_spec, 0,
+                                               sizeof(TreeSpecIQ), s1->stream));
+            }
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(s1->d_pos, &cur_pos, sizeof(int),
                                        cudaMemcpyHostToDevice, s1->stream));
+            if (use_tree) {
+                CUDA_CHECK(cudaMemcpyAsync(s1->d_tree_spec, tree_host, sizeof(TreeSpecIQ),
+                                           cudaMemcpyHostToDevice, s1->stream));
+            }
         }
         cudaGraphExec_t g1 = pick_graph(s1);
         if (g1 != nullptr) CUDA_CHECK(cudaGraphLaunch(g1, s1->stream));
@@ -6070,6 +6180,8 @@ struct PP2Runner {
             if (is_tree_step) {
                 CUDA_CHECK(cudaMemcpyAsync(s0->d_commit_path, h_cpath, 8 * sizeof(int8_t),
                                            cudaMemcpyHostToDevice, s0->stream));
+                if (p2p_enabled)
+                    CUDA_CHECK(cudaEventRecord(ev_ctl_src, s0->stream));
             }
             if (wt_on) CUDA_CHECK(cudaEventRecord(wt_ev0a, s0->stream));
             wt_c0_t0 = wt_on ? now_sec() : 0.0;
@@ -6078,8 +6190,17 @@ struct PP2Runner {
             if (wt_on) CUDA_CHECK(cudaEventRecord(wt_ev0b, s0->stream));
             select_stage(1);
             if (is_tree_step) {
-                CUDA_CHECK(cudaMemcpyAsync(s1->d_commit_path, h_cpath, 8 * sizeof(int8_t),
-                                           cudaMemcpyHostToDevice, s1->stream));
+                if (p2p_enabled) {
+                    // Split commit: stage1 commit_path arrives from stage0 over
+                    // NVLink right after the host H2D completes, overlapping
+                    // the stage0 commit kernels.
+                    CUDA_CHECK(cudaStreamWaitEvent(s1->stream, ev_ctl_src, 0));
+                    CUDA_CHECK(cudaMemcpyPeerAsync(s1->d_commit_path, 1, s0->d_commit_path, 0,
+                                                   8 * sizeof(int8_t), s1->stream));
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(s1->d_commit_path, h_cpath, 8 * sizeof(int8_t),
+                                               cudaMemcpyHostToDevice, s1->stream));
+                }
             }
             if (wt_on) CUDA_CHECK(cudaEventRecord(wt_ev1a, s1->stream));
             wt_c1_t0 = wt_on ? now_sec() : 0.0;
@@ -6463,8 +6584,8 @@ int main(int argc, char** argv) {
         }
         PP2Runner runner(s0.get(), s1.get(), pp2_overlap, pp2_dflash);
         runner.init();
-        std::printf("PP2_ACTIVE split=20+20 %s sm75 overlap=%d\n",
-                    pp2_dflash ? "dflash2" : "nospec", (int)pp2_overlap);
+        std::printf("PP2_ACTIVE split=20+20 %s sm75 overlap=%d p2p=%d\n",
+                    pp2_dflash ? "dflash2" : "nospec", (int)pp2_overlap, (int)runner.p2p_enabled);
         std::fflush(stdout);
 
         std::vector<int64_t> pp2_stop_ids = parse_i64_csv(stop_str);
