@@ -298,6 +298,10 @@ class Progress:
             self.log.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
             self.log.flush()
 
+    def flush(self):
+        with self.lock:
+            self.log.flush()
+
     def close(self):
         self.log.flush()
         self.log.close()
@@ -714,6 +718,262 @@ def summarize_replicas(records, prompts, max_new, mode):
     }
 
 
+def load_soak_reference(path, prompts, max_new, mode):
+    p = Path(path)
+    if not p.is_file():
+        raise RuntimeError(f"soak reference responses not found: {p}")
+    ref = {}
+    for lineno, line in enumerate(p.read_text().splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError as e:
+            raise RuntimeError(f"soak reference {p}:{lineno}: bad JSON: {e}") from e
+        if rec.get("mode") not in (None, mode):
+            raise RuntimeError(f"soak reference mode {rec.get('mode')!r} != {mode!r}")
+        pi = rec.get("prompt_index")
+        if not isinstance(pi, int) or not (0 <= pi < len(prompts)):
+            raise RuntimeError(f"soak reference {p}:{lineno}: invalid prompt_index {pi!r}")
+        if rec.get("prompt_id") != prompts[pi]["prompt_id"]:
+            raise RuntimeError(f"soak reference {p}:{lineno}: prompt_id mismatch for index {pi}")
+        ids = rec.get("output_ids")
+        if not isinstance(ids, list) or len(ids) != max_new or rec.get("ntokens") != max_new:
+            raise RuntimeError(f"soak reference {p}:{lineno}: expected {max_new} output IDs")
+        try:
+            ids = [int(x) for x in ids]
+        except (TypeError, ValueError) as e:
+            raise RuntimeError(f"soak reference {p}:{lineno}: non-integer output IDs") from e
+        if pi in ref and ref[pi] != ids:
+            raise RuntimeError(f"soak reference {p}: inconsistent IDs across rows for prompt {pi}")
+        ref[pi] = ids
+    missing = [i for i in range(len(prompts)) if i not in ref]
+    if missing:
+        raise RuntimeError(f"soak reference {p}: missing prompts {missing}")
+    return ref
+
+
+def reference_check_ids(rec, ref_map):
+    got = rec["output_ids"]
+    exp = ref_map[rec["prompt_index"]]
+    if len(got) != len(exp):
+        return False, min(len(got), len(exp)), None, None
+    for i, (a, b) in enumerate(zip(got, exp)):
+        if a != b:
+            return False, i, exp[i], a
+    return True, None, None, None
+
+
+def soak_round_worker(proc, args, prompts, id_lists, rnd, deadline, barrier, progress, ref_map):
+    mismatches = []
+    records = []
+    try:
+        barrier.wait(timeout=120)
+        for pi, p in enumerate(prompts):
+            if proc.proc.poll() is not None:
+                raise RuntimeError(f"{proc.id}: engine exited unexpectedly rc={proc.proc.returncode}")
+            ids = id_lists[(rnd % ROUNDS) * len(prompts) + pi]
+            meta = {"layout": "replicas", "transport": "serve-stdin", "mode": args.mode,
+                    "round": rnd, "prompt_index": pi, "prompt_id": p["prompt_id"],
+                    "task_type": p["task_type"], "prompt_len": p["prompt_len"]}
+            rec = proc.request(args.mode, args.max_new, ids, deadline, meta)
+            ok, diff_idx, exp_tok, got_tok = reference_check_ids(rec, ref_map)
+            rec["reference_match"] = ok
+            rec["reference_first_diff_index"] = diff_idx
+            if not ok:
+                mm = {"round": rnd, "process": proc.id, "prompt_index": pi,
+                      "prompt_id": p["prompt_id"], "first_diff_index": diff_idx,
+                      "expected": exp_tok, "got": got_tok}
+                mismatches.append(mm)
+            progress.append(rec)
+            records.append(rec)
+        return records, mismatches, None
+    except Exception as e:
+        return records, mismatches, f"{proc.id} round {rnd}: {type(e).__name__}: {e}"
+
+
+def build_soak_round_row(rnd, recs, prompts, max_new, origin):
+    per_process = {}
+    per_process_wall = {}
+    per_process_wall_tps = {}
+    for pid in ("gpu0", "gpu1"):
+        pr = [r for r in recs if r["process"] == pid]
+        first = min(r["submitted"] for r in pr)
+        last = max(r["finished"] for r in pr)
+        pwall = last - first
+        agg = ratio_sums(pr, max_new)
+        per_process[pid] = agg
+        per_process_wall[pid] = round(pwall, 6)
+        per_process_wall_tps[pid] = round(len(prompts) * max_new / pwall, 3) if pwall > 0 else None
+    first = min(r["submitted"] for r in recs)
+    last = max(r["finished"] for r in recs)
+    wall = last - first
+    total_tokens = len(recs) * max_new
+    sum_active = {}
+    for key in ("decode_tps", "prefill_tps", "e2e_tps"):
+        sum_active[key] = round(sum(per_process[p].get(key) or 0.0 for p in ("gpu0", "gpu1")), 3)
+    row = {
+        "round": rnd,
+        "requests": len(recs),
+        "total_tokens": total_tokens,
+        "wall_s": round(wall, 6),
+        "wall_tps": round(total_tokens / wall, 3) if wall > 0 else None,
+        "start_rel_s": round(first - origin, 6) if origin is not None else None,
+        "end_rel_s": round(last - origin, 6) if origin is not None else None,
+        "per_process_wall_s": per_process_wall,
+        "per_process_wall_tps": per_process_wall_tps,
+        "per_process": per_process,
+        "sum_active": sum_active,
+    }
+    return row
+
+
+def stats_summary(vals):
+    vals = [v for v in vals if v is not None]
+    if not vals:
+        return {"median": None, "min": None, "max": None, "dispersion": None}
+    med = statistics.median(vals)
+    return {"median": round(med, 6), "min": round(min(vals), 6), "max": round(max(vals), 6),
+            "dispersion": round((max(vals) - min(vals)) / med, 6) if med else None}
+
+
+def summarize_soak(rows, warmup_row, args, prompts, max_new, mismatches, ref_info, aborted):
+    total_tokens = sum(r["total_tokens"] for r in rows)
+    elapsed_s = max((r["end_rel_s"] for r in rows if r["end_rel_s"] is not None), default=0.0)
+    dispersion = {
+        "wall_tps": stats_summary([r["wall_tps"] for r in rows]),
+        "wall_s": stats_summary([r["wall_s"] for r in rows]),
+        "sum_active": {k: stats_summary([r["sum_active"].get(k) for r in rows])
+                       for k in ("decode_tps", "prefill_tps", "e2e_tps")},
+        "per_process": {},
+    }
+    for pid in ("gpu0", "gpu1"):
+        d = {k: stats_summary([r["per_process"][pid].get(k) for r in rows])
+             for k in ("decode_tps", "prefill_tps", "e2e_tps", "ttft_s", "avg_accept")}
+        d["wall_tps"] = stats_summary([r["per_process_wall_tps"].get(pid) for r in rows])
+        dispersion["per_process"][pid] = d
+    return {
+        "mode": "soak",
+        "target_seconds": args.soak_seconds,
+        "elapsed_s": round(elapsed_s, 6),
+        "measured_rounds": len(rows),
+        "requests_measured": len(rows) * 2 * len(prompts),
+        "requests_warmup": len(prompts) * 2 if warmup_row is not None else 0,
+        "total_tokens": total_tokens,
+        "wall_tps_soak": round(total_tokens / elapsed_s, 3) if elapsed_s > 0 else None,
+        "aborted": aborted,
+        "rounds": rows,
+        "warmup": warmup_row,
+        "dispersion": dispersion,
+        "reference": {
+            **ref_info,
+            "mismatch_count": len(mismatches),
+            "mismatches": mismatches,
+        },
+        "notes": {
+            "wall": "real common round window min(submitted) to max(finished) across both replicas; "
+                    "time.monotonic() host timestamps in every response record",
+            "soak_stop": "warmup round 0 + whole measured rounds until "
+                         "(last_finished - first_submitted of first measured round) >= target_seconds",
+            "rounds": "per-round combined and per-process active speeds + wall; "
+                      "dispersion=(max-min)/median over all measured rounds",
+            "reference": "every response ID including warmup checked against single-card reference",
+        },
+    }
+
+
+def run_soak_replicas(args, commands, envs, out_dir, prompts, id_lists, manifest_procs,
+                      progress, errors, numa_descs, ref_map, ref_info):
+    deadline = time.monotonic() + args.timeout
+    procs = []
+    measured_rows = []
+    warmup_row = None
+    mismatches_all = []
+    aborted = False
+    try:
+        for idx in range(2):
+            pid = f"gpu{idx}"
+            raw_path = out_dir / "raw" / f"{pid}.serve-stdin.log"
+            proc = EngineProcess(pid, idx, str(idx), commands[idx], envs[idx], raw_path, args.timeout)
+            manifest_procs.append({"id": pid, "gpu": idx, "visible_devices": str(idx),
+                                   "command": [str(x) for x in commands[idx]],
+                                   "numa_policy": numa_descs[idx], "raw_log": str(raw_path),
+                                   "rc": None})
+            procs.append(proc)
+        for proc in procs:
+            proc.wait_ready(deadline)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            rnd = 0
+            soak_start = None
+            while True:
+                if rnd > 0:
+                    for proc in procs:
+                        rc = proc.proc.poll()
+                        if rc is not None:
+                            raise RuntimeError(f"{proc.id}: engine exited prematurely rc={rc}")
+                barrier = threading.Barrier(3)
+                futures = [pool.submit(soak_round_worker, proc, args, prompts, id_lists,
+                                       rnd, deadline, barrier, progress, ref_map) for proc in procs]
+                try:
+                    barrier.wait(timeout=120)
+                except threading.BrokenBarrierError:
+                    errors.append(f"round {rnd}: barrier failed")
+                    aborted = True
+                    break
+                round_recs = []
+                round_mism = []
+                round_errors = []
+                for fut in futures:
+                    recs, mism, err = fut.result()
+                    round_recs.extend(recs)
+                    round_mism.extend(mism)
+                    if err:
+                        round_errors.append(err)
+                for mm in round_mism:
+                    errors.append(
+                        f"round {rnd} {mm['process']} prompt {mm['prompt_index']} "
+                        f"({mm['prompt_id']}): reference ID mismatch at index "
+                        f"{mm['first_diff_index']} expected {mm['expected']} got {mm['got']}")
+                    mismatches_all.append(mm)
+                if round_errors or len(round_recs) != 2 * len(prompts):
+                    errors.extend(round_errors)
+                    errors.append(f"round {rnd}: incomplete/aborted round "
+                                  f"({len(round_recs)}/{2 * len(prompts)} responses)")
+                    aborted = True
+                    break
+                # round boundary: both workers finished, flush archive streams
+                progress.flush()
+                for proc in procs:
+                    proc.raw.flush()
+                if rnd == 0:
+                    warmup_row = build_soak_round_row(0, round_recs, prompts, args.max_new, None)
+                    warmup_row["reference_mismatches"] = len(round_mism)
+                else:
+                    first = min(r["submitted"] for r in round_recs)
+                    if soak_start is None:
+                        soak_start = first
+                    row = build_soak_round_row(rnd, round_recs, prompts, args.max_new, soak_start)
+                    row["reference_mismatches"] = len(round_mism)
+                    measured_rows.append(row)
+                    last = max(r["finished"] for r in round_recs)
+                    if last - soak_start >= args.soak_seconds:
+                        break
+                rnd += 1
+    finally:
+        for proc, info in zip(procs, manifest_procs):
+            premature = proc.proc.poll()
+            proc.close()
+            info["rc"] = proc.rc
+            if premature is not None:
+                errors.append(f"{proc.id}: engine exited prematurely before QUIT rc={premature}")
+            elif proc.rc != 0:
+                errors.append(f"{proc.id}: engine exited rc={proc.rc}")
+    metrics = summarize_soak(measured_rows, warmup_row, args, prompts, args.max_new,
+                             mismatches_all, ref_info, aborted)
+    metrics["requests_total"] = metrics["requests_measured"] + metrics["requests_warmup"]
+    return metrics
+
+
 def parse_args():
     p = argparse.ArgumentParser(description="Two-GPU E2E panel runner inside gpu_run.sh lock")
     p.add_argument("--mode", required=True, choices=("nospec", "dflash2"))
@@ -733,6 +993,11 @@ def parse_args():
     p.add_argument("--transport", choices=("ids-file", "serve-stdin"), default=None)
     p.add_argument("--numa", choices=("auto", "none"), default="auto",
                    help="auto: numactl --cpunodebind=N --preferred=N for single/replicas")
+    p.add_argument("--soak-seconds", type=float, default=0.0,
+                   help="soak mode (replicas/serve-stdin only): after warmup run whole measured "
+                        "rounds until elapsed >= seconds; 0 keeps normal 4-round panel")
+    p.add_argument("--reference-responses", default=None,
+                   help="single-card reference responses.jsonl for per-response ID check in soak mode")
     args = p.parse_args()
     if args.layout == "replicas":
         if args.transport not in (None, "serve-stdin"):
@@ -744,6 +1009,17 @@ def parse_args():
         raise SystemExit("--mode dflash2 requires --dflash")
     if args.max_new < 1 or args.timeout <= 0:
         raise SystemExit("invalid max-new/timeout")
+    if args.soak_seconds < 0:
+        raise SystemExit("--soak-seconds must be >= 0")
+    if args.soak_seconds > 0:
+        if args.layout != "replicas":
+            raise SystemExit("--soak-seconds is supported only with --layout replicas")
+        if not args.reference_responses:
+            raise SystemExit("--soak-seconds requires --reference-responses PATH")
+        if args.timeout <= args.soak_seconds + 60.0:
+            raise SystemExit("--soak-seconds requires --timeout > soak duration + 60s load margin")
+    elif args.reference_responses:
+        raise SystemExit("--reference-responses requires --soak-seconds")
     return args
 
 
@@ -792,11 +1068,18 @@ def main():
     args.ple = Path(args.ple).resolve(strict=True)
     if args.dflash:
         args.dflash = Path(args.dflash).resolve(strict=True)
+    if args.reference_responses:
+        try:
+            args.reference_responses = Path(args.reference_responses).resolve(strict=True)
+        except OSError as e:
+            print(f"error: reference responses not found: {e}", file=sys.stderr)
+            return 2
     if not args.engine.is_file() or not os.access(args.engine, os.X_OK):
         print(f"error: engine not executable: {args.engine}", file=sys.stderr)
         return 2
-    for label, path in (("model", args.model), ("ple", args.ple), ("dflash", args.dflash)):
-        if path is not None and not path.is_file():
+    for label, path in (("model", args.model), ("ple", args.ple),
+                        ("dflash", args.dflash), ("reference", args.reference_responses)):
+        if path is not None and not Path(path).is_file():
             print(f"error: {label} not found: {path}", file=sys.stderr)
             return 2
     try:
@@ -819,7 +1102,8 @@ def main():
             "model": file_info(args.model), "ple": file_info(args.ple),
             "dflash": file_info(args.dflash) if args.dflash else None,
         },
-        "args": {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()},
+        "args": {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()
+                 if not (not args.soak_seconds and k in ("soak_seconds", "reference_responses"))},
         "processes": [],
         "errors": errors,
     }
@@ -832,6 +1116,14 @@ def main():
         summary["protocol_info"] = proto_info
         ids_rounds = Path(args.prompts_dir).resolve() / "panel-ids-rounds.txt"
         max_new = args.max_new
+        soak_ref_map = None
+        soak_ref_info = None
+        if args.soak_seconds > 0:
+            soak_ref_info = dict(file_info(args.reference_responses),
+                                 sha256=sha256_file(args.reference_responses))
+            manifest["soak_reference"] = soak_ref_info
+            summary["soak_seconds"] = args.soak_seconds
+            soak_ref_map = load_soak_reference(args.reference_responses, prompts, max_new, args.mode)
         deadline = time.monotonic() + args.timeout
         nodes = {}
         if args.numa == "auto" and args.layout != "pp2":
@@ -898,15 +1190,23 @@ def main():
             manifest_procs = []
             summary["gpus"] = [0, 1]
             summary["visible_devices"] = ["0", "1"]
-            records = run_replicas(args, commands, envs, out_dir, prompts, id_lists,
-                                   manifest_procs, progress, errors, texts)
-            manifest["processes"].extend(manifest_procs)
-            if records:
-                summary["metrics"] = {"replicas": summarize_replicas(records, prompts, max_new, args.mode)}
+            if args.soak_seconds > 0:
+                soak_metrics = run_soak_replicas(
+                    args, commands, envs, out_dir, prompts, id_lists, manifest_procs,
+                    progress, errors, texts, soak_ref_map, soak_ref_info)
+                manifest["processes"].extend(manifest_procs)
+                summary["metrics"] = {"replicas": soak_metrics}
+                summary["records"] = soak_metrics.get("requests_total", 0)
             else:
-                summary["metrics"] = None
-                errors.append("no parsed replica records")
-            summary["records"] = len(records)
+                records = run_replicas(args, commands, envs, out_dir, prompts, id_lists,
+                                       manifest_procs, progress, errors, texts)
+                manifest["processes"].extend(manifest_procs)
+                if records:
+                    summary["metrics"] = {"replicas": summarize_replicas(records, prompts, max_new, args.mode)}
+                else:
+                    summary["metrics"] = None
+                    errors.append("no parsed replica records")
+                summary["records"] = len(records)
     except Exception as e:
         errors.append(f"{type(e).__name__}: {e}")
     finally:
