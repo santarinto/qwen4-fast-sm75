@@ -176,7 +176,7 @@ __global__ void control_iadd_kernel(uint32_t iters, uint64_t* out_cycles, uint64
     uint32_t x = lane;
     __syncwarp();
     const uint64_t t0 = read_clock64();
-#pragma unroll 1
+#pragma unroll 16
     for (uint32_t i = 0; i < iters; ++i) {
         asm volatile("add.u32 %0, %0, 1;" : "+r"(x));
     }
@@ -205,15 +205,26 @@ __global__ void mma_f16_kernel(int iters, uint64_t* out_cycles, uint64_t* out_re
         d[c][0] = d[c][1] = d[c][2] = d[c][3] = 0.0f;
     __syncwarp();
     const uint64_t t0 = read_clock64();
-#pragma unroll 1
-    for (int i = 0; i < iters; ++i) {
-#pragma unroll
-        for (int c = 0; c < CHAINS; ++c) {
+    if constexpr (CHAINS == 1) {
+#pragma unroll 16
+        for (int i = 0; i < iters; ++i) {
             asm volatile(
                 "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
                 "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
-                : "+f"(d[c][0]), "+f"(d[c][1]), "+f"(d[c][2]), "+f"(d[c][3])
+                : "+f"(d[0][0]), "+f"(d[0][1]), "+f"(d[0][2]), "+f"(d[0][3])
                 : "r"(a0), "r"(a1), "r"(b0));
+        }
+    } else {
+#pragma unroll 1
+        for (int i = 0; i < iters; ++i) {
+#pragma unroll
+            for (int c = 0; c < CHAINS; ++c) {
+                asm volatile(
+                    "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
+                    : "+f"(d[c][0]), "+f"(d[c][1]), "+f"(d[c][2]), "+f"(d[c][3])
+                    : "r"(a0), "r"(a1), "r"(b0));
+            }
         }
     }
     float lane_sum = 0.0f;
@@ -239,15 +250,26 @@ __global__ void mma_s8_kernel(int iters, uint64_t* out_cycles, uint64_t* out_res
     for (int c = 0; c < CHAINS; ++c) d[c][0] = d[c][1] = 0;
     __syncwarp();
     const uint64_t t0 = read_clock64();
-#pragma unroll 1
-    for (int i = 0; i < iters; ++i) {
-#pragma unroll
-        for (int c = 0; c < CHAINS; ++c) {
+    if constexpr (CHAINS == 1) {
+#pragma unroll 16
+        for (int i = 0; i < iters; ++i) {
             asm volatile(
                 "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 "
                 "{%0, %1}, {%2}, {%3}, {%0, %1};"
-                : "+r"(d[c][0]), "+r"(d[c][1])
+                : "+r"(d[0][0]), "+r"(d[0][1])
                 : "r"(a), "r"(b));
+        }
+    } else {
+#pragma unroll 1
+        for (int i = 0; i < iters; ++i) {
+#pragma unroll
+            for (int c = 0; c < CHAINS; ++c) {
+                asm volatile(
+                    "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 "
+                    "{%0, %1}, {%2}, {%3}, {%0, %1};"
+                    : "+r"(d[c][0]), "+r"(d[c][1])
+                    : "r"(a), "r"(b));
+            }
         }
     }
     int32_t lane_sum = 0;
@@ -285,7 +307,7 @@ __global__ void ldmatrix_dep_kernel(uint32_t iters, uint64_t* out_cycles,
     uint32_t r0 = 0, r1 = 0, r2 = 0, r3 = 0;
     __syncwarp();
     const uint64_t t0 = read_clock64();
-#pragma unroll 1
+#pragma unroll 16
     for (uint32_t i = 0; i < iters; ++i) {
         ldmatrix_x4(r0, r1, r2, r3, addr);
         uint32_t mask;
@@ -349,7 +371,7 @@ __global__ void chase_global_kernel(uint64_t base_addr, uint32_t steps,
     uint64_t addr = base_addr;
     __syncwarp();
     const uint64_t t0 = read_clock64();
-#pragma unroll 1
+#pragma unroll 16
     for (uint32_t i = 0; i < steps; ++i) {
         uint64_t next;
         if (USE_CA)
@@ -381,7 +403,7 @@ __global__ void chase_shared_kernel(const uint32_t* next_idx, uint32_t elements,
     uint32_t addr = base;  // node perm[0] = 0
     __syncwarp();
     const uint64_t t0 = read_clock64();
-#pragma unroll 1
+#pragma unroll 16
     for (uint32_t i = 0; i < steps; ++i) {
         uint32_t next;
         asm volatile("ld.shared.u32 %0, [%1];" : "=r"(next) : "r"(addr));
