@@ -13,6 +13,7 @@ into a single 64-byte-aligned flat binary (.q4iq) with ZERO re-quantization loss
   - Optionally packs refusal control vector (qwen4-35b-a3b-cvec-nht.gguf) into unit directions + scales.
 """
 import argparse
+import json
 import mmap
 import os
 import struct
@@ -216,18 +217,41 @@ def gguf_tensor_to_bf16_chunks(mv: memoryview, ggml_type: int, c_shape):
 
 
 class GGUFReaderFast:
-    """Minimal zero-dependency mmap GGUF v3 reader."""
-    def __init__(self, path: str):
-        self.path = path
-        self.f = open(path, "rb")
+    """Minimal zero-dependency mmap GGUF v3 reader for one shard."""
+    def __init__(self, path: str, shard_index: int = 0):
+        self.path = str(path)
+        self.shard_index = int(shard_index)
+        if not os.path.isfile(self.path):
+            raise ValueError(f"GGUF file not found: {self.path}")
+        self.file_size = os.path.getsize(self.path)
+        if self.file_size < 24:
+            raise ValueError(f"GGUF file too small: {self.path}")
+        self.f = open(self.path, "rb")
         self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ)
         self.kv = {}
         self.tensors = {}
-        self._parse()
+        self.tensor_table = {}
+        self.data_start = 0
+        self.alignment = 32
+        self.split_no = None
+        self.split_count = None
+        self.split_tensors = None
+        try:
+            self._parse()
+        except Exception:
+            try:
+                self.mm.close()
+            finally:
+                self.f.close()
+            raise
 
     def _read_str(self, off):
+        if off < 0 or off + 8 > self.file_size:
+            raise ValueError(f"truncated GGUF string offset in {self.path}")
         l = struct.unpack_from("<Q", self.mm, off)[0]
         off += 8
+        if l > self.file_size - off:
+            raise ValueError(f"truncated GGUF string in {self.path}")
         return self.mm[off:off + l].decode("utf-8", errors="replace"), off + l
 
     def _read_val(self, off, vt, store=True):
@@ -262,36 +286,71 @@ class GGUFReaderFast:
         raise ValueError(f"Unknown GGUF value type {vt}")
 
     def _parse(self):
-        assert self.mm[:4] == b"GGUF", f"Not a GGUF file: {self.path}"
+        if self.mm[:4] != b"GGUF":
+            raise ValueError(f"Not a GGUF file: {self.path}")
         ver, n_tensors, n_kv = struct.unpack_from("<IQQ", self.mm, 4)
+        if ver != 3:
+            raise ValueError(f"Unsupported GGUF version {ver} in {self.path}")
         off = 24
         for _ in range(n_kv):
             k, off = self._read_str(off)
+            if off + 4 > self.file_size:
+                raise ValueError(f"truncated GGUF KV in {self.path}")
             vt = struct.unpack_from("<I", self.mm, off)[0]
             off += 4
             keep = not k.startswith("tokenizer.")
             val, off = self._read_val(off, vt, store=keep)
+            if off > self.file_size:
+                raise ValueError(f"truncated GGUF KV value in {self.path}")
             if keep:
                 self.kv[k] = val
         align = int(self.kv.get("general.alignment", 32))
+        if align <= 0 or (align & (align - 1)) != 0:
+            raise ValueError(f"invalid general.alignment={align} in {self.path}")
+        self.alignment = align
+        self.split_no = self.kv.get("split.no")
+        self.split_count = self.kv.get("split.count")
+        self.split_tensors = self.kv.get("split.tensors.count")
+        for key, val in (("split.no", self.split_no), ("split.count", self.split_count),
+                         ("split.tensors.count", self.split_tensors)):
+            if val is not None and (not isinstance(val, int) or val < 0):
+                raise ValueError(f"invalid {key}={val!r} in {self.path}")
         t_infos = []
         for _ in range(n_tensors):
             name, off = self._read_str(off)
+            if off + 4 > self.file_size:
+                raise ValueError(f"truncated GGUF tensor info in {self.path}")
             nd = struct.unpack_from("<I", self.mm, off)[0]
             off += 4
+            if nd == 0 or nd > 8 or off + 8 * nd + 12 > self.file_size:
+                raise ValueError(f"invalid GGUF tensor dims in {self.path} for {name}")
             dims = struct.unpack_from(f"<{nd}Q", self.mm, off)
             off += 8 * nd
             tt, toff = struct.unpack_from("<IQ", self.mm, off)
             off += 12
             t_infos.append((name, dims, tt, toff))
         self.data_start = (off + align - 1) & ~(align - 1)
+        if self.data_start > self.file_size:
+            raise ValueError(f"GGUF data start {self.data_start} past EOF {self.file_size} in {self.path}")
         for name, dims, tt, toff in t_infos:
+            if tt not in GGML_INFO:
+                raise ValueError(f"unknown GGML type {tt} for {name} in {self.path}")
             _, bs, nb = GGML_INFO[tt]
             numel = 1
             for d in dims:
-                numel *= d
+                numel *= int(d)
+            if bs <= 0 or numel % bs != 0:
+                raise ValueError(f"invalid numel {numel} for block size {bs}: {name} in {self.path}")
             nbytes = (numel // bs) * nb
-            self.tensors[name] = (dims, tt, self.data_start + toff, nbytes)
+            abs_off = self.data_start + int(toff)
+            if abs_off % align != 0:
+                raise ValueError(f"misaligned tensor {name}: offset {toff} (align {align}) in {self.path}")
+            if abs_off < self.data_start or abs_off + nbytes > self.file_size:
+                raise ValueError(f"tensor {name} out of bounds: [{abs_off},{abs_off + nbytes}) > {self.file_size} in {self.path}")
+            if name in self.tensors:
+                raise ValueError(f"duplicate tensor {name} in {self.path}")
+            self.tensors[name] = (dims, tt, abs_off, nbytes)
+            self.tensor_table[name] = (self.shard_index, self.data_start, int(toff), nbytes, dims, tt)
 
     def get_view(self, name: str) -> memoryview:
         _, _, abs_off, nbytes = self.tensors[name]
@@ -304,6 +363,118 @@ class GGUFReaderFast:
     def close(self):
         self.mm.close()
         self.f.close()
+
+
+class GGUFMultiReader:
+    """Global tensor table over one or more GGUF shards:
+    tensor -> (shard, local data_start, local tensor offset, nbytes, dims, type).
+    Also keeps legacy GGUFReaderFast-compatible .tensors/.kv/.get_view().
+    """
+    def __init__(self, paths):
+        if isinstance(paths, (str, os.PathLike)):
+            paths = [paths]
+        paths = [str(p) for p in paths]
+        if not paths:
+            raise ValueError("empty GGUF shard set")
+        real = [os.path.realpath(p) for p in paths]
+        if len(set(real)) != len(real):
+            raise ValueError("duplicate GGUF shard path in shard set")
+        readers = [GGUFReaderFast(p, i) for i, p in enumerate(paths)]
+        try:
+            if len(readers) == 1:
+                r = readers[0]
+                if r.split_count is not None:
+                    if r.split_count != 1:
+                        raise ValueError(
+                            f"incomplete GGUF split set: split.count={r.split_count}, got 1 shard")
+                    if r.split_no not in (None, 0):
+                        raise ValueError(f"invalid split.no={r.split_no} for single shard")
+                elif r.split_no not in (None, 0):
+                    raise ValueError(f"invalid split.no={r.split_no} without split.count")
+                ordered = readers
+                expected_total = r.split_tensors
+            else:
+                for r in readers:
+                    if r.split_no is None or r.split_count is None or r.split_tensors is None:
+                        raise ValueError(
+                            f"multi-shard GGUF requires split.no/split.count/split.tensors.count "
+                            f"in every shard (missing in {r.path})")
+                counts = {r.split_count for r in readers}
+                if len(counts) != 1 or next(iter(counts)) != len(readers):
+                    raise ValueError(
+                        f"split.count mismatch: shards={len(readers)} metadata={sorted(counts)}")
+                nos = sorted(r.split_no for r in readers)
+                if nos != list(range(len(readers))):
+                    raise ValueError(f"incomplete/duplicate split.no set: {nos}")
+                tcounts = {r.split_tensors for r in readers}
+                if len(tcounts) != 1:
+                    raise ValueError(f"split.tensors.count mismatch across shards: {sorted(tcounts)}")
+                expected_total = next(iter(tcounts))
+                ordered = sorted(readers, key=lambda r: r.split_no)
+                for idx, r in enumerate(ordered):
+                    r.shard_index = idx
+            merged_kv = {}
+            for r in ordered:
+                for k, v in r.kv.items():
+                    if k.startswith("split."):
+                        continue
+                    if k in merged_kv:
+                        if merged_kv[k] != v:
+                            raise ValueError(
+                                f"metadata mismatch for key {k!r} between shards "
+                                f"({r.path})")
+                    else:
+                        merged_kv[k] = v
+            self.kv = merged_kv
+            self.paths = [r.path for r in ordered]
+            self.readers = ordered
+            self.tensors = {}
+            self.tensor_table = {}
+            self._owner = {}
+            for idx, r in enumerate(ordered):
+                for name, (dims, tt, abs_off, nbytes) in r.tensors.items():
+                    if name in self.tensors:
+                        raise ValueError(
+                            f"duplicate tensor {name!r} across shards "
+                            f"{self._owner[name].path} and {r.path}")
+                    _, data_start, rel_off, _, _, _ = r.tensor_table[name]
+                    self.tensors[name] = (dims, tt, abs_off, nbytes)
+                    self.tensor_table[name] = (idx, data_start, rel_off, nbytes, dims, tt)
+                    self._owner[name] = r
+            if expected_total is not None and expected_total != len(self.tensors):
+                raise ValueError(
+                    f"split.tensors.count={expected_total} != collected tensors={len(self.tensors)}")
+        except Exception:
+            for r in readers:
+                try:
+                    r.close()
+                except Exception:
+                    pass
+            raise
+
+    def get_view(self, name: str) -> memoryview:
+        if name not in self._owner:
+            raise KeyError(f"missing tensor {name!r} in GGUF shard set")
+        return self._owner[name].get_view(name)
+
+    def get_bytes(self, name: str) -> bytes:
+        if name not in self._owner:
+            raise KeyError(f"missing tensor {name!r} in GGUF shard set")
+        return self._owner[name].get_bytes(name)
+
+    def close(self):
+        for r in self.readers:
+            try:
+                r.close()
+            except Exception:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
 
 
 class Q4IQWriter:
@@ -354,9 +525,48 @@ class Q4IQWriter:
         print(f"Wrote {self.out_path}: {n} tensors, {total_size / 1e9:.3f} GB ({total_size / (1024**3):.3f} GiB)", flush=True)
 
 
-def pack_target_gguf(gguf_path: str, out_path: str):
+def required_target_tensors():
+    """Tensor names required by pack_target_gguf for the Qwen4 target schema."""
+    req = ["token_embd.weight", "output.weight", "output_hc_norm.weight",
+           "output_hc_down.weight", "output_hc_up.weight",
+           "blk.1.ple_key.weight", "blk.1.ple_value.weight",
+           "blk.1.ple_norm_key.weight", "blk.1.ple_norm_query.weight",
+           "blk.1.ple_norm_conv.weight", "blk.1.ple_conv1d.weight"]
+    for l in range(40):
+        b = f"blk.{l}."
+        req += [b + "hc_attn_norm.weight", b + "hc_attn_down_inject.weight",
+                b + "hc_attn_up.weight", b + "hc_ffn_norm.weight",
+                b + "hc_ffn_down_inject.weight", b + "hc_ffn_up.weight"]
+        if l % 4 != 3:
+            req += [b + "attn_qkv_gate.weight", b + "ssm_beta_alpha.weight",
+                    b + "ssm_conv1d.weight", b + "ssm_a", b + "ssm_dt.bias",
+                    b + "ssm_norm.weight", b + "ssm_out.weight"]
+        else:
+            req += [b + "attn_q.weight", b + "attn_k.weight", b + "attn_v.weight",
+                    b + "attn_q_norm.weight", b + "attn_k_norm.weight",
+                    b + "attn_output.weight", b + "indexer.q_proj.weight",
+                    b + "indexer.k_proj.weight", b + "indexer.q_norm.weight",
+                    b + "indexer.k_norm.weight"]
+        req += [b + "ffn_gate_inp.weight", b + "ffn_gate_inp_shexp.weight",
+                b + "ffn_gate_shexp.weight", b + "ffn_up_shexp.weight",
+                b + "ffn_down_shexp.weight", b + "ffn_gate_exps.weight",
+                b + "ffn_up_exps.weight", b + "ffn_down_exps.weight"]
+    return req
+
+
+def pack_target_gguf(gguf_path, out_path: str):
     t0 = time.perf_counter()
-    r = GGUFReaderFast(gguf_path)
+    r = GGUFMultiReader(gguf_path)
+    required_kv = ["qwen4exp.ple.layer_multipliers", "qwen4exp.ple.head_offsets",
+                   "qwen4exp.ple.head_vocab_sizes"]
+    missing_kv = [k for k in required_kv if k not in r.kv]
+    missing_tensors = [n for n in required_target_tensors() if n not in r.tensors]
+    if missing_kv or missing_tensors:
+        r.close()
+        raise ValueError(
+            f"incomplete target GGUF set: missing {len(missing_kv)} metadata keys "
+            f"{missing_kv[:3]} and {len(missing_tensors)} tensors "
+            f"{missing_tensors[:5]}")
     w = Q4IQWriter(out_path)
 
     def copy_gguf(src_name: str, dst_name: str):
@@ -590,9 +800,105 @@ def pack_cvec_gguf(cvec_gguf: str, out_path: str):
     w.finalize()
 
 
+def validate_target_gguf_set(gguf_paths):
+    """Read-only validation + per-layer Q4IQ memory budget for a single/split GGUF set."""
+    r = GGUFMultiReader(gguf_paths)
+    try:
+        required_kv = ["qwen4exp.ple.layer_multipliers", "qwen4exp.ple.head_offsets",
+                       "qwen4exp.ple.head_vocab_sizes"]
+        missing_kv = [k for k in required_kv if k not in r.kv]
+        missing_tensors = [n for n in required_target_tensors() if n not in r.tensors]
+        bf16_global = {"token_embd.weight", "output_hc_down.weight", "output_hc_up.weight",
+                       "blk.1.ple_key.weight", "blk.1.ple_value.weight",
+                       "blk.1.ple_conv1d.weight"}
+
+        def tensor_target_bytes(name):
+            dims, tt, _, nbytes = r.tensors[name]
+            if name in bf16_global:
+                numel = 1
+                for d in dims:
+                    numel *= int(d)
+                return numel * 2
+            return nbytes
+
+        layers = []
+        dense_total = 0
+        expert_01 = expert_20 = 0
+        global_target = 0
+        for name in ["token_embd.weight", "output.weight", "output_hc_norm.weight",
+                     "output_hc_down.weight", "output_hc_up.weight",
+                     "blk.1.ple_key.weight", "blk.1.ple_value.weight",
+                     "blk.1.ple_norm_key.weight", "blk.1.ple_norm_query.weight",
+                     "blk.1.ple_norm_conv.weight", "blk.1.ple_conv1d.weight"]:
+            if name in r.tensors:
+                global_target += tensor_target_bytes(name)
+        for l in range(40):
+            b = f"blk.{l}."
+            dense = 0
+            for name in r.tensors:
+                if not name.startswith(b):
+                    continue
+                if name in (b + "ffn_gate_exps.weight", b + "ffn_up_exps.weight",
+                            b + "ffn_down_exps.weight"):
+                    continue
+                if name == b + "indexer.q_proj.weight" or name == b + "indexer.k_proj.weight":
+                    continue
+                dense += tensor_target_bytes(name)
+            if (b + "indexer.q_proj.weight") in r.tensors and (b + "indexer.k_proj.weight") in r.tensors:
+                dense += 640 * 2048 * 2
+            exp_bytes = 0
+            if all((b + n) in r.tensors for n in
+                   ("ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight")):
+                _, gt, _, g_nb = r.tensors[b + "ffn_gate_exps.weight"]
+                _, ut, _, u_nb = r.tensors[b + "ffn_up_exps.weight"]
+                _, dt, _, d_nb = r.tensors[b + "ffn_down_exps.weight"]
+                ge_sz, ue_sz, de_sz = g_nb // 256, u_nb // 256, d_nb // 256
+                up_off = align64(ge_sz)
+                dn_off = align64(up_off + ue_sz)
+                blob_sz = align64(dn_off + de_sz)
+                exp_bytes = 256 * blob_sz
+            dense_total += dense
+            if l < 20:
+                expert_01 += exp_bytes
+            else:
+                expert_20 += exp_bytes
+            layers.append({"layer": l, "dense_target_bytes": dense,
+                           "expert_target_bytes": exp_bytes,
+                           "total_target_bytes": dense + exp_bytes})
+        extra = sorted(set(r.tensors) - set(required_target_tensors()))
+        ple_suspects = sorted(n for n in r.tensors if ("ple" in n.lower() or "per_layer" in n.lower()))
+        return {
+            "status": "complete" if not (missing_kv or missing_tensors) else "incomplete",
+            "shard_count": len(r.paths),
+            "shards": [{"path": p, "size": os.path.getsize(p)} for p in r.paths],
+            "tensor_count": len(r.tensors),
+            "missing_kv": missing_kv,
+            "missing_tensor_count": len(missing_tensors),
+            "missing_tensors_head": missing_tensors[:10],
+            "extra_tensor_count": len(extra),
+            "extra_tensors_head": extra[:10],
+            "ple_suspect_tensors": ple_suspects[:10],
+            "global_target_bytes": global_target,
+            "dense_non_expert_target_bytes_all40": dense_total,
+            "expert_target_bytes_layers0_19": expert_01,
+            "expert_target_bytes_layers20_39": expert_20,
+            "expert_target_bytes_all40": expert_01 + expert_20,
+            "q4iq_target_bytes_est_all40": global_target + dense_total + expert_01 + expert_20,
+            "dflash2_vram_mib_est": 165,
+            "note": "target bytes estimate for .q4iq layout (experts gated per layer; engine adds "
+                    "s8tc repack/slab overhead; PLE table is loaded separately from GGUF)",
+            "layers": layers,
+        }
+    finally:
+        r.close()
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--gguf",       help="Path to Qwen4-35B-A3B-GSQ-RCO-*.gguf (shard 1)")
+    ap.add_argument("--gguf",       action="append",
+                    help="Path to Qwen4-35B-A3B GGUF; repeat --gguf for split shard sets")
+    ap.add_argument("--validate-only", action="store_true",
+                    help="Read-only structural validation and per-layer memory budget (no pack)")
     ap.add_argument("--out",        default="/root/models/qwen4_iq.q4iq")
     ap.add_argument("--dflash-dir", help="Path to RadixArk/Qwen4-35B-A3B-Dflash2 dir")
     ap.add_argument("--dflash-out", default="/root/models/dflash2_q4.q4iq")
@@ -602,7 +908,10 @@ def main():
     args = ap.parse_args()
 
     if args.gguf:
-        pack_target_gguf(args.gguf, args.out)
+        if args.validate_only:
+            print(json.dumps(validate_target_gguf_set(args.gguf), indent=2))
+        else:
+            pack_target_gguf(args.gguf, args.out)
     if args.dflash_dir:
         pack_dflash2_iq(args.dflash_dir, args.dflash_out, use_q8=args.df_q8)
     if args.cvec_gguf:
