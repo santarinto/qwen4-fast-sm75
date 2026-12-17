@@ -65,8 +65,8 @@ DONE_RE = re.compile(r"^DONE (\d+) ([\d.]+) ([\d.]+) ([\d.]+)$")
 PP2_CONFIRM_RE = re.compile(r"^PP2_ACTIVE(?:\s|$)", re.M)
 
 
-def protocol_name(ple_path, transport):
-    """Return the exact protocol name for this PLE variant and transport."""
+def protocol_name(ple_path, transport, rounds=ROUNDS):
+    """Return the exact protocol name for this PLE variant, transport and short-panel mode."""
     stem = Path(ple_path).name.lower()
     if "iq4_nl" in stem:
         base = "panel-rc5-iq4nl"
@@ -75,6 +75,8 @@ def protocol_name(ple_path, transport):
     else:
         raise RuntimeError(
             f"cannot determine PLE protocol from filename (expected IQ4_NL or BF16): {ple_path}")
+    if rounds == 3:
+        base += "-short3"
     return f"{base}-{transport}"
 
 
@@ -96,7 +98,7 @@ def file_info(path):
     return {"path": str(p), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
 
 
-def load_protocol(prompts_dir, errors):
+def load_protocol(prompts_dir, errors, rounds=ROUNDS):
     prompts_dir = Path(prompts_dir).resolve()
     p_tsv = prompts_dir / "panel-prompts.tsv"
     p_ids = prompts_dir / "panel-ids-rounds.txt"
@@ -130,8 +132,10 @@ def load_protocol(prompts_dir, errors):
         if len(ids) != plen:
             raise RuntimeError(f"ids line {idx} length {len(ids)} != prompt_len {plen}")
         id_lists.append(ids)
+    id_lists = id_lists[:rounds * len(prompts)]
     return {"dir": str(prompts_dir), "prompts_tsv_sha256": PROMPTS_TSV_SHA,
-            "panel_ids_rounds_sha256": IDS_ROUNDS_SHA}, prompts, id_lists
+            "panel_ids_rounds_sha256": IDS_ROUNDS_SHA,
+            "rounds": rounds, "requests_per_process": len(id_lists)}, prompts, id_lists
 
 
 def child_env(visible, extra_env=None):
@@ -462,7 +466,7 @@ class EngineProcess:
 
 
 def parse_ids_file_log(path, layout, mode, max_new, max_seq, prompts, id_lists, process_id,
-                       gpu, progress, errors):
+                       gpu, progress, errors, rounds=ROUNDS):
     text = Path(path).read_text(errors="replace")
     ready = READY_RE.search(text)
     if ready:
@@ -473,18 +477,18 @@ def parse_ids_file_log(path, layout, mode, max_new, max_seq, prompts, id_lists, 
         errors.append("missing 'Ready! max_seq=...' line in engine log")
     idx_rows = [(int(i), int(n)) for i, n in PROMPT_IDX_RE.findall(text)]
     expected_idx = [(i, prompts[i % len(prompts)]["prompt_len"])
-                    for i in range(ROUNDS * len(prompts))]
+                    for i in range(rounds * len(prompts))]
     if idx_rows != expected_idx:
         errors.append(f"PROMPT_IDX sequence mismatch: got {len(idx_rows)} rows")
     speeds = SPEED_RE.findall(text)
     ids_rows = re.findall(r"^ALL_(NOSPEC|DFLASH2)_IDS:(.*)$", text, re.M)
-    if len(speeds) != ROUNDS * len(prompts):
-        errors.append(f"speed rows {len(speeds)} != {ROUNDS * len(prompts)}")
-    if len(ids_rows) != ROUNDS * len(prompts):
-        errors.append(f"ALL_*_IDS rows {len(ids_rows)} != {ROUNDS * len(prompts)}")
+    if len(speeds) != rounds * len(prompts):
+        errors.append(f"speed rows {len(speeds)} != {rounds * len(prompts)}")
+    if len(ids_rows) != rounds * len(prompts):
+        errors.append(f"ALL_*_IDS rows {len(ids_rows)} != {rounds * len(prompts)}")
     want_tag = "NOSPEC" if mode == "nospec" else "DFLASH2"
     records = []
-    for idx in range(min(len(speeds), len(ids_rows), ROUNDS * len(prompts))):
+    for idx in range(min(len(speeds), len(ids_rows), rounds * len(prompts))):
         tag, ntok_s, dec_s, acc_s, pf_s, ttft_s = speeds[idx]
         id_tag, ids_str = ids_rows[idx]
         rnd, pi = divmod(idx, len(prompts))
@@ -555,7 +559,7 @@ def run_ids_file(args, proc_id, gpu, visible, command, env, out_dir, prompts, id
             errors.append(f"{proc_id}: missing explicit PP2_ACTIVE confirmation in engine log")
             return []
     return parse_ids_file_log(raw_path, args.layout, args.mode, args.max_new, args.max_seq,
-                              prompts, id_lists, proc_id, gpu, progress, errors)
+                              prompts, id_lists, proc_id, gpu, progress, errors, args.rounds)
 
 
 def run_serve_single(args, proc_id, gpu, visible, command, env, out_dir, prompts, id_lists,
@@ -621,7 +625,7 @@ def run_replicas(args, commands, envs, out_dir, prompts, id_lists, manifest_proc
         for proc in procs:
             proc.wait_ready(deadline)
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            for rnd in range(ROUNDS):
+            for rnd in range(args.rounds):
                 barrier = threading.Barrier(3)
                 futures = [pool.submit(replica_round_worker, proc, args, prompts, id_lists,
                                        rnd, deadline, barrier, progress) for proc in procs]
@@ -653,10 +657,10 @@ def run_replicas(args, commands, envs, out_dir, prompts, id_lists, manifest_proc
     return all_records
 
 
-def build_round_wall(records, prompts, max_new, process_ids):
+def build_round_wall(records, prompts, max_new, process_ids, measured_rounds=MEASURED_ROUNDS):
     round_wall = []
     expected_rows = len(process_ids) * len(prompts)
-    for ridx in MEASURED_ROUNDS:
+    for ridx in measured_rounds:
         rr = [r for r in records if r["round"] == ridx]
         if len(rr) != expected_rows:
             raise RuntimeError(f"round {ridx}: wall rows {len(rr)} != {expected_rows}")
@@ -680,23 +684,23 @@ def build_round_wall(records, prompts, max_new, process_ids):
     wall_vals = [x["wall_tps"] for x in round_wall if x["wall_tps"] is not None]
     wall_med = statistics.median(wall_vals) if wall_vals else None
     wall_disp = (round((max(wall_vals) - min(wall_vals)) / wall_med, 4)
-                 if len(wall_vals) == len(MEASURED_ROUNDS) and wall_med else None)
+                 if len(wall_vals) == len(measured_rounds) and wall_med else None)
     return round_wall, wall_med, wall_disp
 
 
-def summarize_replicas(records, prompts, max_new, mode):
+def summarize_replicas(records, prompts, max_new, mode, measured_rounds=MEASURED_ROUNDS):
     process_ids = ("gpu0", "gpu1")
     per_process = {}
     for pid in process_ids:
         recs = [r for r in records if r["process"] == pid]
-        per_process[pid] = summarize_records(recs, prompts, max_new, mode)
+        per_process[pid] = summarize_records(recs, prompts, max_new, mode, measured_rounds)
     sum_active = {}
     sum_active_rounds = []
     for key in ("decode_tps", "prefill_tps", "e2e_tps"):
         vals = [per_process[pid]["aggregate"][key] for pid in process_ids
                 if per_process[pid]["aggregate"].get(key) is not None]
         sum_active[key] = round(sum(vals), 3) if len(vals) == len(process_ids) else None
-    for ridx in MEASURED_ROUNDS:
+    for ridx in measured_rounds:
         item = {"round": ridx}
         for key in ("decode_tps", "prefill_tps", "e2e_tps"):
             vals = []
@@ -706,7 +710,7 @@ def summarize_replicas(records, prompts, max_new, mode):
                     vals.append(rr["aggregate"][key])
             item[key] = round(sum(vals), 3) if len(vals) == len(process_ids) else None
         sum_active_rounds.append(item)
-    round_wall, wall_med, wall_disp = build_round_wall(records, prompts, max_new, process_ids)
+    round_wall, wall_med, wall_disp = build_round_wall(records, prompts, max_new, process_ids, measured_rounds)
     return {
         "per_process": per_process,
         "sum_active": sum_active,
@@ -1006,6 +1010,16 @@ def parse_args():
                    help="single-card reference responses.jsonl for per-response ID check in soak mode")
     p.add_argument("--pp2-overlap", action="store_true",
                    help="pass --pp2-overlap to the PP2 engine (layout pp2 only)")
+    p.add_argument("--rounds", type=int, choices=(3, 4), default=4,
+                   help="panel rounds: 4 = full protocol (round 0 warmup + 1..3 measured, 56 req); "
+                        "3 = short panel (round 0 warmup + 1..2 measured, 42 req)")
+    p.add_argument("--topology", choices=("auto", "1gpu", "2gpu-pcie-nop2p", "2gpu-nvlink"),
+                   default="auto",
+                   help="explicit topology label stored in manifest/summary; auto => 1gpu for single, "
+                        "2gpu-pcie-nop2p for pp2/replicas")
+    p.add_argument("--quant", default=None, help="quant label stored in manifest/summary (e.g. IQ4_XS, Q8_0)")
+    p.add_argument("--engine-name", default=None, help="engine label stored in manifest/summary")
+    p.add_argument("--model-name", default=None, help="model label stored in manifest/summary")
     p.add_argument("--engine-arg", action="append", default=[],
                    help="extra explicit engine argument (repeatable; use --engine-arg=--flag form)")
     p.add_argument("--engine-env", action="append", default=[],
@@ -1022,6 +1036,16 @@ def parse_args():
             raise SystemExit(f"illegal --engine-env key {k!r}")
         env_map[k] = v
     args.engine_env_map = env_map
+    args.measured_rounds = tuple(range(1, args.rounds))
+    args.warmup_round = 0
+    if args.rounds == 3 and args.soak_seconds > 0:
+        raise SystemExit("--rounds 3 is not supported with --soak-seconds")
+    if args.topology == "auto":
+        args.topology = "1gpu" if args.layout == "single" else "2gpu-pcie-nop2p"
+    if args.topology == "1gpu" and args.layout != "single":
+        raise SystemExit("--topology 1gpu requires --layout single")
+    if args.topology.startswith("2gpu") and args.layout not in ("pp2", "replicas"):
+        raise SystemExit(f"--topology {args.topology} requires --layout pp2/replicas")
     if args.layout == "replicas":
         if args.transport not in (None, "serve-stdin"):
             raise SystemExit("--layout replicas requires --transport serve-stdin")
@@ -1106,7 +1130,7 @@ def main():
             print(f"error: {label} not found: {path}", file=sys.stderr)
             return 2
     try:
-        protocol = protocol_name(args.ple, args.transport)
+        protocol = protocol_name(args.ple, args.transport, args.rounds)
     except RuntimeError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
@@ -1115,13 +1139,25 @@ def main():
     lock = threading.Lock()
     progress = Progress(out_dir / "responses.jsonl", errors, lock)
     started = utc_now()
+    engine_sha = sha256_file(args.engine)
+    engine_name = args.engine_name or Path(args.engine).name
+    model_name = args.model_name or Path(args.model).name
+    quant_label = args.quant or Path(args.model).stem
+    overlap_label = "on" if args.pp2_overlap else "off"
     manifest = {
         "status": "running", "started_utc": started, "run_dir": str(run_dir),
         "gpu_run_meta": meta, "script": str(Path(__file__).resolve()),
         "protocol_name": protocol,
-        "mode": args.mode, "layout": args.layout, "transport": args.transport,
+        "topology": args.topology,
+        "engine": engine_name, "engine_path": str(args.engine), "engine_sha256": engine_sha,
+        "model": model_name, "model_path": str(args.model),
+        "quant": quant_label,
+        "mode": args.mode, "overlap": overlap_label,
+        "rounds": args.rounds, "warmup_round": args.warmup_round,
+        "measured_rounds": list(args.measured_rounds),
+        "layout": args.layout, "transport": args.transport,
         "paths": {
-            "engine": dict(file_info(args.engine), sha256=sha256_file(args.engine)),
+            "engine": dict(file_info(args.engine), sha256=engine_sha),
             "model": file_info(args.model), "ple": file_info(args.ple),
             "dflash": file_info(args.dflash) if args.dflash else None,
         },
@@ -1130,14 +1166,33 @@ def main():
         "processes": [],
         "errors": errors,
     }
-    summary = {"protocol": protocol, "mode": args.mode, "layout": args.layout,
+    summary = {"protocol": protocol, "topology": args.topology,
+               "engine": engine_name, "engine_path": str(args.engine), "engine_sha256": engine_sha,
+               "model": model_name, "model_path": str(args.model),
+               "quant": quant_label, "mode": args.mode, "overlap": overlap_label,
+               "rounds": args.rounds, "warmup_round": args.warmup_round,
+               "measured_rounds": list(args.measured_rounds),
+               "layout": args.layout,
                "transport": args.transport, "max_new": args.max_new, "max_seq": args.max_seq,
                "errors": errors}
     try:
-        proto_info, prompts, id_lists = load_protocol(args.prompts_dir, errors)
+        proto_info, prompts, id_lists = load_protocol(args.prompts_dir, errors, args.rounds)
         manifest["protocol"] = proto_info
         summary["protocol_info"] = proto_info
         ids_rounds = Path(args.prompts_dir).resolve() / "panel-ids-rounds.txt"
+        if args.rounds == 3:
+            # Short panel: feed the engine only the first 3 rounds (round 0 warmup
+            # + rounds 1-2 measured = 42 requests). Source file SHA-256 was verified
+            # above; the derived prefix is archived next to the cell outputs.
+            src_lines = [ln for ln in ids_rounds.read_text().splitlines() if ln.strip()]
+            short_path = out_dir / "panel-ids-short3.txt"
+            short_path.write_text("\n".join(src_lines[:args.rounds * len(prompts)]) + "\n")
+            ids_rounds = short_path
+            proto_info["short3_derived_ids"] = {
+                "path": str(short_path),
+                "sha256": sha256_file(short_path),
+                "lines": args.rounds * len(prompts),
+            }
         max_new = args.max_new
         soak_ref_map = None
         soak_ref_info = None
@@ -1182,11 +1237,12 @@ def main():
                                            visible, command, env, out_dir, prompts, id_lists,
                                            proc_info, progress, errors, numa_text)
             if records:
-                metrics = summarize_records(records, prompts, max_new, args.mode)
+                metrics = summarize_records(records, prompts, max_new, args.mode,
+                                            args.measured_rounds)
                 if args.transport == "serve-stdin":
                     pids = sorted({r["process"] for r in records})
                     round_wall, wall_med, wall_disp = build_round_wall(
-                        records, prompts, max_new, pids)
+                        records, prompts, max_new, pids, args.measured_rounds)
                     metrics["round_wall"] = round_wall
                     metrics["wall_tps_median"] = round(wall_med, 3) if wall_med is not None else None
                     metrics["wall_tps_dispersion"] = wall_disp
@@ -1225,7 +1281,8 @@ def main():
                                        manifest_procs, progress, errors, texts)
                 manifest["processes"].extend(manifest_procs)
                 if records:
-                    summary["metrics"] = {"replicas": summarize_replicas(records, prompts, max_new, args.mode)}
+                    summary["metrics"] = {"replicas": summarize_replicas(
+                        records, prompts, max_new, args.mode, args.measured_rounds)}
                 else:
                     summary["metrics"] = None
                     errors.append("no parsed replica records")
