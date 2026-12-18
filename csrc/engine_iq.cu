@@ -589,10 +589,14 @@ static bool tp2_set_mempolicy_mode(int mode, unsigned long mask) {
 static void tp2_log_ple_vma(const char* tag, void* ptr, size_t bytes) {
     Tp2PleVmaInfo vi;
     bool ok = tp2_read_vma_info(ptr, vi);
-    struct rlimit rl{};
+    long long rlim_cur = -1;  // numeric fallback when rlimit is unavailable
     unsigned long long avail_kb = 0, swap_free_kb = 0;
 #if defined(__linux__)
-    (void)getrlimit(RLIMIT_MEMLOCK, &rl);
+    {
+        struct rlimit rl{};
+        (void)getrlimit(RLIMIT_MEMLOCK, &rl);
+        rlim_cur = (long long)rl.rlim_cur;
+    }
     avail_kb = host_mem_available_bytes() / 1024ULL;
     {
         std::ifstream f("/proc/meminfo");
@@ -611,7 +615,7 @@ static void tp2_log_ple_vma(const char* tag, void* ptr, size_t bytes) {
                     "MemAvailable_kB=%llu SwapFree_kB=%llu RLIMIT_MEMLOCK=%lld\n",
                     tag, ptr, bytes, vi.n0_pages, vi.n1_pages, vi.anon_huge_kb,
                     vi.rss_kb, vi.size_kb, vi.locked_kb, avail_kb, swap_free_kb,
-                    (long long)rl.rlim_cur);
+                    rlim_cur);
     } else {
         std::printf("[TP2][PLE] %s ptr=%p bytes=%zu vma_info=MISSING\n", tag, ptr, bytes);
     }
@@ -977,6 +981,7 @@ struct Qwen4IQEngine {
     Tp2LmPair* d_tp2_lm_local = nullptr;
     bool tp2_capture_no_warmup = false;
     bool tp2_verify_only = false;    // TP2 rank0 verify/commit support without drafter weights
+    bool tp2_prefill_defer_err = false;  // TP2 CMD_PREFILL: controller collects err/seq itself (EXP-013 P1-5)
     bool graph_df_draft_leaf_ok = false;
     bool pp2_verify_only = false;    // stage0 verify graph/commit support without drafter weights
     bool sm75_eager_verify = false;
@@ -3619,9 +3624,11 @@ struct Qwen4IQEngine {
         int64_t one = 1;
         CUDA_CHECK(cudaMemcpyAsync(d_pos, &z, sizeof(int), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &z, sizeof(int), cudaMemcpyHostToDevice, stream));
+        // EXP-013 P1-5: reset a non-empty tree spec even without a drafter
+        // (rank0 verify-only engines also own d_tree_spec).
+        if (d_tree_spec) k_set_linear_tree_spec_iq<<<1, 32, 0, stream>>>(d_tree_spec);
         if (has_dflash) {
             CUDA_CHECK(cudaMemcpyAsync(d_df_anchor, &one, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
-            if (d_tree_spec) k_set_linear_tree_spec_iq<<<1, 32, 0, stream>>>(d_tree_spec);
             if (d_suf_hint)  CUDA_CHECK(cudaMemsetAsync(d_suf_hint, 0, sizeof(SuffixHintIQ), stream));
             if (d_df_num_extra != nullptr)
                 CUDA_CHECK(cudaMemsetAsync(d_df_num_extra, 0, sizeof(int), stream));
@@ -3630,6 +3637,10 @@ struct Qwen4IQEngine {
     }
 
     void tp2_check_err_host(const char* where) {
+        // EXP-013 P1-5: during TP2 CMD_PREFILL the paired controller (not this
+        // worker thread) adjudicates both ranks' statuses before any token is
+        // issued, so exiting here would bypass that protocol.
+        if (tp2_prefill_defer_err) return;
         if (!tp2_mode || h_tp2_err_pin == nullptr) return;
         if (h_tp2_err_pin[0] != 0 || h_tp2_err_pin[1] != 0) {
             std::fprintf(stderr, "ERROR: [TP2] rank%d exchange failure/timeout "
@@ -7794,8 +7805,20 @@ struct TP2Runner {
                         cmd = sync.cmd;
                     }
                     if (cmd == CMD_PREFILL) {
+                        // EXP-013 P1-5: defer the in-prefill err exit to the
+                        // controller; report both err slots and the exchange
+                        // seq so the main thread can adjudicate before issuing
+                        // the anchor (including EOS / max_new=1 early exits).
+                        e->tp2_prefill_defer_err = true;
                         int64_t a = e->prefill(*prompt_ptr, nullptr);
+                        e->tp2_prefill_defer_err = false;
                         ctl->anchor_out[r] = a;
+                        CUDA_CHECK(cudaMemcpy(ctl->errs[r], e->d_tp2_err,
+                                              2 * sizeof(unsigned long long),
+                                              cudaMemcpyDeviceToHost));
+                        CUDA_CHECK(cudaMemcpy(&ctl->seq_after[r], e->d_tp2_cur_seq,
+                                              sizeof(unsigned long long),
+                                              cudaMemcpyDeviceToHost));
                     } else if (cmd == CMD_DRAFT) {
                         if (r == 1) {
                             CUDA_CHECK(cudaMemcpyAsync(e->d_df_anchor, &ctl->anchor, sizeof(int64_t),
@@ -7954,6 +7977,15 @@ struct TP2Runner {
         double t0 = now_sec();
         run_phase(CMD_PREFILL);
         pf_sec = now_sec() - t0;
+        // Adjudicate both ranks' prefill status before the anchor is issued.
+        check_errs("prefill");
+        if (ctl->seq_after[0] != ctl->seq_after[1]) {
+            std::fprintf(stderr, "ERROR: [TP2] prefill seq mismatch rank0=%llu rank1=%llu\n",
+                         (unsigned long long)ctl->seq_after[0],
+                         (unsigned long long)ctl->seq_after[1]);
+            fail_abort("prefill seq mismatch");
+        }
+        unsigned long long prefill_seq[2] = {ctl->seq_after[0], ctl->seq_after[1]};
         int64_t anchor = ctl->anchor_out[0];
         if (ctl->anchor_out[0] != ctl->anchor_out[1]) {
             std::fprintf(stderr, "ERROR: [TP2] prefill rank0/rank1 anchor mismatch (%lld vs %lld)\n",
@@ -8026,7 +8058,9 @@ struct TP2Runner {
         int sm75_cur_T = (r1->sm75_verify_T <= 0) ? 4 : 8;
         double sm75_acc_ema = 0.0;
         int sm75_adapt_steps = 0;
-        unsigned long long prev_seq[2] = {0, 0};
+        // EXP-013 P1-5: seed prev_seq from the prefill snapshot so the first
+        // verify window's +122 meeting delta is checked like every other.
+        unsigned long long prev_seq[2] = {prefill_seq[0], prefill_seq[1]};
         double td0 = now_sec();
         while ((int)out.size() < max_new && cur_pos + 1 < max_seq) {
             ctl->extra_dirty = 0;
@@ -8117,6 +8151,18 @@ struct TP2Runner {
                              (unsigned long long)ctl->seq_after[1]);
                 fail_abort("verify seq mismatch");
             }
+            {
+                // One verify forward performs exactly 122 exchange meetings on
+                // each rank (40 layers x O/GU/DN + PLE + LM); any other delta
+                // means the ranks executed different meeting sequences.
+                unsigned long long dsq0 = ctl->seq_after[0] - prev_seq[0];
+                unsigned long long dsq1 = ctl->seq_after[1] - prev_seq[1];
+                if (dsq0 != 122 || dsq1 != 122) {
+                    std::fprintf(stderr, "ERROR: [TP2] verify seq delta mismatch "
+                                         "rank0=%llu rank1=%llu (expected +122)\n", dsq0, dsq1);
+                    fail_abort("verify seq delta mismatch");
+                }
+            }
             int64_t verify_ids[8] = {0,0,0,0,0,0,0,0};
             for (int k = 0; k < T_exec; ++k) {
                 verify_ids[k] = ctl->verify_ids[0][k];
@@ -8193,7 +8239,7 @@ struct TP2Runner {
                        "\"sparse\":%d,\"tree\":%d,\"n_acc\":%d,\"stop\":%d,\"next_anchor\":%lld,"
                        "\"path\":[%d,%d,%d,%d,%d,%d,%d,%d],\"emitted\":[%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld],"
                        "\"seq\":[%llu,%llu],\"seq_delta\":[%llu,%llu]}\n",
-                       ctl->epoch, ctl->base_pos - n_acc, (long long)ctl->anchor, T_exec, T_use,
+                       ctl->epoch, ctl->base_pos, (long long)ctl->anchor, T_exec, T_use,
                        ctl->sparse, ctl->tree, n_acc, ctl->stop, (long long)ctl->next_anchor,
                        (int)ctl->cpath[0], (int)ctl->cpath[1], (int)ctl->cpath[2], (int)ctl->cpath[3],
                        (int)ctl->cpath[4], (int)ctl->cpath[5], (int)ctl->cpath[6], (int)ctl->cpath[7],
