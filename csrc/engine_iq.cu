@@ -984,6 +984,7 @@ struct Qwen4IQEngine {
     bool tp2_prefill_defer_err = false;  // TP2 CMD_PREFILL: controller collects err/seq itself (EXP-013 P1-5)
     bool tp2_no_leaf_gdn = false;  // Q4SM_TP2_NO_LEAF_GDN=1: force snapshot tree GDN kernel (EXP-013 opt fallback)
     bool tp2_no_lm_prefetch = false;  // Q4SM_TP2_NO_LM_PREFETCH=1: disable sm75 Q6_K LM prefetch (EXP-013 opt A/B)
+    bool tp2_no_fuse_draft = false;  // Q4SM_TP2_NO_FUSE_DRAFT=1: separate COMMIT/DRAFT phases (EXP-013 opt A/B)
     bool graph_df_draft_leaf_ok = false;
     bool pp2_verify_only = false;    // stage0 verify graph/commit support without drafter weights
     bool sm75_eager_verify = false;
@@ -1710,6 +1711,8 @@ struct Qwen4IQEngine {
             if (f >= 0) tp2_no_leaf_gdn = (f != 0);
             f = parse_flag_env("Q4SM_TP2_NO_LM_PREFETCH");
             if (f >= 0) tp2_no_lm_prefetch = (f != 0);
+            f = parse_flag_env("Q4SM_TP2_NO_FUSE_DRAFT");
+            if (f >= 0) tp2_no_fuse_draft = (f != 0);
             int v = parse_int_env("Q4SM_SM75_VERIFY_T", 0, 8);
             if (v >= 0) sm75_verify_T = v;
             f = parse_flag_env("Q4SM_SM75_CONF_T");
@@ -7640,6 +7643,7 @@ struct TP2Runner {
                 r0->sm75_eager_verify != r1->sm75_eager_verify ||
                 r0->tp2_no_leaf_gdn != r1->tp2_no_leaf_gdn ||
                 r0->tp2_no_lm_prefetch != r1->tp2_no_lm_prefetch ||
+                r0->tp2_no_fuse_draft != r1->tp2_no_fuse_draft ||
                 r0->sm75_no_extra_mode != r1->sm75_no_extra_mode ||
                 r0->df_vocab_limit != r1->df_vocab_limit) {
                 std::fprintf(stderr, "ERROR: [TP2] rank0/rank1 verify policy mismatch\n");
@@ -8351,7 +8355,7 @@ struct TP2Runner {
             total_acc += n_acc;
             const bool continue_after = !stopped && (int)out.size() < max_new && cur_pos + 1 < max_seq;
             ctl->draft_next = 0;
-            if (continue_after) {
+            if (continue_after && !r1->tp2_no_fuse_draft) {
                 ctl->extra_dirty = 0;
                 flush_df_extra();
                 ctl->epoch = steps;
