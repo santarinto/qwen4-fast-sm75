@@ -1169,6 +1169,60 @@ __global__ void __launch_bounds__(128) k_lmhead_packed_argmax_range(
         float acc[BT][4];
         #pragma unroll
         for (int bt = 0; bt < BT; ++bt) acc[bt][0] = acc[bt][1] = acc[bt][2] = acc[bt][3] = 0.0f;
+        // EXP-013 opt: sm_75 Q6_K 2-block raw-tile prefetch, verbatim from
+        // k_lmhead_packed_argmax (kernels_iq_w4.cuh). Same arithmetic order
+        // (bit-exact), two weight-tile loads in flight per warp.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750)
+        if constexpr (GTYPE == GGML_TYPE_Q6_K) {
+            for (int blk0 = 0; blk0 < n_blks; blk0 += 2) {
+                uint2 ql[2];
+                uint32_t qh[2];
+                half2 sc0[2], sc1[2];
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    int blk = blk0 + j;
+                    const s8tc_tile_q6_K* t = reinterpret_cast<const s8tc_tile_q6_K*>(tp) + blk;
+                    ql[j] = t->ql[lane];
+                    qh[j] = t->qh[lane];
+                    sc0[j] = t->sc[gid];
+                    sc1[j] = t->sc[gid + 8];
+                }
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    int blk = blk0 + j;
+                    uint2 q = ql[j];
+                    uint32_t qh_ = qh[j];
+                    uint32_t a0 = (uint32_t)__vsub4((int)(((q.x >> 0) & 0x0F0F0F0Fu) | ((qh_ << 4) & 0x30303030u)), 0x20202020);
+                    uint32_t a2 = (uint32_t)__vsub4((int)(((q.x >> 4) & 0x0F0F0F0Fu) | ((qh_ << 2) & 0x30303030u)), 0x20202020);
+                    uint32_t a1 = (uint32_t)__vsub4((int)(((q.y >> 0) & 0x0F0F0F0Fu) | ((qh_ >> 0) & 0x30303030u)), 0x20202020);
+                    uint32_t a3 = (uint32_t)__vsub4((int)(((q.y >> 4) & 0x0F0F0F0Fu) | ((qh_ >> 2) & 0x30303030u)), 0x20202020);
+                    float2 f0 = __half22float2(sc0[j]), f1 = __half22float2(sc1[j]);
+                    float dw0 = f0.x, dm0 = f0.y, dw1 = f1.x, dm1 = f1.y;
+                    #pragma unroll
+                    for (int bt = 0; bt < BT; ++bt) {
+                        int b_base = bt * 8, tb_g = b_base + gid;
+                        uint32_t b0 = 0u, b1 = 0u;
+                        if (tb_g < loc_B) {
+                            const block_q8_1* bx = X_sub + (size_t)tb_g * n_blks + blk;
+                            b0 = (uint32_t)get_int_b4(bx->qs, gth);
+                            b1 = (uint32_t)get_int_b4(bx->qs, gth + 4);
+                        }
+                        int t0 = b_base + 2 * gth, t1 = t0 + 1;
+                        float2 ds0 = (t0 < loc_B) ? __half22float2(X_sub[(size_t)t0 * n_blks + blk].ds) : make_float2(0.0f, 0.0f);
+                        float2 ds1 = (t1 < loc_B) ? __half22float2(X_sub[(size_t)t1 * n_blks + blk].ds) : make_float2(0.0f, 0.0f);
+                        int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+                        mma_m16n8k32_s8(s0, s1, s2, s3, a0, a1, 0u, 0u, b0, 0u);
+                        int h0 = 0, h1 = 0, h2 = 0, h3 = 0;
+                        mma_m16n8k32_s8(h0, h1, h2, h3, 0u, 0u, a2, a3, 0u, b1);
+                        acc[bt][0] += ds0.x * (dw0 * (float)s0 + dm0 * (float)h0);
+                        acc[bt][1] += ds1.x * (dw0 * (float)s1 + dm0 * (float)h1);
+                        acc[bt][2] += ds0.x * (dw1 * (float)s2 + dm1 * (float)h2);
+                        acc[bt][3] += ds1.x * (dw1 * (float)s3 + dm1 * (float)h3);
+                    }
+                }
+            }
+        } else
+#endif
         for (int blk = 0; blk < n_blks; ++blk) {
             mma_packed_tile_step<GTYPE, BT>(tp + (size_t)blk * TB, X_sub, n_blks, blk, loc_B, lane, gid, gth, acc);
         }
