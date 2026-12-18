@@ -48,6 +48,10 @@ SUPPORTED_QUANT_TYPES = {
     GGML_IQ3_S, GGML_IQ3_XXS, GGML_IQ2_S, GGML_IQ2_XS, GGML_IQ2_XXS, GGML_IQ1_M,
 }
 SUPPORTED_DENSE_TYPES = SUPPORTED_QUANT_TYPES | {GGML_F32, GGML_BF16}
+DEQUANT_TO_BF16_TYPES = frozenset({
+    GGML_F32, GGML_F16, GGML_BF16, GGML_Q8_0, GGML_Q4_0, GGML_IQ4_NL,
+    GGML_IQ4_XS, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K,
+})
 
 GGML_INFO = {
     0:  ("F32",     1,   4),
@@ -585,12 +589,47 @@ def required_target_tensors():
     return req
 
 
+def _type_name(tt):
+    return GGML_INFO.get(tt, (f"type_{tt}",))[0]
+
+
+def _target_tensor_type_categories():
+    """Map target tensor names to how pack_target_gguf consumes them:
+    (expect_f32, dequant_to_bf16, expert_quant) name sets."""
+    expect_f32 = {
+        "output_hc_norm.weight", "blk.1.ple_norm_key.weight",
+        "blk.1.ple_norm_query.weight", "blk.1.ple_norm_conv.weight",
+    }
+    dequant_bf16 = {
+        "token_embd.weight", "output_hc_down.weight", "output_hc_up.weight",
+        "blk.1.ple_key.weight", "blk.1.ple_value.weight", "blk.1.ple_conv1d.weight",
+    }
+    experts = set()
+    for l in range(40):
+        b = f"blk.{l}."
+        expect_f32.update((b + "hc_attn_norm.weight", b + "hc_ffn_norm.weight",
+                           b + "ffn_gate_inp_shexp.weight"))
+        if l % 4 != 3:
+            expect_f32.update((b + "ssm_conv1d.weight", b + "ssm_a",
+                               b + "ssm_dt.bias", b + "ssm_norm.weight"))
+        else:
+            expect_f32.update((b + "attn_q_norm.weight", b + "attn_k_norm.weight",
+                               b + "indexer.q_norm.weight", b + "indexer.k_norm.weight"))
+            dequant_bf16.update((b + "indexer.q_proj.weight", b + "indexer.k_proj.weight"))
+        experts.update((b + "ffn_gate_exps.weight", b + "ffn_up_exps.weight",
+                        b + "ffn_down_exps.weight"))
+    return expect_f32, dequant_bf16, experts
+
+
 def _target_preflight_errors(r, out_path=None):
     """Shared read-only checks run before any output file is opened:
-    expert gate/up type agreement and indexer projection shapes.
-    Returns (type_mismatches, indexer_errors) as lists of strings."""
+    expert gate/up type agreement, indexer projection shapes, and dense /
+    expert quant type support for every target tensor the packer reads.
+    Returns (type_mismatches, indexer_errors, type_errors) as lists of strings."""
     type_mismatches = []
     indexer_errors = []
+    type_errors = []
+    expect_f32, dequant_bf16, expert_names = _target_tensor_type_categories()
     for l in range(40):
         b = f"blk.{l}."
         g_name, u_name = b + "ffn_gate_exps.weight", b + "ffn_up_exps.weight"
@@ -599,6 +638,14 @@ def _target_preflight_errors(r, out_path=None):
             if gt != ut:
                 type_mismatches.append(
                     f"layer {l}: expert gate/up type mismatch ({gt} vs {ut})")
+        for suffix in ("ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"):
+            name = b + suffix
+            if name not in r.tensors:
+                continue
+            tt = r.tensors[name][1]
+            if tt not in SUPPORTED_QUANT_TYPES:
+                type_errors.append(
+                    f"layer {l}: unsupported MoE quant type {_type_name(tt)} ({tt}) for {suffix}")
         if l % 4 == 3:
             for suffix, want in (("indexer.q_proj.weight", (2048, 512)),
                                  ("indexer.k_proj.weight", (2048, 128))):
@@ -609,7 +656,23 @@ def _target_preflight_errors(r, out_path=None):
                         indexer_errors.append(
                             f"layer {l}: {suffix} dims {got} != expected {want} "
                             f"(cannot form the [640, 2048] idx_qk concat)")
-    return type_mismatches, indexer_errors
+    for name in required_target_tensors():
+        if name not in r.tensors or name in expert_names:
+            continue
+        tt = r.tensors[name][1]
+        if name in expect_f32:
+            if tt not in (GGML_F32, GGML_F16, GGML_BF16):
+                type_errors.append(
+                    f"Expected F32 for {name}, got unsupported {_type_name(tt)} ({tt})")
+        elif name in dequant_bf16:
+            if tt not in DEQUANT_TO_BF16_TYPES:
+                type_errors.append(
+                    f"{name}: unsupported GGML type {_type_name(tt)} ({tt}) for BF16 conversion")
+        elif tt != GGML_F16 and tt not in SUPPORTED_DENSE_TYPES:
+            type_errors.append(
+                f"Unsupported dense quant type {_type_name(tt)} ({tt}) for '{name}'. "
+                f"engine_iq supports F32/BF16 + 13 GGML quant types (not Q2_K/Q3_K/IQ1_S).")
+    return type_mismatches, indexer_errors, type_errors
 
 
 def _check_out_not_input(r, out_path):
@@ -638,17 +701,17 @@ def pack_target_gguf(gguf_path, out_path: str):
             f"incomplete target GGUF set: missing {len(missing_kv)} metadata keys "
             f"{missing_kv[:3]} and {len(missing_tensors)} tensors "
             f"{missing_tensors[:5]}")
-    type_mismatches, indexer_errors = _target_preflight_errors(r)
+    type_mismatches, indexer_errors, type_errors = _target_preflight_errors(r)
     try:
         _check_out_not_input(r, out_path)
     except ValueError as exc:
         r.close()
         raise ValueError(f"target GGUF preflight failed: {exc}") from exc
-    if type_mismatches or indexer_errors:
+    if type_mismatches or indexer_errors or type_errors:
         r.close()
         raise ValueError(
             "target GGUF preflight failed: "
-            + "; ".join((type_mismatches + indexer_errors)[:5]))
+            + "; ".join((type_mismatches + indexer_errors + type_errors)[:5]))
     w = Q4IQWriter(out_path)
 
     def copy_gguf(src_name: str, dst_name: str, expect_f32: bool = False):
@@ -992,12 +1055,14 @@ def validate_target_gguf_set(gguf_paths):
                            "total_target_bytes": dense + exp_bytes})
         extra = sorted(set(r.tensors) - required_set)
         ple_suspects = sorted(n for n in r.tensors if ("ple" in n.lower() or "per_layer" in n.lower()))
-        type_mismatches, indexer_errors = _target_preflight_errors(r)
+        type_mismatches, indexer_errors, type_errors = _target_preflight_errors(r)
         return {
             "status": "complete" if not (missing_kv or missing_tensors
-                                          or type_mismatches or indexer_errors) else "incomplete",
+                                          or type_mismatches or indexer_errors
+                                          or type_errors) else "incomplete",
             "expert_type_mismatches": type_mismatches,
             "indexer_dim_errors": indexer_errors,
+            "unsupported_type_errors": type_errors,
             "shard_count": len(r.paths),
             "shards": [{"path": p, "size": os.path.getsize(p)} for p in r.paths],
             "tensor_count": len(r.tensors),

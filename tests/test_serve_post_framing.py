@@ -11,7 +11,7 @@ from unittest.mock import patch
 from tools import serve
 
 POST_PATHS = ("/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens",
-              "/v1/responses", "/v1/search")
+              "/v1/responses", "/v1/search", "/api/show")
 
 
 def wire(ctx, request: bytes) -> bytes:
@@ -112,6 +112,21 @@ class PostFramingTests(unittest.TestCase):
         out = wire(make_ctx(), post("/v1/search", b"Content-Length: 65537\r\n"))
         self.assertEqual(statuses(out), [413])
         self.assertIn(b"Connection: close", out)
+
+    def test_show_framing_rejected_and_duplicate_content_length_accepted(self):
+        body = json.dumps({"model": "test-model"}).encode()
+        # First Content-Length is valid, second differs: framing must reject
+        # before _handle_show can read the body using headers.get().
+        bad = b"Content-Length: %d\r\nContent-Length: %d\r\n" % (len(body), len(body) + 1)
+        out = wire(make_ctx(), post("/api/show", bad, body))
+        self.assertEqual(statuses(out), [400])
+        self.assertIn(b"Connection: close", out)
+        self.assertNotIn(b'"parameters"', out)
+        # Identical duplicate Content-Length is valid and reaches the handler.
+        good = b"Content-Length: %d\r\nContent-Length: %d\r\n" % (len(body), len(body))
+        out = wire(make_ctx(), post("/api/show", good, body))
+        self.assertEqual(statuses(out), [200])
+        self.assertIn(b"num_ctx 32768", out)
 
     def test_get_options_ambiguous_lengths_rejected(self):
         for method in (b"GET", b"OPTIONS"):

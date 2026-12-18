@@ -1,3 +1,4 @@
+import io
 import json
 import sys
 import tempfile
@@ -13,6 +14,7 @@ from tools.serve import (
     _sampling_values,
     _validate_body,
     detect_thinking_loop,
+    make_handler,
 )
 
 
@@ -313,6 +315,57 @@ class TestServeQuality(unittest.TestCase):
         self.assertIn(TOK_THINK_END, out)
         after = _SimpleTok().decode(out[out.index(TOK_THINK_END) + 1:])
         self.assertIn("Reserved answer OK.", after)
+
+    def test_thinking_answer_reserve_works_with_loop_guard_disabled(self):
+        class _Tok(_SimpleTok):
+            def apply_chat_template(self, messages, **kwargs):
+                return [ord("Q"), TOK_THINK_START]
+
+        class _LongThinkWorker:
+            def __init__(self):
+                self.sampling_enabled = True
+                self.default_mode = "hybrid"
+                self.calls = []
+
+            def stream_tokens(self, prompt_ids, max_new, stop_ids, **kw):
+                self.calls.append(max_new)
+                if prompt_ids and prompt_ids[-1] == TOK_THINK_END:
+                    ans = [ord(c) for c in "Reserved answer OK."] + [STOP_TOKEN_IM_END]
+                    yield ("tokens", ans)
+                    yield ("done", {"completion_tokens": len(ans), "prefill_tps": 1000.0, "decode_tps": 200.0, "avg_accept": 3.0})
+                    return
+                out = [65 + (i % 26) + (32 if (i // 26) % 2 else 0) for i in range(max_new)]
+                yield ("tokens", out)
+                yield ("done", {"completion_tokens": len(out), "prefill_tps": 1000.0, "decode_tps": 200.0, "avg_accept": 3.0})
+
+        worker = _LongThinkWorker()
+        ctx = ServerContext(
+            worker=worker,
+            tokenizer=_Tok(),
+            model_id="qwen4",
+            default_reasoning_effort="high",
+            default_max_tokens=1536,
+            backend_desc="test",
+            max_seq=8192,
+            thinking_loop_guard=False,
+            thinking_answer_reserve=512,
+        )
+        body = json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1536}).encode()
+        req = (f"POST /v1/chat/completions HTTP/1.1\r\nHost: test\r\n"
+               f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body
+        wire = io.BytesIO()
+        handler_cls = make_handler(ctx)
+        handler = handler_cls.__new__(handler_cls)
+        handler.client_address = ("127.0.0.1", 12345)
+        handler.rfile = io.BytesIO(req)
+        handler.wfile = wire
+        handler.log_message = lambda *a: None
+        handler.handle()
+        raw = wire.getvalue()
+        self.assertEqual(int(raw.split()[1]), 200)
+        self.assertEqual(worker.calls[0], 1024)
+        self.assertEqual(len(worker.calls), 2)
+        self.assertIn(b"Reserved answer OK.", raw)
 
 
 if __name__ == "__main__":

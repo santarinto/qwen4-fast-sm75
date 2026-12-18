@@ -2099,7 +2099,7 @@ def make_handler(ctx: ServerContext):
                 kw["frequency_penalty"] = freq
                 kw["repetition_penalty"] = rep
                 kw["min_p"] = min_p
-            if ctx.thinking_loop_guard and starts_in_think:
+            if starts_in_think:
                 kw["starts_in_think"] = True
         return kw
 
@@ -2277,10 +2277,12 @@ def make_handler(ctx: ServerContext):
             self.end_headers()
 
         def _handle_show(self) -> None:
+            if self._framing_reject("Invalid or unsupported request framing"):
+                return
             if not self._check_auth():
                 return
             try:
-                clen = int(self.headers.get("Content-Length", "0"))
+                clen = self._content_length() or 0
                 if clen < 0 or clen > SHOW_MAX_BODY_BYTES:
                     raise ValueError("body too large")
                 body = json.loads(self.rfile.read(clen).decode("utf-8"))
