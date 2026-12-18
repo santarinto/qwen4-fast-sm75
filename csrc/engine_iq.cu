@@ -5192,22 +5192,17 @@ struct Qwen4IQEngine {
                 graph_df_draft = cap([&]() { dflash2_draft_body(d_df_ctx_len, 0); });
                 sm75_leaf_sel_now = save_leaf;
                 graph_df_draft_leaf_ok = cap_leaf;
-                graph_df_verify_dense = cap([&]() {
-                    dflash2_draft_body(d_df_ctx_len, 0);
-                    CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
-                    forward_target_body(8, true, false, d_pos, 0, true, false);
-                });
-                graph_df_verify_sparse = cap([&]() {
-                    dflash2_draft_body(d_df_ctx_len, 0);
-                    CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
-                    forward_target_body(8, true, true, d_pos, 0, true, false);
-                });
+                // EXP-013 P2: no TP2 graph_df_verify_* mega graphs. TP2Runner
+                // always runs draft and verify as separate paired phases; a
+                // draft+verify mega graph captured on rank1 alone could never
+                // launch (its exchanges need rank0) and only wasted GPU1 VRAM.
             }
             graphs_captured = true;
             if (debug_log) {
                 printf("[TP2] graphs captured: T1 ns dense/sparse%s%s\n",
-                       verify_graphs ? ", T1v/linear2/4/6/8 dense+sparse, tree4/6/8 dense, commit[1..8]" : "",
-                       has_dflash ? ", draft + DF mega dense/sparse" : "");
+                       (verify_graphs && !sm75_eager_verify) ? ", T1v/linear2/4/6/8 dense+sparse, tree4/6/8 dense, commit[1..8]"
+                       : (verify_graphs ? ", verify/commit eager (no verify graphs)" : ""),
+                       has_dflash ? ", draft" : "");
             }
             return;
         }
@@ -7706,27 +7701,33 @@ struct TP2Runner {
             std::exit(1);
         }
         if (dflash_mode) {
-            for (int r = 0; r < 2; ++r) {
-                Qwen4IQEngine* e = ranks[r];
-                if (!e->graph_t1v_dense || !e->graph_t1v_sparse ||
-                    !e->graph_t2_dense || !e->graph_t2_sparse ||
-                    !e->graph_t4_dense || !e->graph_t4_sparse ||
-                    !e->graph_t6_dense || !e->graph_t6_sparse ||
-                    !e->graph_t8_dense || !e->graph_t8_sparse ||
-                    !e->graph_t4_tree_dense || !e->graph_t6_tree_dense || !e->graph_t8_tree_dense) {
-                    std::fprintf(stderr, "ERROR: [TP2] rank%d verify/tree graphs missing after capture\n", r);
-                    std::exit(1);
-                }
-                for (int n = 0; n < 8; ++n) {
-                    if (!e->graph_commit[n] || !e->graph_commit_tree[n]) {
-                        std::fprintf(stderr, "ERROR: [TP2] rank%d commit graphs missing after capture\n", r);
+            // EXP-013 P1-3: with Q4SM_SM75_EAGER_VERIFY=1 capture_graphs()
+            // deliberately skips verify/tree/commit graphs and CMD_VERIFY /
+            // CMD_COMMIT fall back to eager bodies on both ranks. Only the
+            // T1 ns graphs (checked above) and the rank1 draft graph are
+            // mandatory then. Rank policies are enforced equal above.
+            if (!ranks[0]->sm75_eager_verify) {
+                for (int r = 0; r < 2; ++r) {
+                    Qwen4IQEngine* e = ranks[r];
+                    if (!e->graph_t1v_dense || !e->graph_t1v_sparse ||
+                        !e->graph_t2_dense || !e->graph_t2_sparse ||
+                        !e->graph_t4_dense || !e->graph_t4_sparse ||
+                        !e->graph_t6_dense || !e->graph_t6_sparse ||
+                        !e->graph_t8_dense || !e->graph_t8_sparse ||
+                        !e->graph_t4_tree_dense || !e->graph_t6_tree_dense || !e->graph_t8_tree_dense) {
+                        std::fprintf(stderr, "ERROR: [TP2] rank%d verify/tree graphs missing after capture\n", r);
                         std::exit(1);
+                    }
+                    for (int n = 0; n < 8; ++n) {
+                        if (!e->graph_commit[n] || !e->graph_commit_tree[n]) {
+                            std::fprintf(stderr, "ERROR: [TP2] rank%d commit graphs missing after capture\n", r);
+                            std::exit(1);
+                        }
                     }
                 }
             }
-            if (!ranks[1]->graph_df_draft || !ranks[1]->graph_df_verify_dense ||
-                !ranks[1]->graph_df_verify_sparse) {
-                std::fprintf(stderr, "ERROR: [TP2] rank1 DFlash2 graphs missing after capture\n");
+            if (!ranks[1]->graph_df_draft) {
+                std::fprintf(stderr, "ERROR: [TP2] rank1 DFlash2 draft graph missing after capture\n");
                 std::exit(1);
             }
         }
