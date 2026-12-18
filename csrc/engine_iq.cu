@@ -982,6 +982,7 @@ struct Qwen4IQEngine {
     bool tp2_capture_no_warmup = false;
     bool tp2_verify_only = false;    // TP2 rank0 verify/commit support without drafter weights
     bool tp2_prefill_defer_err = false;  // TP2 CMD_PREFILL: controller collects err/seq itself (EXP-013 P1-5)
+    bool tp2_no_leaf_gdn = false;  // Q4SM_TP2_NO_LEAF_GDN=1: force snapshot tree GDN kernel (EXP-013 opt fallback)
     bool graph_df_draft_leaf_ok = false;
     bool pp2_verify_only = false;    // stage0 verify graph/commit support without drafter weights
     bool sm75_eager_verify = false;
@@ -1704,6 +1705,8 @@ struct Qwen4IQEngine {
         if (is_sm75) {
             int f = parse_flag_env("Q4SM_SM75_EAGER_VERIFY");
             if (f >= 0) sm75_eager_verify = (f != 0);
+            f = parse_flag_env("Q4SM_TP2_NO_LEAF_GDN");
+            if (f >= 0) tp2_no_leaf_gdn = (f != 0);
             int v = parse_int_env("Q4SM_SM75_VERIFY_T", 0, 8);
             if (v >= 0) sm75_verify_T = v;
             f = parse_flag_env("Q4SM_SM75_CONF_T");
@@ -3804,9 +3807,18 @@ struct Qwen4IQEngine {
                     is_verify ? d_gdn_preconv[gi] : nullptr, B, is_verify ? 0 : B,
                     (is_verify ? ts : nullptr));
                 if (is_verify && ts != nullptr) {
-                    k_tp2_gdn_recurrence_tree_iq<<<dim3(16, 16), 128, 0, stream>>>(
-                        qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
-                        d_gdn_state[gi], nullptr, d_gdn_core, B, ts);
+                    // EXP-013 opt: compact leaf kernel (8.5 KiB smem) with the
+                    // snapshot tree kernel kept as env-gated fallback
+                    // (Q4SM_TP2_NO_LEAF_GDN=1) and for non-leaf configurations.
+                    if (!tp2_no_leaf_gdn) {
+                        k_tp2_gdn_recurrence_leaf_iq<<<dim3(16, 16), 128, 0, stream>>>(
+                            qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
+                            d_gdn_state[gi], nullptr, d_gdn_core, B, ts);
+                    } else {
+                        k_tp2_gdn_recurrence_tree_iq<<<dim3(16, 16), 128, 0, stream>>>(
+                            qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
+                            d_gdn_state[gi], nullptr, d_gdn_core, B, ts);
+                    }
                 } else {
                     k_tp2_gdn_recurrence_iq<<<dim3(16, 16), 128, 0, stream>>>(
                         qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
@@ -7616,6 +7628,7 @@ struct TP2Runner {
                 r0->sm75_conf_T_mode != r1->sm75_conf_T_mode ||
                 r0->sm75_leaf_mode != r1->sm75_leaf_mode ||
                 r0->sm75_eager_verify != r1->sm75_eager_verify ||
+                r0->tp2_no_leaf_gdn != r1->tp2_no_leaf_gdn ||
                 r0->sm75_no_extra_mode != r1->sm75_no_extra_mode ||
                 r0->df_vocab_limit != r1->df_vocab_limit) {
                 std::fprintf(stderr, "ERROR: [TP2] rank0/rank1 verify policy mismatch\n");

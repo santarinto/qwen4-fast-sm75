@@ -459,6 +459,159 @@ __global__ void __launch_bounds__(128, 4) k_tp2_gdn_recurrence_tree_iq(
     }
 }
 
+// EXP-013 opt: compact leaf-first TP2 tree recurrence (no s_branch_S).
+// Adapted from k_gdn_recurrence_iq_leaf (single-GPU sm_75) to the TP2 local
+// compact layout ([B,8192] qkvz, [B,32] ba, 16 local V heads). Same FMA order
+// as the tree kernel; a side leaf (M7 invariant: immediately before its
+// sibling main child, same parent) runs in tmp[8] while persistent S stays at
+// the parent state. Smem ~8.5 KiB vs 20.8 KiB for the snapshot tree kernel.
+// Producer guarantee: TP2 tree specs come only from leaf_build_tree (or the
+// linear warmup spec, where do_leaf_tree is false), so the M7 adjacency the
+// side detection relies on always holds for ts != nullptr executions.
+__global__ void __launch_bounds__(128, 4) k_tp2_gdn_recurrence_leaf_iq(
+    const __nv_bfloat16* __restrict__ qkvz,  // [B, 8192]
+    const float* __restrict__ ba_raw,        // [B, 32] beta[0..15], alpha[16..31]
+    const float* __restrict__ ssm_a,         // [16]
+    const float* __restrict__ dt_bias,       // [16]
+    const float* __restrict__ state_in,      // [16, 128, 128]
+    float* __restrict__ state_out,           // optional (nullptr in TP2 verify)
+    __nv_bfloat16* __restrict__ out_bf16,    // [B, 4096] local heads first 2048
+    int B,
+    const TreeSpecIQ* __restrict__ tree_spec = nullptr
+) {
+    const int vh      = blockIdx.x;
+    const int vtile   = blockIdx.y;
+    const int kh      = vh & 15;
+    const int tid     = threadIdx.x;
+    const int v_local = tid >> 4;
+    const int k_lane  = tid & 15;
+    const int v_idx   = vtile * 8 + v_local;
+    const int k0      = k_lane * 8;
+    const size_t s_off = ((size_t)vh * 128 + v_idx) * 128 + k0;
+    const float4* s_in_p = reinterpret_cast<const float4*>(state_in + s_off);
+    float S[8];
+    {
+        float4 f0 = s_in_p[0], f1 = s_in_p[1];
+        S[0]=f0.x; S[1]=f0.y; S[2]=f0.z; S[3]=f0.w;
+        S[4]=f1.x; S[5]=f1.y; S[6]=f1.z; S[7]=f1.w;
+    }
+    const float nA  = ssm_a[vh];
+    const float dtb = dt_bias[vh];
+    constexpr float Q_SCALE = 0.08838834764831845f;
+    __shared__ float s_q[8][128], s_k[8][128], s_v[8][8];
+    __shared__ float s_beta[8], s_decay[8];
+    const int wid = tid >> 5, lane = tid & 31;
+    for (int b0 = 0; b0 < B; b0 += 8) {
+        const int chunk = min(8, B - b0);
+        if (b0 > 0) __syncthreads();
+        for (int bi = wid; bi < chunk; bi += 4) {
+            const int b = b0 + bi;
+            const __nv_bfloat16* row = qkvz + (size_t)b * 8192;
+            uint2 q2 = reinterpret_cast<const uint2*>(row + kh * 128)[lane];
+            uint2 k2 = reinterpret_cast<const uint2*>(row + 2048 + kh * 128)[lane];
+            const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(&q2);
+            const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&k2);
+            float2 qf0 = __bfloat1622float2(qp[0]), qf1 = __bfloat1622float2(qp[1]);
+            float2 kf0 = __bfloat1622float2(kp[0]), kf1 = __bfloat1622float2(kp[1]);
+            float qsq = fmaf(qf0.x, qf0.x, fmaf(qf0.y, qf0.y, fmaf(qf1.x, qf1.x, qf1.y * qf1.y)));
+            float ksq = fmaf(kf0.x, kf0.x, fmaf(kf0.y, kf0.y, fmaf(kf1.x, kf1.x, kf1.y * kf1.y)));
+            qsq = warp_reduce_sum(qsq);
+            ksq = warp_reduce_sum(ksq);
+            float q_inv = rsqrtf(qsq + 1e-6f) * Q_SCALE;
+            float k_inv = rsqrtf(qsq + 1e-6f);
+            reinterpret_cast<float4*>(s_q[bi])[lane] = make_float4(qf0.x * q_inv, qf0.y * q_inv, qf1.x * q_inv, qf1.y * q_inv);
+            reinterpret_cast<float4*>(s_k[bi])[lane] = make_float4(kf0.x * k_inv, kf0.y * k_inv, kf1.x * k_inv, kf1.y * k_inv);
+            if (lane < 8) {
+                s_v[bi][lane] = __bfloat162float(row[4096 + vh * 128 + vtile * 8 + lane]);
+            }
+            if (lane == 0) {
+                s_beta[bi]  = sigmoid_f32(ba_raw[(size_t)b * 32 + vh]);
+                float a_in  = ba_raw[(size_t)b * 32 + 16 + vh] + dtb;
+                float sp    = (a_in > 20.0f) ? a_in : log1pf(__expf(a_in));
+                s_decay[bi] = __expf(nA * sp);
+            }
+        }
+        __syncthreads();
+        const bool do_leaf_tree = (b0 == 0 && tree_spec != nullptr && !tree_spec->is_linear);
+        for (int bi = 0; bi < chunk; ++bi) {
+            const int b = b0 + bi;
+            float4 kf0 = reinterpret_cast<const float4*>(s_k[bi] + k0)[0];
+            float4 kf1 = reinterpret_cast<const float4*>(s_k[bi] + k0)[1];
+            float4 qf0 = reinterpret_cast<const float4*>(s_q[bi] + k0)[0];
+            float4 qf1 = reinterpret_cast<const float4*>(s_q[bi] + k0)[1];
+            float kt[8] = {kf0.x, kf0.y, kf0.z, kf0.w, kf1.x, kf1.y, kf1.z, kf1.w};
+            float qt[8] = {qf0.x, qf0.y, qf0.z, qf0.w, qf1.x, qf1.y, qf1.z, qf1.w};
+            float beta_t = s_beta[bi], decay_t = s_decay[bi];
+            bool is_side = false;
+            if (do_leaf_tree) {
+                // M7: side leaf is the sibling immediately preceding its main
+                // child in DFS pre-order (same parent), per leaf_build_tree.
+                if (bi + 1 < chunk &&
+                    (int)tree_spec->parent[bi + 1] == (int)tree_spec->parent[bi]) {
+                    is_side = true;
+                }
+            }
+            if (!is_side) {
+                float kv_mem = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    S[j] *= decay_t;
+                    kv_mem = fmaf(S[j], kt[j], kv_mem);
+                }
+                kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 8);
+                kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 4);
+                kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 2);
+                kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 1);
+                float delta_v = (s_v[bi][v_local] - kv_mem) * beta_t;
+                float out_v = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    S[j] = fmaf(kt[j], delta_v, S[j]);
+                    out_v = fmaf(S[j], qt[j], out_v);
+                }
+                out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 8);
+                out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 4);
+                out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 2);
+                out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 1);
+                if (k_lane == 0 && out_bf16 != nullptr) {
+                    out_bf16[(size_t)b * 4096 + vh * 128 + v_idx] = __float2bfloat16(out_v);
+                }
+            } else {
+                float tmp[8];
+                float kv_mem = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    tmp[j] = S[j] * decay_t;
+                    kv_mem = fmaf(tmp[j], kt[j], kv_mem);
+                }
+                kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 8);
+                kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 4);
+                kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 2);
+                kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 1);
+                float delta_v = (s_v[bi][v_local] - kv_mem) * beta_t;
+                float out_v = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    tmp[j] = fmaf(kt[j], delta_v, tmp[j]);
+                    out_v = fmaf(tmp[j], qt[j], out_v);
+                }
+                out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 8);
+                out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 4);
+                out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 2);
+                out_v += __shfl_xor_sync(0xFFFFFFFFu, out_v, 1);
+                if (k_lane == 0 && out_bf16 != nullptr) {
+                    out_bf16[(size_t)b * 4096 + vh * 128 + v_idx] = __float2bfloat16(out_v);
+                }
+            }
+        }
+    }
+    if (state_out != nullptr) {
+        float4* s_out_p = reinterpret_cast<float4*>(state_out + s_off);
+        s_out_p[0] = make_float4(S[0], S[1], S[2], S[3]);
+        s_out_p[1] = make_float4(S[4], S[5], S[6], S[7]);
+    }
+}
+
 // TP2 commit: all-30-layer local GDN recurrence along accepted path (compact qkvz/ba saves).
 __global__ void __launch_bounds__(128) k_tp2_gdn_recurrence_commit_all30_iq(
     __nv_bfloat16* const* __restrict__ qkvz_ptrs, // [30] -> [max_T, 8192]
