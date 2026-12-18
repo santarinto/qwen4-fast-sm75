@@ -7940,13 +7940,50 @@ struct TP2Runner {
                 }
             });
         }
+        // EXP-013 opt profiling (env-gated, off by default): wall time the
+        // main thread spends in each paired phase (worker execution + sync
+        // wakeups), verify split by T_exec. Used to size the COMMIT pause
+        // before fusing COMMIT with the next DRAFT.
+        const bool ph_timing = []() {
+            const char* v = std::getenv("Q4SM_TP2_PHASE_TIMING");
+            return v != nullptr && std::strcmp(v, "1") == 0;
+        }();
+        double ph_ms[6] = {0, 0, 0, 0, 0, 0};
+        long ph_n[6] = {0, 0, 0, 0, 0, 0};
+        double ph_verify_T_ms[9] = {0};
+        long ph_verify_T_n[9] = {0};
+        auto print_phase_timing = [&]() {
+            if (!ph_timing) return;
+            auto avg = [&](double s, long n) { return n > 0 ? s / (double)n : 0.0; };
+            std::fprintf(stderr,
+                "[TP2][PHASE] prefill=%.3fms draft=%.3fms/n=%ld verify=%.3fms/n=%ld commit=%.3fms/n=%ld commit_draft=%.3fms/n=%ld | verify by T:",
+                avg(ph_ms[CMD_PREFILL], ph_n[CMD_PREFILL]),
+                avg(ph_ms[CMD_DRAFT], ph_n[CMD_DRAFT]), ph_n[CMD_DRAFT],
+                avg(ph_ms[CMD_VERIFY], ph_n[CMD_VERIFY]), ph_n[CMD_VERIFY],
+                avg(ph_ms[CMD_COMMIT], ph_n[CMD_COMMIT]), ph_n[CMD_COMMIT],
+                avg(ph_ms[5], ph_n[5]), ph_n[5]);
+            for (int T = 1; T <= 8; ++T)
+                if (ph_verify_T_n[T] > 0)
+                    std::fprintf(stderr, " T%d=%.3fms/n%ld", T, avg(ph_verify_T_ms[T], ph_verify_T_n[T]), ph_verify_T_n[T]);
+            std::fprintf(stderr, "\n");
+            std::fflush(stderr);
+        };
         auto run_phase = [&](int cmd) -> bool {
+            double ph_t0 = ph_timing ? now_sec() : 0.0;
             std::unique_lock<std::mutex> lk(sync.m);
             if (sync.quit) return false;
             sync.cmd = cmd;
             uint64_t g = ++sync.gen;
             sync.cv.notify_all();
             sync.cv.wait(lk, [&]() { return sync.done[0] >= g && sync.done[1] >= g; });
+            if (ph_timing) {
+                double dt_ms = (now_sec() - ph_t0) * 1e3;
+                if (cmd >= 0 && cmd < 6) { ph_ms[cmd] += dt_ms; ph_n[cmd]++; }
+                if (cmd == CMD_VERIFY && ctl->T_exec >= 0 && ctl->T_exec < 9) {
+                    ph_verify_T_ms[ctl->T_exec] += dt_ms;
+                    ph_verify_T_n[ctl->T_exec]++;
+                }
+            }
             return true;
         };
         auto quit_workers = [&]() {
@@ -8009,6 +8046,7 @@ struct TP2Runner {
         if (stream_tokens) { std::printf("T %lld\n", (long long)anchor); std::fflush(stdout); }
         if (is_stop(anchor) || max_new <= 1) {
             quit_workers();
+            print_phase_timing();
             dec_sec = 1e-9; avg_accept = 1.0;
             return out;
         }
@@ -8292,6 +8330,7 @@ struct TP2Runner {
         }
         double dec_end = now_sec();
         quit_workers();
+        print_phase_timing();
         dec_sec = dec_end - td0;
         avg_accept = (steps > 0) ? ((double)total_acc / steps) : 1.0;
         spec_steps += (uint64_t)steps;
