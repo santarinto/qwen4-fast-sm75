@@ -390,16 +390,19 @@ static void test_validator_positives() {
         h.tensor("per_layer_token_embd.weight", 2, {128, static_cast<uint64_t>(kFixtureRows)},
                  GGML_TYPE_Q8_0, 0);
         h.finish(32, static_cast<uint64_t>(kFixtureRows) * 136);
-        const char* path = "ple_gguf_test_fixture.gguf";
-        FILE* f = std::fopen(path, "wb");
+        // Unique temp file: never truncate/remove a pre-existing file in cwd.
+        char path_tmpl[] = "/tmp/ple_gguf_test_fixture_XXXXXX";
+        const int fd = mkstemp(path_tmpl);
+        CHECK(fd >= 0);
+        FILE* f = (fd >= 0) ? ::fdopen(fd, "wb") : nullptr;
         CHECK(f != nullptr);
         if (f) {
             CHECK(std::fwrite(h.b.data(), 1, h.b.size(), f) == h.b.size());
             CHECK(std::fclose(f) == 0);
             PleDesc d; std::string err;
-            CHECK(parse_ple_gguf_file(path, d, err, kFixtureRows));
+            CHECK(parse_ple_gguf_file(path_tmpl, d, err, kFixtureRows));
             CHECK_EQ(d.bytes, static_cast<uint64_t>(kFixtureRows) * 136ULL);
-            std::remove(path);
+            std::remove(path_tmpl);
         }
     }
 }
@@ -454,7 +457,7 @@ static void test_validator_negatives() {
     { Builder h = simple(GGML_TYPE_IQ4_NL, 65); h.finish(32, 65 * 72);
       expect_reject("ne1=max+1 mini", h.b, h.b.size(), 64); }
     { Builder h = simple(GGML_TYPE_IQ4_NL, R + 1); h.finish(32, 0);
-      expect_reject("ne1=max+1 full", h.b, 1ULL << 40); }
+      expect_reject_err("ne1=max+1 full", h.b, h.b.size(), PLE_N_ROWS, "outside [1,"); }
     // Unsupported tensor types (incl. same-size Q4_0 and Q8_1).
     for (uint32_t t : {2u, 7u, 9u, 0u, 999u}) {
         Builder h = simple(t, 64); h.finish(32, 64 * 72);
@@ -487,7 +490,10 @@ static void test_validator_negatives() {
     { Builder h; h.header(1, 1); h.str("arr"); h.u32(9); h.u32(10); h.u64(1ULL << 60);
       h.finish(32, 0); expect_reject("huge array len", h.b, h.b.size(), 64); }
     { Builder h; h.header(1, 1); h.str("arr"); h.u32(9); h.u32(9); h.u64(1);
-      h.finish(32, 0); expect_reject("nested array", h.b, h.b.size(), 64); }
+      h.u32(10); h.u64(1); h.u64(42);  // complete inner array value
+      h.tensor("per_layer_token_embd.weight", 2, {128, 64}, GGML_TYPE_IQ4_NL, 0);
+      h.finish(32, 64 * 72);
+      expect_reject_err("nested array", h.b, h.b.size(), 64, "unsupported GGUF array element type"); }
     { Builder h; h.header(1, 1); h.str("k"); h.u32(13); h.finish(32, 0);
       expect_reject("unknown kv type", h.b, h.b.size(), 64); }
     { Builder h; h.header(1, 1); h.str("k"); h.u32(9); h.u32(77); h.u64(1);
@@ -514,7 +520,8 @@ static void test_validator_negatives() {
       expect_reject("offset not multiple of A", h.b, h.b.size(), 8); }
     // Overflow: rows within a huge max but bytes overflow u64.
     { Builder h = simple(GGML_TYPE_BF16, 1ULL << 60); h.finish(32, 0);
-      expect_reject("rows*row_bytes overflow", h.b, 1ULL << 40, UINT64_MAX / 2); }
+      expect_reject_err("rows*row_bytes overflow", h.b, 1ULL << 40, UINT64_MAX / 2,
+                          "PLE tensor size overflow"); }
     // Truncated mid tensor-info (file ends right after the name).
     { Builder h; h.header(1, 0); h.str("per_layer_token_embd.weight");
       expect_reject("truncated tensor info", h.b, h.b.size(), 64); }

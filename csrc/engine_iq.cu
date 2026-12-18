@@ -17,6 +17,7 @@
 #include <cassert>
 #include <cctype>
 #include <cstring>
+#include <cerrno>
 #include <cstdint>
 #include <cmath>
 #include <limits>
@@ -32,6 +33,9 @@
 #include <iostream>
 #include <sstream>
 #include <thread>
+#include <memory>
+#include <mutex>
+#include <condition_variable>
 #include <map>
 #ifdef _WIN32
 #define fseeko _fseeki64
@@ -39,13 +43,16 @@
 #elif defined(__linux__)
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/resource.h>
 #include <unistd.h>
+#include <linux/mempolicy.h>
 #endif
 
 #include "model_format_iq.hpp"
 #include "ple_gguf.hpp"
 #include "input_validation.hpp"
 #include "kernels_iq_sm86.cuh"
+#include "kernels_tp2.cuh"
 #include "cpu_moe_iq.hpp"
 #include "sampling.cuh"
 
@@ -72,6 +79,122 @@ static inline size_t align256(size_t x) { return (x + 255ULL) & ~255ULL; }
 static inline double now_sec() {
     using clk = std::chrono::steady_clock;
     return std::chrono::duration<double>(clk::now().time_since_epoch()).count();
+}
+
+// ============================================================================
+// PP2 prototype: device NUMA discovery and per-thread init/control binding.
+// ============================================================================
+#if defined(__linux__)
+static inline std::vector<int> pp2_parse_cpulist(const std::string& spec) {
+    std::vector<int> out;
+    std::stringstream ss(spec);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        if (item.empty()) continue;
+        const size_t dash = item.find('-');
+        try {
+            if (dash == std::string::npos) {
+                out.push_back(std::stoi(item));
+            } else {
+                const int a = std::stoi(item.substr(0, dash));
+                const int b = std::stoi(item.substr(dash + 1));
+                for (int c = a; c <= b; ++c) out.push_back(c);
+            }
+        } catch (...) {
+        }
+    }
+    return out;
+}
+#endif
+
+static inline int gpu_numa_node_for_device(int device) {
+#if defined(__linux__)
+    char bus[64] = {0};
+    if (cudaDeviceGetPCIBusId(bus, (int)sizeof(bus), device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -1;
+    }
+    auto read_node = [](const std::string& b) -> int {
+        std::ifstream in("/sys/bus/pci/devices/" + b + "/numa_node");
+        int node = -1;
+        if (in >> node) return node;
+        return -1;
+    };
+    std::string b(bus);
+    int node = read_node(b);
+    if (node < 0) {
+        const size_t pos = b.find(':');
+        if (pos != std::string::npos && pos > 0) {
+            char norm[16];
+            std::snprintf(norm, sizeof(norm), "%04x",
+                          (unsigned)std::strtoul(b.substr(0, pos).c_str(), nullptr, 16));
+            node = read_node(std::string(norm) + b.substr(pos));
+        }
+    }
+    return node;
+#else
+    (void)device;
+    return -1;
+#endif
+}
+
+static inline int pp2_bind_thread_to_numa_node(int node, const char* who, bool verbose = true) {
+#if defined(__linux__)
+    if (node < 0 || node > 63) {
+        std::fprintf(stderr, "ERROR: [PP2] %s: invalid NUMA node %d\n", who, node);
+        return -1;
+    }
+    std::ifstream in("/sys/devices/system/node/node" + std::to_string(node) + "/cpulist");
+    std::string spec;
+    if (!(in >> spec)) {
+        std::fprintf(stderr, "ERROR: [PP2] %s: cannot read cpus for NUMA node %d\n", who, node);
+        return -1;
+    }
+    const std::vector<int> cpus = pp2_parse_cpulist(spec);
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    const bool has_allowed = (sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
+    int chosen = -1;
+    for (int c : cpus) {
+        if (c >= 0 && c < CPU_SETSIZE && (!has_allowed || CPU_ISSET(c, &allowed))) {
+            chosen = c;
+            break;
+        }
+    }
+    if (chosen < 0) {
+        std::fprintf(stderr, "ERROR: [PP2] %s: no allowed CPU on NUMA node %d\n", who, node);
+        return -1;
+    }
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(chosen, &set);
+    if (sched_setaffinity(0, sizeof(set), &set) != 0) {
+        std::fprintf(stderr, "ERROR: [PP2] %s: sched_setaffinity(cpu=%d) failed: %s\n",
+                     who, chosen, std::strerror(errno));
+        return -1;
+    }
+#if defined(SYS_set_mempolicy)
+    unsigned long nodemask = 1UL << (unsigned)node;
+    if (syscall(SYS_set_mempolicy, 1UL /* MPOL_PREFERRED */, &nodemask, 64UL) != 0) {
+        std::fprintf(stderr, "ERROR: [PP2] %s: set_mempolicy(MPOL_PREFERRED, %d) failed: %s\n",
+                     who, node, std::strerror(errno));
+        return -1;
+    }
+#else
+    std::fprintf(stderr, "ERROR: [PP2] %s: set_mempolicy syscall is unavailable on this build\n", who);
+    return -1;
+#endif
+    if (verbose) {
+        std::printf("[PP2] %s: NUMA node=%d bound_cpu=%d policy=--cpunodebind=%d --preferred=%d (mempolicy MPOL_PREFERRED)\n",
+                    who, node, chosen, node, node);
+        std::fflush(stdout);
+    }
+    return chosen;
+#else
+    (void)node;
+    (void)who;
+    return -1;
+#endif
 }
 
 // ============================================================================
@@ -173,6 +296,7 @@ struct LayerWeightsIQ {
     // MoE Routed Experts (256 unified VRAM-or-UVA pointers!)
     uint32_t gu_type = 0, dn_type = 0;
     size_t gu_row_bytes = 0, dn_row_bytes = 0, up_off = 0, dn_off = 0, blob_bytes = 0;
+    size_t orig_blob_bytes = 0, orig_up_off = 0, orig_dn_off = 0;
     const uint8_t** d_exp_ptrs = nullptr; // device array [256] of VRAM/UVA pointers!
 };
 
@@ -360,6 +484,204 @@ static inline bool alloc_numa_interleaved_mapped(uint8_t** out_host, size_t byte
     return cudaHostAlloc(out_host, bytes, cudaHostAllocMapped) == cudaSuccess;
 }
 
+
+// ============================================================================
+// TP2 Stage A PLE NUMA0 first-touch + single cudaHostRegister allocator/logging
+// ============================================================================
+struct Tp2PleVmaInfo {
+    uintptr_t start = 0, end = 0;
+    bool found = false;
+    long long n0_pages = 0, n1_pages = 0;
+    long long anon_huge_kb = 0, rss_kb = 0, size_kb = 0, locked_kb = 0;
+    std::string numa_line;
+};
+
+static bool tp2_read_vma_info(void* ptr, Tp2PleVmaInfo& info) {
+#if defined(__linux__)
+    info = Tp2PleVmaInfo{};
+    uintptr_t a = reinterpret_cast<uintptr_t>(ptr);
+    {
+        std::ifstream maps("/proc/self/maps");
+        std::string line;
+        while (std::getline(maps, line)) {
+            std::istringstream iss(line);
+            std::string range;
+            if (!(iss >> range)) continue;
+            size_t dash = range.find('-');
+            if (dash == std::string::npos) continue;
+            uintptr_t s = 0, e = 0;
+            try {
+                s = std::stoull(range.substr(0, dash), nullptr, 16);
+                e = std::stoull(range.substr(dash + 1), nullptr, 16);
+            } catch (...) { continue; }
+            if (s <= a && a < e) { info.start = s; info.end = e; info.found = true; break; }
+        }
+    }
+    if (!info.found) return false;
+    {
+        std::ifstream f("/proc/self/numa_maps");
+        std::string line;
+        while (std::getline(f, line)) {
+            std::istringstream iss(line);
+            std::string tok;
+            if (!(iss >> tok)) continue;
+            uintptr_t s = 0;
+            try { s = std::stoull(tok, nullptr, 16); } catch (...) { continue; }
+            if (s != info.start) continue;
+            info.numa_line = line;
+            while (iss >> tok) {
+                if (tok.rfind("N0=", 0) == 0) info.n0_pages += std::stoll(tok.substr(3));
+                else if (tok.rfind("N1=", 0) == 0) info.n1_pages += std::stoll(tok.substr(3));
+            }
+            break;
+        }
+    }
+    {
+        std::ifstream f("/proc/self/smaps");
+        std::string line;
+        bool in = false;
+        while (std::getline(f, line)) {
+            if (line.find('-') != std::string::npos && line.find(' ') != std::string::npos) {
+                std::istringstream iss(line);
+                std::string range;
+                if (iss >> range) {
+                    size_t dash = range.find('-');
+                    uintptr_t s = 0;
+                    bool valid = dash != std::string::npos;
+                    if (valid) { try { s = std::stoull(range.substr(0, dash), nullptr, 16); } catch (...) { valid = false; } }
+                    if (valid) {
+                        if (s == info.start) in = true;
+                        else if (in) break;
+                    }
+                }
+            }
+            if (!in) continue;
+            auto parse_kb = [&](const char* key, long long& dst) {
+                if (line.rfind(key, 0) == 0) {
+                    std::istringstream iss(line.substr(std::strlen(key)));
+                    long long v = 0;
+                    if (iss >> v) dst = v;
+                }
+            };
+            parse_kb("Size:", info.size_kb);
+            parse_kb("Rss:", info.rss_kb);
+            parse_kb("AnonHugePages:", info.anon_huge_kb);
+            parse_kb("Locked:", info.locked_kb);
+        }
+    }
+    return true;
+#else
+    (void)ptr; (void)info; return false;
+#endif
+}
+
+static bool tp2_set_mempolicy_mode(int mode, unsigned long mask) {
+#if defined(__linux__) && defined(SYS_set_mempolicy)
+    if (mode == MPOL_DEFAULT) {
+        return syscall(SYS_set_mempolicy, MPOL_DEFAULT, nullptr, 0UL) == 0;
+    }
+    return syscall(SYS_set_mempolicy, mode, &mask, sizeof(mask) * 8) == 0;
+#else
+    (void)mode; (void)mask; return false;
+#endif
+}
+
+static void tp2_log_ple_vma(const char* tag, void* ptr, size_t bytes) {
+    Tp2PleVmaInfo vi;
+    bool ok = tp2_read_vma_info(ptr, vi);
+    long long rlim_cur = -1;  // numeric fallback when rlimit is unavailable
+    unsigned long long avail_kb = 0, swap_free_kb = 0;
+#if defined(__linux__)
+    {
+        struct rlimit rl{};
+        (void)getrlimit(RLIMIT_MEMLOCK, &rl);
+        rlim_cur = (long long)rl.rlim_cur;
+    }
+    avail_kb = host_mem_available_bytes() / 1024ULL;
+    {
+        std::ifstream f("/proc/meminfo");
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.rfind("SwapFree:", 0) == 0) {
+                std::istringstream iss(line.substr(9));
+                iss >> swap_free_kb;
+            }
+        }
+    }
+#endif
+    if (ok) {
+        std::printf("[TP2][PLE] %s ptr=%p bytes=%zu N0_pages=%lld N1_pages=%lld "
+                    "AnonHugePages_kB=%lld Rss_kB=%lld Size_kB=%lld Locked_kB=%lld "
+                    "MemAvailable_kB=%llu SwapFree_kB=%llu RLIMIT_MEMLOCK=%lld\n",
+                    tag, ptr, bytes, vi.n0_pages, vi.n1_pages, vi.anon_huge_kb,
+                    vi.rss_kb, vi.size_kb, vi.locked_kb, avail_kb, swap_free_kb,
+                    rlim_cur);
+    } else {
+        std::printf("[TP2][PLE] %s ptr=%p bytes=%zu vma_info=MISSING\n", tag, ptr, bytes);
+    }
+    std::fflush(stdout);
+}
+
+static bool alloc_tp2_ple_numa0_mapped(uint8_t** out_host, size_t bytes) {
+#if defined(__linux__)
+    auto map_touch = [&](bool nohuge) -> void* {
+        if (!tp2_set_mempolicy_mode(MPOL_BIND, 1UL)) {
+            std::fprintf(stderr, "[TP2][PLE] set_mempolicy(MPOL_BIND,node0) failed: %s\n",
+                         std::strerror(errno));
+        }
+        void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) {
+            std::fprintf(stderr, "[TP2][PLE] mmap(%zu) failed: %s\n", bytes, std::strerror(errno));
+            tp2_set_mempolicy_mode(MPOL_DEFAULT, 0);
+            return nullptr;
+        }
+#if defined(SYS_mbind)
+        {
+            unsigned long nodemask = 1UL;
+            (void)syscall(SYS_mbind, p, bytes, MPOL_BIND, &nodemask, 64UL, 0U);
+        }
+#endif
+        if (nohuge) {
+            int mrc = madvise(p, bytes, MADV_NOHUGEPAGE);
+            std::printf("[TP2][PLE] fallback madvise(MADV_NOHUGEPAGE) rc=%d\n", mrc);
+            std::fflush(stdout);
+        }
+        volatile uint8_t* vp = reinterpret_cast<volatile uint8_t*>(p);
+        for (size_t off = 0; off < bytes; off += 4096) vp[off] = 0;
+        tp2_set_mempolicy_mode(MPOL_DEFAULT, 0);
+        return p;
+    };
+    void* p = map_touch(false);
+    if (!p) return false;
+    Tp2PleVmaInfo pre;
+    tp2_read_vma_info(p, pre);
+    tp2_log_ple_vma("first_touch", p, bytes);
+    if (pre.n1_pages > 0) {
+        std::printf("[TP2][PLE] WARNING THP migration to NUMA1 detected (N1_pages=%lld > 0); "
+                    "falling back to MADV_NOHUGEPAGE\n", pre.n1_pages);
+        std::fflush(stdout);
+        munmap(p, bytes);
+        p = map_touch(true);
+        if (!p) return false;
+        tp2_log_ple_vma("first_touch_nohuge", p, bytes);
+    }
+    const cudaError_t reg_err =
+        cudaHostRegister(p, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped);
+    if (reg_err != cudaSuccess) {
+        std::fprintf(stderr, "[TP2][PLE] cudaHostRegister(%zu, Portable|Mapped) failed: %s (%d)\n",
+                     bytes, cudaGetErrorString(reg_err), (int)reg_err);
+        (void)cudaGetLastError();
+        munmap(p, bytes);
+        return false;
+    }
+    tp2_log_ple_vma("after_register", p, bytes);
+    *out_host = reinterpret_cast<uint8_t*>(p);
+    return true;
+#else
+    (void)out_host; (void)bytes; return false;
+#endif
+}
 
 // ============================================================================
 // Experiment 6: sm_75 greedy DFlash2 leaf-first tree runtime helpers
@@ -584,6 +906,11 @@ static void leaf_build_tree(const int* vi, const int64_t* block8, int mode,
 // ============================================================================
 // Main Multi-Arch Qwen4 IQ Engine
 // ============================================================================
+__global__ void __launch_bounds__(256) k_out_hc_silu_256(
+    const float* __restrict__ in_f32,
+    __nv_bfloat16* __restrict__ out_bf
+);
+
 struct Qwen4IQEngine {
     cudaStream_t stream      = nullptr;
     cudaStream_t stream_aux  = nullptr;
@@ -622,6 +949,44 @@ struct Qwen4IQEngine {
     bool force_embed_uva = false;
     bool force_sm75_mmq = false;
     bool is_sm75 = false;
+    // Optional opt-in PP2 prototype stage (set before init(); false => unchanged
+    // single-card path). Stage 0 owns layers [0,20), PLE and embedding; stage 1
+    // owns layers [20,40), input norm, output HC and LM head.
+    static constexpr int PP2_SPLIT_LAYER = 20;
+    bool pp2_stage_mode = false;
+    int  pp2_stage = -1;             // 0 or 1
+    int  pp2_layer_begin = 0;
+    int  pp2_layer_end = NUM_LAYERS;
+    int  cuda_device = 0;            // device on which init() ran
+    // TP2 Stage A (per-rank sharded weights, direct-push NVLink protocol)
+    bool tp2_mode = false;
+    int  tp2_rank = -1;
+    uint8_t* d_tp2_inbox = nullptr;
+    uint64_t* d_tp2_ready = nullptr;
+    uint64_t* d_tp2_consumed = nullptr;
+    uint64_t* d_tp2_seq = nullptr;
+    uint64_t* d_tp2_cur_seq = nullptr;
+    unsigned long long* d_tp2_err = nullptr;
+    unsigned long long* h_tp2_err_pin = nullptr;
+    uint8_t* tp2_peer_inbox = nullptr;
+    uint64_t* tp2_peer_ready = nullptr;
+    uint64_t* tp2_peer_consumed = nullptr;
+    float* tp2_peer_sk2_part = nullptr;
+    __nv_bfloat16* tp2_peer_dn_full = nullptr;
+    __nv_bfloat16* tp2_peer_ple_emb = nullptr;
+    __nv_bfloat16* d_tp2_gdn_qkvz_compact = nullptr;
+    float* d_tp2_gdn_ba_local = nullptr;
+    __nv_bfloat16* d_tp2_dn_full = nullptr;
+    block_q8_1* d_tp2_gu_local_canon = nullptr;
+    Tp2LmPair* d_tp2_lm_local = nullptr;
+    bool tp2_capture_no_warmup = false;
+    bool tp2_verify_only = false;    // TP2 rank0 verify/commit support without drafter weights
+    bool tp2_prefill_defer_err = false;  // TP2 CMD_PREFILL: controller collects err/seq itself (EXP-013 P1-5)
+    bool tp2_no_leaf_gdn = false;  // Q4SM_TP2_NO_LEAF_GDN=1: force snapshot tree GDN kernel (EXP-013 opt fallback)
+    bool tp2_no_lm_prefetch = false;  // Q4SM_TP2_NO_LM_PREFETCH=1: disable sm75 Q6_K LM prefetch (EXP-013 opt A/B)
+    bool tp2_no_fuse_draft = false;  // Q4SM_TP2_NO_FUSE_DRAFT=1: separate COMMIT/DRAFT phases (EXP-013 opt A/B)
+    bool graph_df_draft_leaf_ok = false;
+    bool pp2_verify_only = false;    // stage0 verify graph/commit support without drafter weights
     bool sm75_eager_verify = false;
     int  sm75_verify_T = 0; // 0 = adaptive linear verify width on sm_75
     // Defaults reproduce the op8 benchmark configuration (GU D, CONF_T=1,
@@ -898,6 +1263,8 @@ struct Qwen4IQEngine {
     // CUDA Graphs (0 CPU launch overhead for T=1/2/3/4/5/6/8/16/32/64/128, DFlash2+Verify mega-graph, and commit[1..8]!)
     cudaGraphExec_t graph_t1_dense         = nullptr;
     cudaGraphExec_t graph_t1_sparse        = nullptr;
+    cudaGraphExec_t graph_t1v_dense        = nullptr; // T=1 verify (no state commit)
+    cudaGraphExec_t graph_t1v_sparse       = nullptr;
     cudaGraphExec_t graph_t2_dense         = nullptr;
     cudaGraphExec_t graph_t2_sparse        = nullptr;
     cudaGraphExec_t graph_t3_dense         = nullptr;
@@ -1245,6 +1612,66 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaGetDevice(&init_device));
         CUDA_CHECK(cudaGetDeviceProperties(&init_prop, init_device));
         is_sm75 = (init_prop.major == 7 && init_prop.minor == 5);
+        cuda_device = init_device;
+        int exp_l_begin = 0, exp_l_end = NUM_LAYERS;
+        if (tp2_mode) {
+            if (!is_sm75) {
+                std::fprintf(stderr, "ERROR: --tp2 requires sm_75 (device sm_%d%d)\n",
+                             init_prop.major, init_prop.minor);
+                std::exit(1);
+            }
+            if (tp2_rank < 0 || tp2_rank > 1) {
+                std::fprintf(stderr, "ERROR: --tp2 invalid rank %d\n", tp2_rank);
+                std::exit(1);
+            }
+            if (pp2_stage_mode) {
+                std::fprintf(stderr, "ERROR: --tp2 and --pp2 are mutually exclusive\n");
+                std::exit(1);
+            }
+            // Stage B: DFlash2 is allowed on --tp2; rank0 skips drafter weights
+            // (tp2_verify_only) and rank1 owns the drafter/selector/DF LM.
+            if (!cvec_path.empty()) {
+                std::fprintf(stderr, "ERROR: --tp2 Stage A does not support --cvec\n");
+                std::exit(1);
+            }
+            if (req_kv_mode != 1) {
+                std::fprintf(stderr, "ERROR: --tp2 Stage A requires --kv int8\n");
+                std::exit(1);
+            }
+            if (req_max_seq != 65536) {
+                std::fprintf(stderr, "ERROR: --tp2 Stage A requires --max-seq 65536\n");
+                std::exit(1);
+            }
+            if (enable_sampling) {
+                std::fprintf(stderr, "ERROR: --tp2 Stage A requires greedy temp=0 (sampling unsupported)\n");
+                std::exit(1);
+            }
+        }
+        if (pp2_stage_mode) {
+            if (!is_sm75) {
+                std::fprintf(stderr, "ERROR: --pp2 currently supports sm_75 only (device sm_%d%d)\n",
+                             init_prop.major, init_prop.minor);
+                std::exit(1);
+            }
+            if (pp2_stage == 0) {
+                pp2_layer_begin = 0;
+                pp2_layer_end = PP2_SPLIT_LAYER;
+            } else if (pp2_stage == 1) {
+                pp2_layer_begin = PP2_SPLIT_LAYER;
+                pp2_layer_end = NUM_LAYERS;
+            } else {
+                std::fprintf(stderr, "ERROR: invalid PP2 stage %d (expected 0 or 1)\n", pp2_stage);
+                std::exit(1);
+            }
+            if (pp2_layer_begin < 0 || pp2_layer_end > NUM_LAYERS || pp2_layer_begin >= pp2_layer_end) {
+                std::fprintf(stderr, "ERROR: invalid PP2 layer range [%d,%d)\n",
+                             pp2_layer_begin, pp2_layer_end);
+                std::exit(1);
+            }
+            exp_l_begin = pp2_layer_begin;
+            exp_l_end = pp2_layer_end;
+            total_experts = (exp_l_end - exp_l_begin) * NUM_EXPERTS;
+        }
         auto parse_flag_env = [](const char* name) -> int {
             const char* v = std::getenv(name);
             if (!v) return -1;
@@ -1280,6 +1707,12 @@ struct Qwen4IQEngine {
         if (is_sm75) {
             int f = parse_flag_env("Q4SM_SM75_EAGER_VERIFY");
             if (f >= 0) sm75_eager_verify = (f != 0);
+            f = parse_flag_env("Q4SM_TP2_NO_LEAF_GDN");
+            if (f >= 0) tp2_no_leaf_gdn = (f != 0);
+            f = parse_flag_env("Q4SM_TP2_NO_LM_PREFETCH");
+            if (f >= 0) tp2_no_lm_prefetch = (f != 0);
+            f = parse_flag_env("Q4SM_TP2_NO_FUSE_DRAFT");
+            if (f >= 0) tp2_no_fuse_draft = (f != 0);
             int v = parse_int_env("Q4SM_SM75_VERIFY_T", 0, 8);
             if (v >= 0) sm75_verify_T = v;
             f = parse_flag_env("Q4SM_SM75_CONF_T");
@@ -1362,7 +1795,7 @@ struct Qwen4IQEngine {
         cvec_scale_mult = cvec_scale;
 
         cudaDeviceProp prop{};
-        CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+        CUDA_CHECK(cudaGetDeviceProperties(&prop, init_device));
         num_sms = std::max(1, prop.multiProcessorCount);
         size_t free_b = 0, total_b = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
@@ -1453,6 +1886,22 @@ struct Qwen4IQEngine {
                 if (v >= 0) pf_dn_thresh = v;
                 merge_slices_requested = merge_slices;
             }
+            if (pp2_stage_mode) {
+                const char* merge_env = std::getenv("Q4SM_MOE_MERGE");
+                if (merge_env != nullptr && merge_slices != 0) {
+                    std::fprintf(stderr,
+                                 "ERROR: --pp2 prototype does not support merged-slice MoE; "
+                                 "set Q4SM_MOE_MERGE=0 (got %d).\n", merge_slices);
+                    std::exit(1);
+                }
+                merge_slices = 0;
+                merge_slices_requested = 0;
+                std::printf("[PP2] stage%d: merged MoE disabled (Q4SM_MOE_MERGE=0)\n", pp2_stage);
+            }
+            if (tp2_mode) {
+                merge_slices = 0;
+                merge_slices_requested = 0;
+            }
             const char* mode = std::getenv("Q4SM_IQ_MATMUL_MODE");
             if (!mode) mode = "auto";
             if (!strcmp(mode, "dp4a")) use_s8tc_packed = false;
@@ -1464,7 +1913,12 @@ struct Qwen4IQEngine {
             if (!dflash_path.empty()) printf("sm_75 S4: pf_chunk=%d mode=%s, linear DFlash2, no WY.\n", pf_chunk, mode);
             else printf("sm_75 S3: pf_chunk=%d mode=%s, nospec, no WY/drafter.\n", pf_chunk, mode);
         }
-        bool make_df_lm_q4 = (!dflash_path.empty() && eff_total_b >= (7ULL << 30));
+        bool make_df_lm_q4 = (!dflash_path.empty() && !(pp2_stage_mode && pp2_stage == 0) &&
+                               !(tp2_mode && tp2_rank == 0) && eff_total_b >= (7ULL << 30));
+        auto tp2_ends = [](const std::string& s, const char* suf) -> bool {
+            size_t n = std::strlen(suf);
+            return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+        };
 
         // 1. Partition dense tensors: raw vs coalesced 16x32 s8tc_packed!
         size_t dense_slab_bytes = 0, s8tc_slab_bytes = 0, max_pack_raw = 0;
@@ -1475,6 +1929,64 @@ struct Qwen4IQEngine {
             if (name.find(".moe.meta")  != std::string::npos) continue;
             if (embed_in_uva && name == "embed_tokens") continue;
             const auto& e = kv.second;
+            size_t rb_full = e.shape[0] > 0 ? (e.nbytes / (size_t)e.shape[0]) : 0;
+            if (tp2_mode) {
+                bool tpack = false;
+                int Nl = (int)e.shape[0], Kl = (e.ndim >= 2) ? (int)e.shape[1] : 1;
+                size_t raw_need = e.nbytes;
+                if (name == "lm_head") {
+                    Nl = VOCAB_SIZE / 2; Kl = 2048; tpack = true;
+                    raw_need = (size_t)Nl * rb_full;
+                } else if (tp2_ends(name, ".gdn.qkvz")) {
+                    Nl = 8192; tpack = true; raw_need = (size_t)8192 * rb_full;
+                } else if (tp2_ends(name, ".gdn.ba") && gtype_supports_s8tc(e.ggml_type)) {
+                    Nl = 32; tpack = true; raw_need = (size_t)32 * rb_full;
+                } else if (tp2_ends(name, ".gdn.out")) {
+                    Nl = 2048; Kl = 4096; tpack = true; raw_need = (size_t)2048 * rb_full;
+                } else if (tp2_ends(name, ".attn.q")) {
+                    Nl = 4096; tpack = true; raw_need = (size_t)4096 * rb_full;
+                } else if (tp2_ends(name, ".attn.k") || tp2_ends(name, ".attn.v")) {
+                    Nl = 256; tpack = true; raw_need = (size_t)256 * rb_full;
+                } else if (tp2_ends(name, ".attn.o")) {
+                    Nl = 2048; Kl = 4096; tpack = true; raw_need = (size_t)2048 * rb_full;
+                }
+                if (tpack) {
+                    if (!gtype_supports_s8tc(e.ggml_type)) {
+                        std::fprintf(stderr, "ERROR: [TP2] unsupported quant type %u for sharded tensor %s\n",
+                                     e.ggml_type, name.c_str());
+                        std::exit(1);
+                    }
+                    pack_names.push_back(name);
+                    size_t tb = s8tc_tile_bytes_rt(e.ggml_type);
+                    size_t pb = (size_t)((Nl + 15) >> 4) * (size_t)(Kl >> 5) * tb;
+                    s8tc_slab_bytes += align256(pb);
+                    if (raw_need > max_pack_raw) max_pack_raw = raw_need;
+                    continue;
+                }
+                if (tp2_ends(name, ".gdn.conv")) {
+                    dense_names.push_back(name);
+                    dense_slab_bytes += align256((size_t)6144 * 4 * sizeof(float));
+                    continue;
+                }
+                if (tp2_ends(name, ".gdn.neg_A") || tp2_ends(name, ".gdn.dt_bias")) {
+                    dense_names.push_back(name);
+                    dense_slab_bytes += align256(16 * sizeof(float));
+                    continue;
+                }
+                if (tp2_ends(name, ".gdn.ba")) {
+                    // Non-s8tc (e.g. BF16/F16) beta/alpha [64, 2048] = 32 beta
+                    // rows + 32 alpha rows: rank-local dense slice of its
+                    // 16 beta + 16 alpha rows, exact matmul path.
+                    if (e.ndim < 2 || e.shape[0] != 64 || e.shape[1] != 2048) {
+                        std::fprintf(stderr, "ERROR: [TP2] unsupported gdn.ba shape for tensor %s\n",
+                                     name.c_str());
+                        std::exit(1);
+                    }
+                    dense_names.push_back(name);
+                    dense_slab_bytes += align256((size_t)32 * rb_full);
+                    continue;
+                }
+            }
             bool can_pack = use_s8tc_packed && (name != "embed_tokens") && gtype_supports_s8tc(e.ggml_type)
                          && e.ndim == 2 && (e.shape[1] % 32 == 0) && (e.shape[0] >= 16 || force_sm75_mmq);
             if (can_pack) {
@@ -1501,9 +2013,43 @@ struct Qwen4IQEngine {
             size_t cur = 0;
             for (const auto& name : dense_names) {
                 const auto& e = mf.entry(name);
+                size_t out_bytes = e.nbytes;
+                if (tp2_mode && tp2_ends(name, ".gdn.conv")) out_bytes = (size_t)6144 * 4 * sizeof(float);
+                else if (tp2_mode && (tp2_ends(name, ".gdn.neg_A") || tp2_ends(name, ".gdn.dt_bias"))) out_bytes = 16 * sizeof(float);
+                else if (tp2_mode && tp2_ends(name, ".gdn.ba") && !gtype_supports_s8tc(e.ggml_type))
+                    out_bytes = (size_t)32 * (e.shape[0] > 0 ? (e.nbytes / (size_t)e.shape[0]) : 0);
                 if (hbuf.size() < e.nbytes) hbuf.resize(e.nbytes);
                 mf.read_tensor_host(name, hbuf.data());
-                CUDA_CHECK(cudaMemcpy(d_dense_slab + cur, hbuf.data(), e.nbytes, cudaMemcpyHostToDevice));
+                if (tp2_mode && tp2_ends(name, ".gdn.conv")) {
+                    std::vector<uint8_t> lbuf(out_bytes);
+                    const size_t row = 4 * sizeof(float);
+                    std::memcpy(lbuf.data(), hbuf.data(), (size_t)4096 * row);
+                    std::memcpy(lbuf.data() + (size_t)4096 * row,
+                                hbuf.data() + (size_t)(4096 + 2048 * tp2_rank) * row, (size_t)2048 * row);
+                    CUDA_CHECK(cudaMemcpy(d_dense_slab + cur, lbuf.data(), out_bytes, cudaMemcpyHostToDevice));
+                } else if (tp2_mode && (tp2_ends(name, ".gdn.neg_A") || tp2_ends(name, ".gdn.dt_bias"))) {
+                    float tmp[16];
+                    std::memcpy(tmp, hbuf.data() + (size_t)tp2_rank * 16 * sizeof(float), 16 * sizeof(float));
+                    CUDA_CHECK(cudaMemcpy(d_dense_slab + cur, tmp, out_bytes, cudaMemcpyHostToDevice));
+                } else if (tp2_mode && tp2_ends(name, ".gdn.ba") && !gtype_supports_s8tc(e.ggml_type)) {
+                    // Full tensor is [32 beta rows; 32 alpha rows]; each rank
+                    // needs its 16 beta + 16 alpha rows (same layout the
+                    // packed s8tc path builds below), not a contiguous slice.
+                    const size_t rb = e.shape[0] > 0 ? (e.nbytes / (size_t)e.shape[0]) : 0;
+                    if (rb == 0 || e.nbytes != (size_t)64 * rb || out_bytes != (size_t)32 * rb) {
+                        std::fprintf(stderr, "ERROR: [TP2] invalid gdn.ba dense slice size for %s\n",
+                                     name.c_str());
+                        std::exit(1);
+                    }
+                    std::vector<uint8_t> lbuf(out_bytes);
+                    std::memcpy(lbuf.data(), hbuf.data() + (size_t)(16 * tp2_rank) * rb,
+                                (size_t)16 * rb);
+                    std::memcpy(lbuf.data() + (size_t)16 * rb,
+                                hbuf.data() + (size_t)(32 + 16 * tp2_rank) * rb, (size_t)16 * rb);
+                    CUDA_CHECK(cudaMemcpy(d_dense_slab + cur, lbuf.data(), out_bytes, cudaMemcpyHostToDevice));
+                } else {
+                    CUDA_CHECK(cudaMemcpy(d_dense_slab + cur, hbuf.data(), e.nbytes, cudaMemcpyHostToDevice));
+                }
                 if (name == "ple.multipliers" || name == "ple.offsets" ||
                     name == "ple.vocab_sizes") {
                     // Validate the same staging bytes that were just H2D'd.
@@ -1520,7 +2066,7 @@ struct Qwen4IQEngine {
                 }
                 dev_ptrs[name] = d_dense_slab + cur;
                 is_packed[name] = false;
-                cur += align256(e.nbytes);
+                cur += align256(out_bytes);
             }
             if (!pack_names.empty()) {
                 uint8_t* d_tmp = nullptr;
@@ -1528,11 +2074,101 @@ struct Qwen4IQEngine {
                 size_t pcur = 0;
                 for (const auto& name : pack_names) {
                     const auto& e = mf.entry(name);
+                    int N = (int)e.shape[0], K = (int)e.shape[1];
+                    size_t rb = e.nbytes / (size_t)N;
+                    if (tp2_mode) {
+                        int Nl = N, Kl = K;
+                        bool sharded = false;
+                        uint8_t* df_lm_raw_full = nullptr;
+                        if (name == "lm_head") {
+                            Nl = VOCAB_SIZE / 2; Kl = 2048; sharded = true;
+                            if (make_df_lm_q4) {
+                                // Rank1 owns the drafter; build the full-vocab DF Q4
+                                // LM head from the complete original lm_head rows.
+                                if (hbuf.size() < e.nbytes) hbuf.resize(e.nbytes);
+                                mf.read_tensor_host(name, hbuf.data());
+                                CUDA_CHECK(cudaMalloc(&df_lm_raw_full, e.nbytes));
+                                CUDA_CHECK(cudaMemcpy(df_lm_raw_full, hbuf.data(), e.nbytes,
+                                                      cudaMemcpyHostToDevice));
+                            }
+                            size_t raw_sz = (size_t)Nl * rb;
+                            if (hbuf.size() < raw_sz) hbuf.resize(raw_sz);
+                            mf.read_slice(e.offset + (size_t)tp2_rank * raw_sz, hbuf.data(), raw_sz);
+                            CUDA_CHECK(cudaMemcpy(d_tmp, hbuf.data(), raw_sz, cudaMemcpyHostToDevice));
+                        } else if (tp2_ends(name, ".gdn.qkvz")) {
+                            Nl = 8192; Kl = 2048; sharded = true;
+                            size_t raw_sz = (size_t)8192 * rb;
+                            if (hbuf.size() < raw_sz) hbuf.resize(raw_sz);
+                            mf.read_slice(e.offset, hbuf.data(), (size_t)4096 * rb);
+                            mf.read_slice(e.offset + (size_t)(4096 + 2048 * tp2_rank) * rb,
+                                          hbuf.data() + (size_t)4096 * rb, (size_t)2048 * rb);
+                            mf.read_slice(e.offset + (size_t)(8192 + 2048 * tp2_rank) * rb,
+                                          hbuf.data() + (size_t)6144 * rb, (size_t)2048 * rb);
+                            CUDA_CHECK(cudaMemcpy(d_tmp, hbuf.data(), raw_sz, cudaMemcpyHostToDevice));
+                        } else if (tp2_ends(name, ".gdn.ba")) {
+                            Nl = 32; Kl = 2048; sharded = true;
+                            size_t raw_sz = (size_t)32 * rb;
+                            if (hbuf.size() < raw_sz) hbuf.resize(raw_sz);
+                            mf.read_slice(e.offset + (size_t)(16 * tp2_rank) * rb, hbuf.data(), (size_t)16 * rb);
+                            mf.read_slice(e.offset + (size_t)(32 + 16 * tp2_rank) * rb,
+                                          hbuf.data() + (size_t)16 * rb, (size_t)16 * rb);
+                            CUDA_CHECK(cudaMemcpy(d_tmp, hbuf.data(), raw_sz, cudaMemcpyHostToDevice));
+                        } else if (tp2_ends(name, ".gdn.out") || tp2_ends(name, ".attn.o")) {
+                            Nl = 2048; Kl = 4096; sharded = true;
+                            size_t raw_sz = (size_t)2048 * rb;
+                            if (hbuf.size() < e.nbytes) hbuf.resize(e.nbytes);
+                            mf.read_tensor_host(name, hbuf.data());
+                            std::vector<uint8_t> lbuf(raw_sz, 0);
+                            size_t half_rb = rb / 2;
+                            for (int row = 0; row < 2048; ++row) {
+                                std::memcpy(lbuf.data() + (size_t)row * rb,
+                                            hbuf.data() + (size_t)row * rb + (size_t)tp2_rank * half_rb, half_rb);
+                            }
+                            CUDA_CHECK(cudaMemcpy(d_tmp, lbuf.data(), raw_sz, cudaMemcpyHostToDevice));
+                        } else if (tp2_ends(name, ".attn.q")) {
+                            Nl = 4096; Kl = 2048; sharded = true;
+                            size_t raw_sz = (size_t)4096 * rb;
+                            if (hbuf.size() < raw_sz) hbuf.resize(raw_sz);
+                            mf.read_slice(e.offset + (size_t)tp2_rank * raw_sz, hbuf.data(), raw_sz);
+                            CUDA_CHECK(cudaMemcpy(d_tmp, hbuf.data(), raw_sz, cudaMemcpyHostToDevice));
+                        } else if (tp2_ends(name, ".attn.k") || tp2_ends(name, ".attn.v")) {
+                            Nl = 256; Kl = 2048; sharded = true;
+                            size_t raw_sz = (size_t)256 * rb;
+                            if (hbuf.size() < raw_sz) hbuf.resize(raw_sz);
+                            mf.read_slice(e.offset + (size_t)tp2_rank * raw_sz, hbuf.data(), raw_sz);
+                            CUDA_CHECK(cudaMemcpy(d_tmp, hbuf.data(), raw_sz, cudaMemcpyHostToDevice));
+                        }
+                        if (sharded) {
+                            int total_w = ((Nl + 15) >> 4) * (Kl >> 5);
+                            #define CALL_RP_T(GT) k_repack_to_s8tc<GT><<<(total_w + 3) / 4, 128, 0, stream>>>(d_tmp, d_dense_s8tc + pcur, Nl, Kl, rb)
+                            DISPATCH_S8TC_TYPE(e.ggml_type, CALL_RP_T);
+                            #undef CALL_RP_T
+                            CUDA_CHECK(cudaStreamSynchronize(stream));
+                            if (df_lm_raw_full != nullptr) {
+                                df_lm_q4_compact = (!is_sm75 && df_vocab_limit > 0 && df_vocab_limit < 248032);
+                                int q4_tiles = df_lm_q4_compact ? (((df_vocab_limit + 15) >> 4) + 4)
+                                                                : ((VOCAB_SIZE + 15) >> 4);
+                                int q4_total_w = q4_tiles * (Kl >> 5);
+                                df_lm_q4_bytes = (size_t)q4_total_w * sizeof(s8tc_tile_q4_0);
+                                CUDA_CHECK(cudaMalloc(&d_df_lm_q4, df_lm_q4_bytes));
+                                #define CALL_Q4LM_SH(GT) k_repack_lmhead_to_df_q4_0<GT><<<(q4_total_w + 3) / 4, 128, 0, stream>>>(df_lm_raw_full, reinterpret_cast<s8tc_tile_q4_0*>(d_df_lm_q4), VOCAB_SIZE, Kl, rb, df_lm_q4_compact ? df_vocab_limit : 0)
+                                DISPATCH_S8TC_TYPE(e.ggml_type, CALL_Q4LM_SH);
+                                #undef CALL_Q4LM_SH
+                                CUDA_CHECK(cudaStreamSynchronize(stream));
+                                CUDA_CHECK(cudaFree(df_lm_raw_full));
+                                df_lm_raw_full = nullptr;
+                            }
+                            dev_ptrs[name] = d_dense_s8tc + pcur;
+                            is_packed[name] = true;
+                            size_t pb = (size_t)((Nl + 15) >> 4) * (size_t)(Kl >> 5) * s8tc_tile_bytes_rt(e.ggml_type);
+                            pcur += align256(pb);
+                            continue;
+                        }
+                        if (df_lm_raw_full != nullptr) { CUDA_CHECK(cudaFree(df_lm_raw_full)); df_lm_raw_full = nullptr; }
+                    }
                     if (hbuf.size() < e.nbytes) hbuf.resize(e.nbytes);
                     mf.read_tensor_host(name, hbuf.data());
                     CUDA_CHECK(cudaMemcpy(d_tmp, hbuf.data(), e.nbytes, cudaMemcpyHostToDevice));
-                    int N = (int)e.shape[0], K = (int)e.shape[1];
-                    size_t rb = e.nbytes / (size_t)N;
                     int total_w = ((N + 15) >> 4) * (K >> 5);
                     #define CALL_RP(GT) k_repack_to_s8tc<GT><<<(total_w + 3) / 4, 128, 0, stream>>>(d_tmp, d_dense_s8tc + pcur, N, K, rb)
                     DISPATCH_S8TC_TYPE(e.ggml_type, CALL_RP);
@@ -1560,7 +2196,11 @@ struct Qwen4IQEngine {
                 CUDA_CHECK(cudaFree(d_tmp));
             }
         }
-        if (embed_in_uva) {
+        if (pp2_stage_mode && pp2_stage == 1 && dflash_path.empty()) {
+            h_embed_uva = nullptr;
+            d_embed = nullptr;
+            printf("[PP2] stage1: embed_tokens load skipped (owned by stage0)\n");
+        } else if (embed_in_uva) {
             const auto& e = mf.entry("embed_tokens");
             CUDA_CHECK(cudaHostAlloc(&h_embed_uva, e.nbytes, cudaHostAllocMapped));
             mf.read_tensor_host("embed_tokens", h_embed_uva);
@@ -1589,6 +2229,13 @@ struct Qwen4IQEngine {
         };
 
         w_lm_head     = get_mat("lm_head");
+        if (tp2_mode) {
+            w_lm_head.N = VOCAB_SIZE / 2;
+            w_lm_head.K = 2048;
+            size_t tb = s8tc_tile_bytes_rt(w_lm_head.gtype);
+            w_lm_head.nbytes = (size_t)((w_lm_head.N + 15) >> 4) * (size_t)(w_lm_head.K >> 5) * tb;
+            w_lm_head.row_bytes = 0;
+        }
         w_out_hc_norm = get_f32("output_hc.norm");
         w_out_hc_down = get_mat("output_hc.down");
         w_out_hc_up   = get_mat("output_hc.up");
@@ -1620,6 +2267,17 @@ struct Qwen4IQEngine {
                 lw.gdn_dt_bias = get_f32(lp + "gdn.dt_bias");
                 lw.gdn_norm    = get_f32(lp + "gdn.norm");
                 lw.gdn_out     = get_mat(lp + "gdn.out");
+                if (tp2_mode) {
+                    lw.gdn_qkvz.N = 8192; lw.gdn_qkvz.K = 2048;
+                    lw.gdn_qkvz.nbytes = (size_t)((8192 + 15) >> 4) * (2048 >> 5) * s8tc_tile_bytes_rt(lw.gdn_qkvz.gtype);
+                    lw.gdn_ba.N = 32; lw.gdn_ba.K = 2048;
+                    if (lw.gdn_ba.is_s8tc) {
+                        lw.gdn_ba.nbytes = (size_t)((32 + 15) >> 4) * (2048 >> 5) * s8tc_tile_bytes_rt(lw.gdn_ba.gtype);
+                    } else {
+                        // Dense (BF16/F16) rank-local 32-row slice of the 64-row tensor.
+                        lw.gdn_ba.nbytes = mf.entry(lp + "gdn.ba").nbytes / 2;
+                    }
+                }
             } else {
                 lw.attn_q      = get_mat(lp + "attn.q");
                 lw.attn_k      = get_mat(lp + "attn.k");
@@ -1630,6 +2288,14 @@ struct Qwen4IQEngine {
                 lw.attn_idx_qk = get_mat(lp + "attn.idx_qk");
                 lw.attn_idx_qn = get_f32(lp + "attn.idx_qn");
                 lw.attn_idx_kn = get_f32(lp + "attn.idx_kn");
+                if (tp2_mode) {
+                    lw.attn_q.N = 4096; lw.attn_q.K = 2048;
+                    lw.attn_q.nbytes = (size_t)((4096 + 15) >> 4) * (2048 >> 5) * s8tc_tile_bytes_rt(lw.attn_q.gtype);
+                    lw.attn_k.N = 256; lw.attn_k.K = 2048;
+                    lw.attn_k.nbytes = (size_t)((256 + 15) >> 4) * (2048 >> 5) * s8tc_tile_bytes_rt(lw.attn_k.gtype);
+                    lw.attn_v.N = 256; lw.attn_v.K = 2048;
+                    lw.attn_v.nbytes = (size_t)((256 + 15) >> 4) * (2048 >> 5) * s8tc_tile_bytes_rt(lw.attn_v.gtype);
+                }
             }
             lw.moe_router  = get_mat(lp + "moe.router");
             lw.moe_sh_gate = get_f32(lp + "moe.sh_gate");
@@ -1646,6 +2312,23 @@ struct Qwen4IQEngine {
             lw.up_off       = (size_t)meta[4];
             lw.dn_off       = (size_t)meta[5];
             lw.blob_bytes   = (size_t)meta[6];
+            lw.orig_blob_bytes = lw.blob_bytes;
+            lw.orig_up_off = lw.up_off;
+            lw.orig_dn_off = lw.dn_off;
+            if (tp2_mode) {
+                size_t up_o = lw.orig_up_off;
+                size_t dn_o = lw.orig_dn_off;
+                size_t blob_o = lw.orig_blob_bytes;
+                if ((up_o & 1) || ((blob_o - dn_o) & 1) || dn_o < up_o || blob_o <= dn_o) {
+                    std::fprintf(stderr, "ERROR: [TP2] invalid MoE blob layout at layer %d\n", l);
+                    std::exit(1);
+                }
+                size_t gu_half = up_o / 2;
+                size_t dn_half = (blob_o - dn_o) / 2;
+                lw.up_off = gu_half;
+                lw.dn_off = up_o;
+                lw.blob_bytes = 2 * gu_half + dn_half;
+            }
             total_exp_bytes += lw.blob_bytes * NUM_EXPERTS;
         }
         printf("Loaded dense weights (%.2f GiB raw + %.2f GiB s8tc_packed%s) in %.2fs\n",
@@ -1653,8 +2336,17 @@ struct Qwen4IQEngine {
                d_df_lm_q4 ? (df_lm_q4_compact ? " + compact DF2-Q4 LM" : " + 0.27 GiB DF2-Q4 LM") : "", now_sec() - t0);
 
         // 2. Load DFlash2 (compact Q4_0/Q8_0 ~165 MiB VRAM, repacked IN-PLACE to s8tc_packed + 0-VRAM UVA codebooks!)
+        // PP2 stage0 never loads drafter weights: it only runs verify graphs and commit kernels
+        // (pp2_verify_only). Stage1 owns the drafter, selector, LM head and context.
         size_t df_gpu_bytes_report = 0;
-        if (!dflash_path.empty()) {
+        if (pp2_stage_mode && pp2_stage == 0 && !dflash_path.empty()) {
+            printf("[PP2] stage0: DFlash2 drafter weights skipped (verify-only; drafter owned by stage1)\n");
+        }
+        if (tp2_mode && tp2_rank == 0 && !dflash_path.empty()) {
+            printf("[TP2] rank0: DFlash2 drafter weights skipped (verify-only; drafter owned by rank1)\n");
+        }
+        if (!dflash_path.empty() && !(pp2_stage_mode && pp2_stage == 0) &&
+            !(tp2_mode && tp2_rank == 0)) {
             Q4IQFile df;
             df.open(dflash_path);
             size_t df_gpu_bytes = 0, df_max_raw = 0;
@@ -1774,7 +2466,10 @@ struct Qwen4IQEngine {
         //    only ever cast according to the validated type. Allocation
         //    and stream policy are unchanged (anonymous mapped + register,
         //    main stream); only the element type dispatch is new.
-        {
+        if ((pp2_stage_mode && pp2_stage == 1) || (tp2_mode && tp2_rank == 1)) {
+            std::printf("%s rank1: PLE table load skipped (owned by rank0)\n",
+                        tp2_mode ? "[TP2][PLE]" : "[PP2] stage1:");
+        } else {
             double tp = now_sec();
             FILE* pf = fopen(ple_gguf_path.c_str(), "rb");
             if (!pf) { fprintf(stderr, "Cannot open PLE GGUF %s\n", ple_gguf_path.c_str()); std::exit(1); }
@@ -1808,7 +2503,10 @@ struct Qwen4IQEngine {
                 fclose(pf);
                 std::exit(1);
             }
-            if (!alloc_numa_interleaved_mapped(&h_ple_uva, ple_bytes)) {
+            bool ple_alloc_ok = tp2_mode
+                ? alloc_tp2_ple_numa0_mapped(&h_ple_uva, ple_bytes)
+                : alloc_numa_interleaved_mapped(&h_ple_uva, ple_bytes);
+            if (!ple_alloc_ok) {
                 fprintf(stderr, "ERROR: Failed to allocate pinned PLE buffer (%.2f GiB)\n", ple_bytes / 1073741824.0);
                 fclose(pf);
                 std::exit(1);
@@ -1833,6 +2531,7 @@ struct Qwen4IQEngine {
                 done += got;
             }
             fclose(pf);
+            if (tp2_mode) tp2_log_ple_vma("after_load", h_ple_uva, ple_bytes);
             void* dev_p = nullptr;
             CUDA_CHECK(cudaHostGetDevicePointer(&dev_p, h_ple_uva, 0));
             d_ple_base = reinterpret_cast<const uint8_t*>(dev_p);
@@ -1865,7 +2564,7 @@ struct Qwen4IQEngine {
                 kv_mode = (max_seq <= 32768) ? 1 : 2; // 8 GB GPU tier: INT8 up to 32K, INT4 above 32K
             }
         }
-        allocate_states_and_scratch(!disable_wy && eff_total_b >= (7ULL << 30), eff_total_b < (20ULL << 30));
+        allocate_states_and_scratch(!disable_wy && eff_total_b >= (7ULL << 30), !tp2_mode && eff_total_b < (20ULL << 30));
 
         // 6. Auto-Resident Expert Placement (100% VRAM on >=16GB; Wave 9 Hybrid CPU+GPU + Adaptive Cache + DMA Prefill on <=12GB!)
         CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
@@ -1885,7 +2584,7 @@ struct Qwen4IQEngine {
         };
         size_t all_exp_aligned_bytes = 0, max_bsz_a = 0;
         bool all_hybrid = true;
-        for (int l = 0; l < NUM_LAYERS; ++l) {
+        for (int l = exp_l_begin; l < exp_l_end; ++l) {
             size_t bsz_a = align256(layers[l].blob_bytes);
             all_exp_aligned_bytes += (size_t)NUM_EXPERTS * bsz_a;
             if (bsz_a > max_bsz_a) max_bsz_a = bsz_a;
@@ -1894,6 +2593,32 @@ struct Qwen4IQEngine {
             }
         }
         bool want_hybrid = (all_exp_aligned_bytes > avail_for_exp) && all_hybrid;
+        if (pp2_stage_mode) {
+            if (all_exp_aligned_bytes > avail_for_exp) {
+                std::fprintf(stderr,
+                             "ERROR: [PP2] stage%d layers [%d,%d): %d experts need %.2f GiB VRAM, "
+                             "only %.2f GiB available after %zu MiB reserve. "
+                             "Refusing PP2 start with offload/UVA experts.\n",
+                             pp2_stage, exp_l_begin, exp_l_end,
+                             (exp_l_end - exp_l_begin) * NUM_EXPERTS,
+                             all_exp_aligned_bytes / 1073741824.0,
+                             avail_for_exp / 1073741824.0, (size_t)vram_reserve_mb);
+                std::exit(1);
+            }
+            want_hybrid = false;
+        }
+        if (tp2_mode) {
+            if (all_exp_aligned_bytes > avail_for_exp) {
+                std::fprintf(stderr,
+                             "ERROR: [TP2] rank%d resident local MoE shards need %.2f GiB VRAM, "
+                             "only %.2f GiB available after %zu MiB reserve. "
+                             "Refusing TP2 start with any expert offload/UVA.\n",
+                             tp2_rank, all_exp_aligned_bytes / 1073741824.0,
+                             avail_for_exp / 1073741824.0, (size_t)vram_reserve_mb);
+                std::exit(1);
+            }
+            want_hybrid = false;
+        }
         // Decide hybrid before subtracting the staging reserve / building
         // the partition: if the host-RAM headroom check disables hybrid,
         // the reserve stays in the placement budget (review: stage_reserve
@@ -1913,7 +2638,7 @@ struct Qwen4IQEngine {
 
         // Build priority order of (layer, expert) from Q4EP measured histogram if present!
         std::vector<std::pair<int, int>> order;
-        order.reserve(NUM_LAYERS * NUM_EXPERTS);
+        order.reserve((exp_l_end - exp_l_begin) * NUM_EXPERTS);
         std::vector<uint32_t> prof_cnts(NUM_LAYERS * NUM_EXPERTS, 0);
         bool loaded_prof = false;
         if (!exp_prof_path.empty()) {
@@ -1929,7 +2654,11 @@ struct Qwen4IQEngine {
                         }
                         std::stable_sort(ranked.begin(), ranked.end(),
                             [](const auto& a, const auto& b){ return a.first > b.first; });
-                        for (const auto& r : ranked) order.push_back({r.second / NUM_EXPERTS, r.second % NUM_EXPERTS});
+                        for (const auto& r : ranked) {
+                            const int l = r.second / NUM_EXPERTS;
+                            if (l >= exp_l_begin && l < exp_l_end)
+                                order.push_back({l, r.second % NUM_EXPERTS});
+                        }
                         loaded_prof = true;
                     }
                 }
@@ -1939,7 +2668,7 @@ struct Qwen4IQEngine {
         if (!loaded_prof) {
             order.clear();
             for (int e = 0; e < NUM_EXPERTS; ++e)
-                for (int l = 0; l < NUM_LAYERS; ++l)
+                for (int l = exp_l_begin; l < exp_l_end; ++l)
                     order.push_back({l, e});
         }
 
@@ -1965,6 +2694,20 @@ struct Qwen4IQEngine {
             }
         };
         build_partition();
+        if (pp2_stage_mode && (uva_exp_bytes != 0 || vram_experts != total_experts)) {
+            std::fprintf(stderr,
+                         "ERROR: [PP2] stage%d internal placement check failed: "
+                         "vram_experts=%d total_experts=%d uva_exp_bytes=%zu\n",
+                         pp2_stage, vram_experts, total_experts, uva_exp_bytes);
+            std::exit(1);
+        }
+        if (tp2_mode && (uva_exp_bytes != 0 || vram_experts != total_experts || hybrid_offload)) {
+            std::fprintf(stderr,
+                         "ERROR: [TP2] rank%d internal placement check failed: "
+                         "vram_experts=%d total_experts=%d uva_exp_bytes=%zu hybrid=%d\n",
+                         tp2_rank, vram_experts, total_experts, uva_exp_bytes, (int)hybrid_offload);
+            std::exit(1);
+        }
 
         double te = now_sec();
         if (want_hybrid) {
@@ -2020,17 +2763,70 @@ struct Qwen4IQEngine {
         size_t v_cur = 0, u_cur = 0, all_cur = 0;
         int slot_cur = 0;
         std::vector<uint8_t> layer_buf;
-        for (int l = 0; l < NUM_LAYERS; ++l) {
+        for (int l = exp_l_begin; l < exp_l_end; ++l) {
             std::string bname = "L" + std::to_string(l) + ".moe.blobs";
             const auto& e_ent = mf.entry(bname);
-            if (layer_buf.size() < e_ent.nbytes) layer_buf.resize(e_ent.nbytes);
-            mf.read_tensor_host(bname, layer_buf.data());
             size_t bsz = layers[l].blob_bytes;
             size_t bsz_a = align256(bsz);
             uint32_t l_gu_t = layers[l].gu_type;
             uint32_t l_dn_t = layers[l].dn_type;
             bool rp_gu = gtype_supports_moe_stile(l_gu_t);
             bool rp_dn = gtype_supports_moe_stile(l_dn_t);
+            if (tp2_mode) {
+                // Load only this rank's row-half of every expert, strictly in VRAM.
+                const size_t gu_half = layers[l].up_off;                    // 256 GU rows
+                const size_t dn_half = bsz - layers[l].dn_off;              // 1024 DN rows
+                const size_t orig_blob = layers[l].orig_blob_bytes;
+                const size_t orig_up = layers[l].orig_up_off;
+                const size_t orig_dn = layers[l].orig_dn_off;
+                if (layer_buf.size() < (size_t)NUM_EXPERTS * bsz) layer_buf.resize((size_t)NUM_EXPERTS * bsz);
+                for (int e = 0; e < NUM_EXPERTS; ++e) {
+                    uint8_t* dst = layer_buf.data() + (size_t)e * bsz;
+                    uint64_t base_off = e_ent.offset + (uint64_t)e * (uint64_t)orig_blob;
+                    mf.read_slice(base_off + (uint64_t)tp2_rank * gu_half, dst, gu_half);
+                    mf.read_slice(base_off + orig_up + (uint64_t)tp2_rank * gu_half,
+                                  dst + gu_half, gu_half);
+                    mf.read_slice(base_off + orig_dn + (uint64_t)tp2_rank * dn_half,
+                                  dst + 2 * gu_half, dn_half);
+                }
+                if (rp_gu || rp_dn) {
+                    // Repack the local half in-place to the same 16-row stile layout
+                    // used by the 1-GPU sm_75 stile kernels (row tiles divide 256/1024).
+                    const size_t up_off_l = layers[l].up_off;
+                    const size_t dn_off_l = layers[l].dn_off;
+                    auto worker = [&](int e0, int e1) {
+                        for (int e = e0; e < e1; ++e) {
+                            uint8_t* ptr = layer_buf.data() + (size_t)e * bsz;
+                            if (rp_gu) {
+                                repack_moe_matrix_to_stile_host(l_gu_t, ptr, MOE_INTER / 2, HIDDEN_SIZE);
+                                repack_moe_matrix_to_stile_host(l_gu_t, ptr + up_off_l, MOE_INTER / 2, HIDDEN_SIZE);
+                            }
+                            if (rp_dn) {
+                                repack_moe_matrix_to_stile_host(l_dn_t, ptr + dn_off_l, HIDDEN_SIZE / 2, MOE_INTER);
+                            }
+                        }
+                    };
+                    std::thread t0(worker,   0,  64);
+                    std::thread t1(worker,  64, 128);
+                    std::thread t2(worker, 128, 192);
+                    worker(192, 256);
+                    t0.join(); t1.join(); t2.join();
+                }
+                const uint8_t* h_ptrs[NUM_EXPERTS];
+                for (int e = 0; e < NUM_EXPERTS; ++e) {
+                    const int idx = l * NUM_EXPERTS + e;
+                    const uint8_t* src = layer_buf.data() + (size_t)e * bsz;
+                    exp_blob_size[idx] = bsz;
+                    CUDA_CHECK(cudaMemcpy(d_exp_vram + v_cur, src, bsz, cudaMemcpyHostToDevice));
+                    h_ptrs[e] = d_exp_vram + v_cur;
+                    v_cur += bsz_a;
+                }
+                CUDA_CHECK(cudaMalloc(&layers[l].d_exp_ptrs, NUM_EXPERTS * sizeof(uint8_t*)));
+                CUDA_CHECK(cudaMemcpy(layers[l].d_exp_ptrs, h_ptrs, NUM_EXPERTS * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+                continue;
+            }
+            if (layer_buf.size() < e_ent.nbytes) layer_buf.resize(e_ent.nbytes);
+            mf.read_tensor_host(bname, layer_buf.data());
             if (rp_gu || rp_dn) {
                 const size_t up_off_l = layers[l].up_off;
                 const size_t dn_off_l = layers[l].dn_off;
@@ -2088,6 +2884,33 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMemcpy(layers[l].d_exp_ptrs, h_ptrs, NUM_EXPERTS * sizeof(uint8_t*), cudaMemcpyHostToDevice));
         }
         mf.close();
+
+        if (pp2_stage_mode) {
+            if (hybrid_offload || vram_experts != total_experts) {
+                std::fprintf(stderr,
+                             "ERROR: [PP2] stage%d expert placement is not fully VRAM-resident "
+                             "(vram_experts=%d total=%d hybrid=%d UVA=%zu bytes)\n",
+                             pp2_stage, vram_experts, total_experts, (int)hybrid_offload, uva_exp_bytes);
+                std::exit(1);
+            }
+            std::printf("[PP2] stage%d device=%d layers=[%d,%d): experts=%d/%d VRAM=%.2f GiB "
+                        "UVA=0 hybrid_offload=0\n",
+                        pp2_stage, cuda_device, exp_l_begin, exp_l_end,
+                        vram_experts, total_experts, vram_exp_bytes / 1073741824.0);
+        }
+        if (tp2_mode) {
+            if (hybrid_offload || vram_experts != total_experts || uva_exp_bytes != 0) {
+                std::fprintf(stderr,
+                             "ERROR: [TP2] rank%d expert placement is not fully VRAM-resident "
+                             "(vram_experts=%d total=%d hybrid=%d UVA=%zu bytes)\n",
+                             tp2_rank, vram_experts, total_experts, (int)hybrid_offload, uva_exp_bytes);
+                std::exit(1);
+            }
+            std::printf("[TP2] rank%d device=%d local MoE shards: experts=%d/%d VRAM=%.2f GiB "
+                        "UVA=0 hybrid_offload=0\n",
+                        tp2_rank, cuda_device, vram_experts, total_experts,
+                        vram_exp_bytes / 1073741824.0);
+        }
 
         if (hybrid_offload) {
             CUDA_CHECK(cudaMalloc(&d_exp_in_vram,   NUM_LAYERS * NUM_EXPERTS * sizeof(uint8_t)));
@@ -2183,7 +3006,7 @@ struct Qwen4IQEngine {
         allocate_merged_arena();
 
         reset_state();
-        capture_graphs();
+        if (!tp2_mode) capture_graphs();
         if (debug_log) {
             size_t free_init = 0, total_init = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_init, &total_init));
@@ -2205,7 +3028,7 @@ struct Qwen4IQEngine {
         // or hybrid offload); VRAM fallback then drops 16 -> 8 -> 4 -> off.
         merged_arena_slices_actual = 0;
         merged_arena_bytes_actual = 0;
-        if (is_sm75 && merge_slices >= 2) {
+        if (is_sm75 && !tp2_mode && merge_slices >= 2) {
             merged_stile_ok = true;
             for (int l = 0; l < NUM_LAYERS; ++l) {
                 if (!gtype_supports_moe_stile(layers[l].gu_type) ||
@@ -2309,8 +3132,9 @@ struct Qwen4IQEngine {
     void allocate_states_and_scratch(bool enable_wy, bool use_phase_alias = false) {
         CUDA_CHECK(cudaMalloc(&d_ple_prev, 2 * sizeof(int64_t)));
         CUDA_CHECK(cudaMalloc(&d_ple_conv_state, 9 * HC_DIM * sizeof(__nv_bfloat16)));
+        const int gdn_state_vh = tp2_mode ? 16 : 32;
         for (int i = 0; i < 30; ++i) {
-            CUDA_CHECK(cudaMalloc(&d_gdn_state[i],     32 * 128 * 128 * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_gdn_state[i],     (size_t)gdn_state_vh * 128 * 128 * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&d_gdn_conv_state[i], 3 * GDN_QKV_DIM * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&d_gdn_preconv[i],    (size_t)max_verify_T * GDN_QKV_DIM * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&d_gdn_ba_save[i],    (size_t)max_verify_T * 64 * sizeof(float)));
@@ -2338,22 +3162,23 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaMemcpy(d_gdn_dt_bias_ptrs,   h_dt_bias,       30 * sizeof(const float*),   cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_gdn_state_ptrs,     d_gdn_state,     30 * sizeof(float*),         cudaMemcpyHostToDevice));
 
-        // KV Cache (10 QSA layers)
+        // KV Cache (10 QSA layers; TP2 keeps one local KV head per rank with stride 1)
+        const size_t kv_heads = tp2_mode ? 1ULL : 2ULL;
         for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
             if (kv_mode == 0) {
-                size_t kb = (size_t)max_seq * 2 * 256 * sizeof(__nv_bfloat16);
+                size_t kb = (size_t)max_seq * kv_heads * 256 * sizeof(__nv_bfloat16);
                 CUDA_CHECK(cudaMalloc(&d_k_cache[q], kb));
                 CUDA_CHECK(cudaMalloc(&d_v_cache[q], kb));
             } else if (kv_mode == 1) {
-                size_t kb = (size_t)max_seq * 2 * 256 * sizeof(int8_t);
-                size_t sb = (size_t)max_seq * 2 * 8 * sizeof(half);
+                size_t kb = (size_t)max_seq * kv_heads * 256 * sizeof(int8_t);
+                size_t sb = (size_t)max_seq * kv_heads * 8 * sizeof(half);
                 CUDA_CHECK(cudaMalloc(&d_k_cache[q], kb));
                 CUDA_CHECK(cudaMalloc(&d_v_cache[q], kb));
                 CUDA_CHECK(cudaMalloc(&d_k_scales[q], sb));
                 CUDA_CHECK(cudaMalloc(&d_v_scales[q], sb));
             } else {
-                size_t kb = (size_t)max_seq * 2 * 128 * sizeof(uint8_t);
-                size_t sb = (size_t)max_seq * 2 * 8 * sizeof(half);
+                size_t kb = (size_t)max_seq * kv_heads * 128 * sizeof(uint8_t);
+                size_t sb = (size_t)max_seq * kv_heads * 8 * sizeof(half);
                 CUDA_CHECK(cudaMalloc(&d_k_cache[q], kb));
                 CUDA_CHECK(cudaMalloc(&d_v_cache[q], kb));
                 CUDA_CHECK(cudaMalloc(&d_k_scales[q], sb));
@@ -2448,8 +3273,30 @@ struct Qwen4IQEngine {
 
         CUDA_CHECK(cudaMalloc(&d_hc_part4,      (size_t)8 * exact_max_B * 260 * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_sk2_part,      (size_t)2 * exact_max_B * HIDDEN_SIZE * sizeof(float)));
+        if (tp2_mode) {
+            CUDA_CHECK(cudaMalloc(&d_tp2_inbox, (size_t)TP2_INBOX_SLOTS * TP2_INBOX_SLOT_BYTES));
+            CUDA_CHECK(cudaMalloc(&d_tp2_ready, TP2_INBOX_SLOTS * sizeof(uint64_t)));
+            CUDA_CHECK(cudaMalloc(&d_tp2_consumed, TP2_INBOX_SLOTS * sizeof(uint64_t)));
+            CUDA_CHECK(cudaMalloc(&d_tp2_seq, sizeof(uint64_t)));
+            CUDA_CHECK(cudaMalloc(&d_tp2_cur_seq, sizeof(uint64_t)));
+            CUDA_CHECK(cudaMalloc(&d_tp2_err, 2 * sizeof(unsigned long long)));
+            CUDA_CHECK(cudaMemset(d_tp2_ready, 0, TP2_INBOX_SLOTS * sizeof(uint64_t)));
+            CUDA_CHECK(cudaMemset(d_tp2_consumed, 0, TP2_INBOX_SLOTS * sizeof(uint64_t)));
+            CUDA_CHECK(cudaMemset(d_tp2_seq, 0, sizeof(uint64_t)));
+            CUDA_CHECK(cudaMemset(d_tp2_cur_seq, 0, sizeof(uint64_t)));
+            CUDA_CHECK(cudaMemset(d_tp2_err, 0, 2 * sizeof(unsigned long long)));
+            CUDA_CHECK(cudaHostAlloc(&h_tp2_err_pin, 2 * sizeof(unsigned long long), cudaHostAllocDefault));
+            h_tp2_err_pin[0] = 0; h_tp2_err_pin[1] = 0;
+            CUDA_CHECK(cudaMalloc(&d_tp2_gdn_qkvz_compact, (size_t)C * 8192 * sizeof(__nv_bfloat16)));
+            CUDA_CHECK(cudaMalloc(&d_tp2_gdn_ba_local, (size_t)C * 32 * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_tp2_dn_full, (size_t)C * HIDDEN_SIZE * sizeof(__nv_bfloat16)));
+            CUDA_CHECK(cudaMalloc(&d_tp2_gu_local_canon, (size_t)C * 8 * 8 * sizeof(block_q8_1)));
+            CUDA_CHECK(cudaMalloc(&d_tp2_lm_local, (size_t)max_verify_T * sizeof(Tp2LmPair)));
+        }
 
-        size_t max_part_slots = std::max<size_t>((size_t)max_verify_T * 16 * 16, (size_t)C * 16 * (is_sm75 ? 16 : 1));
+        size_t max_part_slots = tp2_mode
+            ? ((size_t)C * 8 * 16)
+            : std::max<size_t>((size_t)max_verify_T * 16 * 16, (size_t)C * 16 * (is_sm75 ? 16 : 1));
         int C_pad = ((C + 63) / 64) * 64;
         int n_ch_max = C_pad / 64;
 
@@ -2540,8 +3387,10 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMalloc(&d_ple_v,   (size_t)C * HIDDEN_SIZE * sizeof(__nv_bfloat16)));
             CUDA_CHECK(cudaMalloc(&d_ple_gv,  (size_t)C * HC_DIM * sizeof(__nv_bfloat16)));
 
-            CUDA_CHECK(cudaMalloc(&d_gdn_qkvz,  (size_t)C * 12288 * sizeof(__nv_bfloat16)));
-            CUDA_CHECK(cudaMalloc(&d_gdn_ba_f32,(size_t)C * 64 * sizeof(float)));
+            if (!tp2_mode) {
+                CUDA_CHECK(cudaMalloc(&d_gdn_qkvz,  (size_t)C * 12288 * sizeof(__nv_bfloat16)));
+                CUDA_CHECK(cudaMalloc(&d_gdn_ba_f32,(size_t)C * 64 * sizeof(float)));
+            }
             CUDA_CHECK(cudaMalloc(&d_gdn_core,  (size_t)C * 4096 * sizeof(__nv_bfloat16)));
 
             CUDA_CHECK(cudaMalloc(&d_q_raw,    (size_t)C * 8192 * sizeof(__nv_bfloat16)));
@@ -2639,6 +3488,18 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMemsetAsync(d_suf_hint, 0, sizeof(SuffixHintIQ), stream));
             int8_t lin_p[8] = {0,1,2,3,4,5,6,7};
             CUDA_CHECK(cudaMemcpyAsync(d_commit_path, lin_p, 8 * sizeof(int8_t), cudaMemcpyHostToDevice, stream));
+        }
+        if ((pp2_verify_only || tp2_verify_only) && !has_dflash) {
+            // Verify-only rank runs verify graphs and commit kernels but owns no drafter weights.
+            if (!((pp2_stage_mode && pp2_stage == 0) || (tp2_mode && tp2_rank == 0))) {
+                std::fprintf(stderr, "ERROR: verify_only is valid only for PP2 stage0 or TP2 rank0\n");
+                std::exit(1);
+            }
+            CUDA_CHECK(cudaMalloc(&d_tree_spec, sizeof(TreeSpecIQ)));
+            CUDA_CHECK(cudaMalloc(&d_commit_path, 8 * sizeof(int8_t)));
+            int8_t lin_p[8] = {0,1,2,3,4,5,6,7};
+            CUDA_CHECK(cudaMemcpyAsync(d_commit_path, lin_p, 8 * sizeof(int8_t), cudaMemcpyHostToDevice, stream));
+            k_set_linear_tree_spec_iq<<<1, 32, 0, stream>>>(d_tree_spec);
         }
         if (router_hist_enabled) {
             const size_t hsz = (size_t)9 * 257;
@@ -2796,8 +3657,9 @@ struct Qwen4IQEngine {
         int64_t eos2[2] = {PLE_EOS_ID, PLE_EOS_ID};
         CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, eos2, sizeof(eos2), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemsetAsync(d_ple_conv_state, 0, 9 * HC_DIM * sizeof(__nv_bfloat16), stream));
+        const size_t gdn_state_bytes = (tp2_mode ? (size_t)16 : (size_t)32) * 128 * 128 * sizeof(float);
         for (int i = 0; i < 30; ++i) {
-            CUDA_CHECK(cudaMemsetAsync(d_gdn_state[i], 0, 32 * 128 * 128 * sizeof(float), stream));
+            CUDA_CHECK(cudaMemsetAsync(d_gdn_state[i], 0, gdn_state_bytes, stream));
             CUDA_CHECK(cudaMemsetAsync(d_gdn_conv_state[i], 0, 3 * GDN_QKV_DIM * sizeof(float), stream));
         }
         for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
@@ -2807,14 +3669,426 @@ struct Qwen4IQEngine {
         int64_t one = 1;
         CUDA_CHECK(cudaMemcpyAsync(d_pos, &z, sizeof(int), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &z, sizeof(int), cudaMemcpyHostToDevice, stream));
+        // EXP-013 P1-5: reset a non-empty tree spec even without a drafter
+        // (rank0 verify-only engines also own d_tree_spec).
+        if (d_tree_spec) k_set_linear_tree_spec_iq<<<1, 32, 0, stream>>>(d_tree_spec);
         if (has_dflash) {
             CUDA_CHECK(cudaMemcpyAsync(d_df_anchor, &one, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
-            if (d_tree_spec) k_set_linear_tree_spec_iq<<<1, 32, 0, stream>>>(d_tree_spec);
             if (d_suf_hint)  CUDA_CHECK(cudaMemsetAsync(d_suf_hint, 0, sizeof(SuffixHintIQ), stream));
             if (d_df_num_extra != nullptr)
                 CUDA_CHECK(cudaMemsetAsync(d_df_num_extra, 0, sizeof(int), stream));
         }
         CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
+    void tp2_check_err_host(const char* where) {
+        // EXP-013 P1-5: during TP2 CMD_PREFILL the paired controller (not this
+        // worker thread) adjudicates both ranks' statuses before any token is
+        // issued, so exiting here would bypass that protocol.
+        if (tp2_prefill_defer_err) return;
+        if (!tp2_mode || h_tp2_err_pin == nullptr) return;
+        if (h_tp2_err_pin[0] != 0 || h_tp2_err_pin[1] != 0) {
+            std::fprintf(stderr, "ERROR: [TP2] rank%d exchange failure/timeout "
+                                 "(err0=%llu err1=%llu) at %s; refusing tokens\n",
+                         tp2_rank, h_tp2_err_pin[0], h_tp2_err_pin[1], where);
+            std::fflush(stderr);
+            std::exit(1);
+        }
+    }
+
+    // ========================================================================
+    // TP2 Stage A forward (nospec only): replicated HC/norm/router/indexer/shared,
+    // sharded GDN/QSA heads, Split-K O partial exchange, canonical GU/DN/MoE
+    // exchange, PLE GPU0->GPU1, LM half-vocab maxloc exchange.
+    // ========================================================================
+    void tp2_forward_body(int B, bool is_verify, bool use_sparse, const int* pos_ptr, int pos_imm,
+                          bool run_lm_head, bool use_tree_spec = false,
+                          bool merged = false, const int* slice_rows_h = nullptr, int n_slices = 0) {
+        if (!tp2_mode) {
+            std::fprintf(stderr, "ERROR: tp2_forward_body called without --tp2\n");
+            std::exit(1);
+        }
+        if (merged) {
+            std::fprintf(stderr, "ERROR: [TP2] merged-slice forward is not supported\n");
+            std::exit(1);
+        }
+        (void)slice_rows_h; (void)n_slices;
+        if (B < 1 || B > pf_chunk || B > 64) {
+            std::fprintf(stderr, "ERROR: [TP2] invalid forward B=%d (pf_chunk=%d)\n", B, pf_chunk);
+            std::exit(1);
+        }
+        if (is_verify && B > max_verify_T) {
+            std::fprintf(stderr, "ERROR: [TP2] verify B=%d exceeds max_verify_T=%d\n", B, max_verify_T);
+            std::exit(1);
+        }
+        const TreeSpecIQ* ts = (use_tree_spec && is_verify && B <= 8 && d_tree_spec != nullptr)
+                             ? d_tree_spec : nullptr;
+        int tap_idx = 0;
+        auto do_xfer = [&](const void* src, int send_rows, int row_bytes,
+                           int src_stride, int src_off, int dst_stride, int dst_off,
+                           void* peer_direct_dst) {
+            // EXP-013 P1-2: single-CTA exchange everywhere (see k_tp2_exchange).
+            // The old multi-CTA launch relied on unbounded cross-CTA spins.
+            k_tp2_exchange<<<1, 256, 0, stream>>>(
+                reinterpret_cast<const uint8_t*>(src), send_rows, row_bytes,
+                src_stride, src_off, dst_stride, dst_off,
+                reinterpret_cast<uint8_t*>(peer_direct_dst),
+                d_tp2_inbox, tp2_peer_inbox,
+                d_tp2_ready, tp2_peer_ready,
+                d_tp2_consumed, tp2_peer_consumed,
+                d_tp2_seq, d_tp2_cur_seq,
+                d_tp2_err);
+        };
+
+        // Embed + widen to 4 streams [B, 8192], initial grouped RMSNorm.
+        k_embed_widen_iq<<<dim3(B, 8), 256, 0, stream>>>(d_tok_ids, d_embed, d_hyper);
+        k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(
+            d_hyper, layers[0].ahc_norm, d_normed, d_q8_8192);
+
+        auto run_hc_down_inj = [&](const GMat& W) {
+            if (W.is_s8tc && (W.K & 255) == 0 && d_hc_part4 != nullptr) {
+                int n_tiles = (W.N + 15) >> 4;
+                #define CALL_HC_SK8_1(GT) k_s8tc_packed_16r_sk8x4_part<GT, 1><<<dim3(n_tiles, 8, (B + 7) / 8),   128, 0, stream>>>(W.ptr, d_q8_8192, d_hc_part4, W.N, W.K, B)
+                #define CALL_HC_SK8_2(GT) k_s8tc_packed_16r_sk8x4_part<GT, 2><<<dim3(n_tiles, 8, (B + 15) / 16), 128, 0, stream>>>(W.ptr, d_q8_8192, d_hc_part4, W.N, W.K, B)
+                #define CALL_HC_SK8_4(GT) k_s8tc_packed_16r_sk8x4_part<GT, 4><<<dim3(n_tiles, 8, (B + 31) / 32), 128, 0, stream>>>(W.ptr, d_q8_8192, d_hc_part4, W.N, W.K, B)
+                if      (B <= 8)  { DISPATCH_S8TC_TYPE(W.gtype, CALL_HC_SK8_1); }
+                else if (B <= 16) { DISPATCH_S8TC_TYPE(W.gtype, CALL_HC_SK8_2); }
+                else              { DISPATCH_S8TC_TYPE(W.gtype, CALL_HC_SK8_4); }
+                #undef CALL_HC_SK8_1
+                #undef CALL_HC_SK8_2
+                #undef CALL_HC_SK8_4
+                k_hc_down_silu_q8_inj_sk8<<<B, 256, 0, stream>>>(d_hc_part4, d_hc_down, d_q8_256, d_inj_w, B);
+            } else {
+                matmul_iq(W, d_normed, d_q8_8192, d_hc_down_inj_f32, B, true, false, true);
+                // Exact matmul above writes dense rows with stride W.N (the
+                // padded 264 stride exists only on the non-exact s8tc path).
+                int in_stride = W.N;
+                k_hc_down_silu_q8_inj<<<B, 256, 0, stream>>>(d_hc_down_inj_f32, d_hc_down, d_q8_256, d_inj_w, in_stride);
+            }
+        };
+        auto run_hc_up_mix = [&](const GMat& W_up, block_q8_1* q8_out) {
+            if (W_up.is_s8tc && W_up.N == HC_DIM && W_up.K == HC_LOW_RANK) {
+                #define CALL_HC_UM_1(GT) k_hc_up_mix_q8_fused<GT, 1><<<dim3(64, (B + 7) / 8),   256, 0, stream>>>(W_up.ptr, d_q8_256, d_normed, d_mixed, q8_out, B)
+                #define CALL_HC_UM_2(GT) k_hc_up_mix_q8_fused<GT, 2><<<dim3(64, (B + 15) / 16), 256, 0, stream>>>(W_up.ptr, d_q8_256, d_normed, d_mixed, q8_out, B)
+                #define CALL_HC_UM_4(GT) k_hc_up_mix_q8_fused<GT, 4><<<dim3(64, (B + 31) / 32), 256, 0, stream>>>(W_up.ptr, d_q8_256, d_normed, d_mixed, q8_out, B)
+                if      (B <= 8)  { DISPATCH_S8TC_TYPE(W_up.gtype, CALL_HC_UM_1); }
+                else if (B <= 16) { DISPATCH_S8TC_TYPE(W_up.gtype, CALL_HC_UM_2); }
+                else              { DISPATCH_S8TC_TYPE(W_up.gtype, CALL_HC_UM_4); }
+                #undef CALL_HC_UM_1
+                #undef CALL_HC_UM_2
+                #undef CALL_HC_UM_4
+            } else {
+                matmul_iq(W_up, d_hc_down, d_q8_256, d_hc_up, B, false, false, true);
+                if (B <= 32) k_hc_mix_finalize_q8<<<dim3(B, 4), 64, 0, stream>>>(d_normed, d_hc_up, d_mixed, q8_out);
+                else         k_hc_mix_finalize_q8<<<B, 256, 0, stream>>>(d_normed, d_hc_up, d_mixed, q8_out);
+            }
+        };
+        auto launch_tp2_out_partial = [&](const GMat& W_out, float* part_out) {
+            #define CALL_OUT_SK2_1(GT) k_s8tc_packed_16r_sk2x4_part<GT, 1><<<dim3((W_out.N + 15) >> 4, 1, (B + 7) / 8),   128, 0, stream>>>(W_out.ptr, d_q8_4096, part_out, W_out.N, 4096, B)
+            #define CALL_OUT_SK2_2(GT) k_s8tc_packed_16r_sk2x4_part<GT, 2><<<dim3((W_out.N + 15) >> 4, 1, (B + 15) / 16), 128, 0, stream>>>(W_out.ptr, d_q8_4096, part_out, W_out.N, 4096, B)
+            #define CALL_OUT_SK2_4(GT) k_s8tc_packed_16r_sk2x4_part<GT, 4><<<dim3((W_out.N + 15) >> 4, 1, (B + 31) / 32), 128, 0, stream>>>(W_out.ptr, d_q8_4096, part_out, W_out.N, 4096, B)
+            if      (B <= 8)  { DISPATCH_S8TC_TYPE(W_out.gtype, CALL_OUT_SK2_1); }
+            else if (B <= 16) { DISPATCH_S8TC_TYPE(W_out.gtype, CALL_OUT_SK2_2); }
+            else              { DISPATCH_S8TC_TYPE(W_out.gtype, CALL_OUT_SK2_4); }
+            #undef CALL_OUT_SK2_1
+            #undef CALL_OUT_SK2_2
+            #undef CALL_OUT_SK2_4
+        };
+
+        for (int l = 0; l < NUM_LAYERS; ++l) {
+            const auto& lw = layers[l];
+
+            // Layer 1 PLE: lookup on rank0 only, then GPU0 -> GPU1 4096*B byte direct push.
+            if (l == 1) {
+                if (tp2_rank == 0) {
+                    launch_ple_lookup(B, d_tok_ids, d_ple_prev, d_ple_mult, d_ple_offs, d_ple_vsz,
+                                      ple_desc.type, d_ple_base, d_ple_emb, ts, stream);
+                }
+                do_xfer(d_ple_emb, (tp2_rank == 0) ? B : 0, 4096,
+                        4096, 0, 4096, 0, tp2_peer_ple_emb);
+                matmul_iq(w_ple_key, d_ple_emb, nullptr, d_ple_k, B, false, false, true);
+                matmul_iq(w_ple_val, d_ple_emb, nullptr, d_ple_v, B, false, false, true);
+                k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(d_ple_k, w_ple_nk, d_ple_kn, nullptr);
+                k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(d_hyper, w_ple_nq, d_ple_qn, nullptr);
+                __nv_bfloat16* ple_gvn_buf = d_ple_gvn;
+                k_ple_gate_streams_iq<<<dim3(B, 4), 256, 0, stream>>>(d_ple_kn, d_ple_qn, d_ple_v, w_ple_nc, d_ple_gv, ple_gvn_buf);
+                k_ple_dilated_conv_add_iq<<<32, 256, 0, stream>>>(
+                    d_hyper, d_ple_gv, ple_gvn_buf, w_ple_conv, d_ple_conv_state,
+                    B, is_verify ? 0 : B, ts, nullptr);
+                if (!is_verify) {
+                    k_ple_prev_commit_iq<<<1, 32, 0, stream>>>(d_ple_prev, d_tok_ids, B, nullptr);
+                }
+                k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(
+                    d_hyper, lw.ahc_norm, d_normed, d_q8_8192);
+            }
+
+            // Attention hyper-connection input mix.
+            run_hc_down_inj(lw.ahc_down_inj);
+            run_hc_up_mix(lw.ahc_up, d_q8_2048);
+
+            // DFlash2 target taps on GPU1 owner only: mixed after attention HC up/mix.
+            if (has_dflash && tap_idx < DF_NUM_TAPS && l == DF_TAP_LAYERS[tap_idx]) {
+                k_df_capture_tap_iq<<<dim3(B, 8), 256, 0, stream>>>(d_mixed, d_df_taps, tap_idx);
+                tap_idx++;
+            }
+
+            if (l % 4 != 3) {
+                int gi = l - l / 4;
+                __nv_bfloat16* qkvz_buf = is_verify ? d_gdn_qkvz_save[gi] : d_tp2_gdn_qkvz_compact;
+                float*         ba_buf   = is_verify ? d_gdn_ba_save[gi]   : d_tp2_gdn_ba_local;
+                bool par_ba = (B <= 16);
+                if (par_ba) {
+                    CUDA_CHECK(cudaEventRecord(ev_fork, stream));
+                    CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
+                    matmul_iq(lw.gdn_ba, d_mixed, d_q8_2048, ba_buf, B, true, false, true, stream_aux);
+                    CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
+                }
+                matmul_iq(lw.gdn_qkvz, d_mixed, d_q8_2048, qkvz_buf, B, false, false, true);
+                if (par_ba) CUDA_CHECK(cudaStreamWaitEvent(stream, ev_join, 0));
+                else matmul_iq(lw.gdn_ba, d_mixed, d_q8_2048, ba_buf, B, true, false, true);
+                k_tp2_gdn_conv1d_silu_fast_iq<<<96, 64, 0, stream>>>(
+                    qkvz_buf, lw.gdn_conv, d_gdn_conv_state[gi],
+                    is_verify ? d_gdn_preconv[gi] : nullptr, B, is_verify ? 0 : B,
+                    (is_verify ? ts : nullptr));
+                if (is_verify && ts != nullptr) {
+                    // EXP-013 opt: compact leaf kernel (8.5 KiB smem) with the
+                    // snapshot tree kernel kept as env-gated fallback
+                    // (Q4SM_TP2_NO_LEAF_GDN=1) and for non-leaf configurations.
+                    if (!tp2_no_leaf_gdn) {
+                        k_tp2_gdn_recurrence_leaf_iq<<<dim3(16, 16), 128, 0, stream>>>(
+                            qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
+                            d_gdn_state[gi], nullptr, d_gdn_core, B, ts);
+                    } else {
+                        k_tp2_gdn_recurrence_tree_iq<<<dim3(16, 16), 128, 0, stream>>>(
+                            qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
+                            d_gdn_state[gi], nullptr, d_gdn_core, B, ts);
+                    }
+                } else {
+                    k_tp2_gdn_recurrence_iq<<<dim3(16, 16), 128, 0, stream>>>(
+                        qkvz_buf, ba_buf, lw.gdn_neg_A, lw.gdn_dt_bias,
+                        d_gdn_state[gi], is_verify ? nullptr : d_gdn_state[gi], d_gdn_core, B);
+                }
+                k_tp2_gdn_norm_gate_q8<<<dim3(B, 16), 128, 0, stream>>>(
+                    d_gdn_core, qkvz_buf, lw.gdn_norm, d_q8_4096);
+                float* local_part = d_sk2_part + (size_t)tp2_rank * B * HIDDEN_SIZE;
+                float* peer_slot = tp2_peer_sk2_part + (size_t)tp2_rank * B * HIDDEN_SIZE;
+                launch_tp2_out_partial(lw.gdn_out, local_part);
+                do_xfer(local_part, B, 8192, 8192, 0, 8192, 0, peer_slot);
+                k_hc_combine_cvec_norm_q8<<<dim3(B, 4), 256, 0, stream>>>(
+                    d_hyper, nullptr, nullptr, nullptr, nullptr, d_inj_w,
+                    nullptr, 0.0f, lw.mhc_norm, d_normed, d_q8_8192, d_sk2_part, B);
+            } else {
+                int qi = l / 4;
+                bool par_qsa = (B <= 16);
+                if (par_qsa) {
+                    CUDA_CHECK(cudaEventRecord(ev_fork, stream));
+                    CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
+                    matmul_iq(lw.attn_k,      d_mixed, d_q8_2048, d_k_raw,  B, false, false, true, stream_aux);
+                    matmul_iq(lw.attn_v,      d_mixed, d_q8_2048, d_v_raw,  B, false, false, true, stream_aux);
+                    matmul_iq(lw.attn_idx_qk, d_mixed, d_q8_2048, d_idx_qk, B, false, false, true, stream_aux);
+                    CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
+                    matmul_iq(lw.attn_q,      d_mixed, d_q8_2048, d_q_raw,  B, false, false, true);
+                    CUDA_CHECK(cudaStreamWaitEvent(stream, ev_join, 0));
+                } else {
+                    matmul_iq(lw.attn_q,      d_mixed, d_q8_2048, d_q_raw,  B, false, false, true);
+                    matmul_iq(lw.attn_k,      d_mixed, d_q8_2048, d_k_raw,  B, false, false, true);
+                    matmul_iq(lw.attn_v,      d_mixed, d_q8_2048, d_v_raw,  B, false, false, true);
+                    matmul_iq(lw.attn_idx_qk, d_mixed, d_q8_2048, d_idx_qk, B, false, false, true);
+                }
+                k_tp2_qsa_qkv_rope_store_kv_iq<1><<<dim3(B, 15), 256, 0, stream>>>(
+                    d_q_raw, d_k_raw, d_v_raw, d_idx_qk,
+                    lw.attn_q_norm, lw.attn_k_norm, lw.attn_idx_qn, lw.attn_idx_kn,
+                    d_idx_tail[qi], d_q_rot, d_q_gate, d_idx_q_s8, d_idx_q_sc,
+                    d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi],
+                    d_idx_k_grp[qi], d_idx_k_sc[qi],
+                    is_verify ? d_idx_raw_save[qi] : nullptr,
+                    pos_ptr, pos_imm, (is_verify ? ts : nullptr),
+                    ts ? d_idx_spec_k_s8 : nullptr, ts ? d_idx_spec_k_sc : nullptr);
+                if (!is_verify) {
+                    k_qsa_idx_tail_commit<<<1, 128, 0, stream>>>(
+                        d_idx_tail[qi], d_idx_qk, 640, 512, pos_ptr, pos_imm, B);
+                }
+
+                const int* topk_arg = nullptr;
+                if (use_sparse) {
+                    if (B == 1) {
+                        k_qsa_idx_score_s8tc<1><<<256, 128, 0, stream>>>(
+                            d_idx_q_s8, d_idx_q_sc, d_idx_k_grp[qi], d_idx_k_sc[qi],
+                            d_qsa_scores, pos_ptr, pos_imm, max_groups, 1, nullptr);
+                        k_qsa_topk_512grp_iq<<<1, 512, 0, stream>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, max_groups, nullptr);
+                    } else if (B <= 8) {
+                        k_qsa_idx_score_s8tc<8><<<256, 128, 0, stream>>>(
+                            d_idx_q_s8, d_idx_q_sc, d_idx_k_grp[qi], d_idx_k_sc[qi],
+                            d_qsa_scores, pos_ptr, pos_imm, max_groups, B, ts);
+                        if (ts != nullptr) {
+                            k_qsa_idx_score_spec_tail_iq<<<dim3(B, 2), 128, 0, stream>>>(
+                                d_idx_q_s8, d_idx_q_sc, d_idx_spec_k_s8, d_idx_spec_k_sc,
+                                d_qsa_scores, pos_ptr, pos_imm, max_groups, ts);
+                        }
+                        k_qsa_topk_512grp_iq<<<B, 512, 0, stream>>>(d_qsa_scores, d_qsa_topk, pos_ptr, pos_imm, max_groups, ts);
+                    } else {
+                        for (int q0 = 0; q0 < B; q0 += idx_batch) {
+                            int qb = std::min(idx_batch, B - q0);
+                            int n_q8 = (qb + 7) / 8;
+                            int n_sp = (n_q8 >= 4) ? 64 : 128;
+                            k_qsa_idx_score_s8tc_batched<<<dim3(n_sp, n_q8), 128, 0, stream>>>(
+                                d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
+                                d_idx_k_grp[qi], d_idx_k_sc[qi], d_qsa_scores,
+                                pos_ptr, pos_imm + q0, max_groups, qb);
+                            k_qsa_topk_512grp_iq<<<qb, 512, 0, stream>>>(
+                                d_qsa_scores, d_qsa_topk + (size_t)q0 * 512, pos_ptr, pos_imm + q0, max_groups, nullptr);
+                        }
+                    }
+                    topk_arg = d_qsa_topk;
+                }
+                const int n_splits = 16;
+                k_tp2_qsa_gqa8_f16tc_iq<1><<<dim3(B, 1, n_splits), 128, 0, stream>>>(
+                    d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
+                    d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits,
+                    (is_verify ? ts : nullptr));
+                k_tp2_qsa_splitkv_stage2_gate_q8<<<dim3(B, 8), 256, 0, stream>>>(
+                    d_part_O, d_part_m, d_part_l, d_q_gate, d_attn_out, d_q8_4096, n_splits);
+                float* local_part = d_sk2_part + (size_t)tp2_rank * B * HIDDEN_SIZE;
+                float* peer_slot = tp2_peer_sk2_part + (size_t)tp2_rank * B * HIDDEN_SIZE;
+                launch_tp2_out_partial(lw.attn_o, local_part);
+                do_xfer(local_part, B, 8192, 8192, 0, 8192, 0, peer_slot);
+                k_hc_combine_cvec_norm_q8<<<dim3(B, 4), 256, 0, stream>>>(
+                    d_hyper, nullptr, nullptr, nullptr, nullptr, d_inj_w,
+                    nullptr, 0.0f, lw.mhc_norm, d_normed, d_q8_8192, d_sk2_part, B);
+            }
+
+            // FFN hyper-connection input mix.
+            run_hc_down_inj(lw.mhc_down_inj);
+            run_hc_up_mix(lw.mhc_up, d_q8_2048);
+
+            // Shared expert on stream_aux (replicated weights and outputs).
+            bool par_shared = (B <= 8 || lw.moe_sh_d.is_s8tc);
+            cudaStream_t sh_st = par_shared ? stream_aux : stream;
+            if (par_shared) {
+                CUDA_CHECK(cudaEventRecord(ev_fork, stream));
+                CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
+            }
+            k_sh_gate_dot_f32<<<B, 256, 0, sh_st>>>(lw.moe_sh_gate, d_mixed, d_sh_gate_f32);
+            if (lw.moe_sh_g.is_s8tc && lw.moe_sh_u.is_s8tc &&
+                lw.moe_sh_g.gtype == lw.moe_sh_u.gtype && lw.moe_sh_g.N == lw.moe_sh_u.N &&
+                lw.moe_sh_g.K == lw.moe_sh_u.K) {
+                int dual_g = 2 * ((lw.moe_sh_g.N + 15) >> 4);
+                auto launch_sh_dual = [&](auto bt_tag) {
+                    constexpr int BT = decltype(bt_tag)::value;
+                    int gy = (B + BT * 8 - 1) / (BT * 8);
+                    #define CALL_SH_DUAL_T(GT) k_s8tc_packed_dual_16r_sk4<GT, BT><<<dim3(dual_g, gy), 128, 0, sh_st>>>(lw.moe_sh_g.ptr, lw.moe_sh_u.ptr, d_q8_2048, d_sh_g, d_sh_u, lw.moe_sh_g.N, lw.moe_sh_g.K, B)
+                    DISPATCH_S8TC_TYPE(lw.moe_sh_g.gtype, CALL_SH_DUAL_T);
+                    #undef CALL_SH_DUAL_T
+                };
+                if      (B <= 8)  launch_sh_dual(std::integral_constant<int, 1>{});
+                else if (B <= 16) launch_sh_dual(std::integral_constant<int, 2>{});
+                else              launch_sh_dual(std::integral_constant<int, 4>{});
+            } else {
+                matmul_iq(lw.moe_sh_g, d_mixed, d_q8_2048, d_sh_g, B, false, false, true, sh_st);
+                matmul_iq(lw.moe_sh_u, d_mixed, d_q8_2048, d_sh_u, B, false, false, true, sh_st);
+            }
+            k_swiglu_512_to_q8<<<dim3(B, 16), 32, 0, sh_st>>>(d_sh_g, d_sh_u, d_sh_act, d_q8_512);
+            matmul_iq(lw.moe_sh_d, d_sh_act, d_q8_512, d_sh_out, B, false, false, true, sh_st);
+            if (par_shared) CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
+
+            // Router + grouping (replicated). 1bar router is bit-identical to fused group kernel.
+            matmul_iq(lw.moe_router, d_mixed, d_q8_2048, d_router_logits, B, true, false, true);
+            k_router_topk8_1bar_iq<<<(B + 7) / 8, 256, 0, stream>>>(d_router_logits, d_topk_ids, d_topk_w, B);
+            k_moe_group_tokens_wl<<<1, 256, 0, stream>>>(
+                d_topk_ids, B, d_exp_cnt, d_exp_off, d_act_exp, d_n_act, d_sorted_tok, d_sorted_slot,
+                nullptr, nullptr, nullptr, nullptr);
+
+            const bool use_stile_gu = gtype_supports_moe_stile(lw.gu_type);
+            const bool use_stile_dn = gtype_supports_moe_stile(lw.dn_type);
+            const bool t1_branch = (B == 1 && !use_stile_gu && !use_stile_dn);
+            // EXP-013 opt: grouped GU/DN index one CTA per active expert and
+            // n_act <= 8*B (top-8 per row), so cap the grid at that strict
+            // bound for verify sizes (B4: 4096 DN CTAs instead of 8192, B6:
+            // 6144, B8 unchanged). Prefill sizes keep the previous grids.
+            int me = (B == 1) ? 8 : ((B <= 8) ? std::min(64, 8 * B) : ((B <= 16) ? 128 : 256));
+            if (use_stile_gu) {
+                int gu_grid = (B == 1) ? std::max(128, num_sms * 2) : (num_sms * 4);
+                #define CALL_TP2_GU_ST(GT) k_tp2_moe_gu_silu_s8tc_stile<GT, 36><<<gu_grid, 256, 0, stream>>>(lw.d_exp_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_q8_2048, d_tp2_gu_local_canon, lw.up_off)
+                DISPATCH_MOE_STILE_TYPE(lw.gu_type, CALL_TP2_GU_ST);
+                #undef CALL_TP2_GU_ST
+            } else if (t1_branch) {
+                #define CALL_TP2_GU_T1(GT) k_tp2_moe_gu_silu_q8_t1<GT><<<dim3(8, 8), 256, 0, stream>>>(lw.d_exp_ptrs, d_topk_ids, d_q8_2048, d_tp2_gu_local_canon, lw.gu_row_bytes, lw.up_off)
+                DISPATCH_GGML_TYPE(lw.gu_type, CALL_TP2_GU_T1);
+                #undef CALL_TP2_GU_T1
+            } else {
+                #define CALL_TP2_GU_PF(GT) k_tp2_moe_gu_silu_q8_pf<GT><<<dim3(me, 8), 256, 0, stream>>>(lw.d_exp_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_q8_2048, d_tp2_gu_local_canon, lw.gu_row_bytes, lw.up_off)
+                DISPATCH_GGML_TYPE(lw.gu_type, CALL_TP2_GU_PF);
+                #undef CALL_TP2_GU_PF
+            }
+            const int t1_mode = t1_branch ? 1 : 0;
+            const int n_pos = B * 8;
+            do_xfer(d_tp2_gu_local_canon, B, 2304, 2304, 0, 2304, 0, nullptr);
+            k_tp2_gu_merge_scatter<<<n_pos, 128, 0, stream>>>(
+                d_tp2_gu_local_canon, d_tp2_inbox, d_tp2_cur_seq,
+                d_sorted_tok, d_sorted_slot, d_moe_inter_q8, B, n_pos, t1_mode, tp2_rank);
+            if (use_stile_dn) {
+                int dn_grid = (B == 1) ? std::max(256, num_sms * 6) : (num_sms * 8);
+                #define CALL_TP2_DN_ST(GT) k_tp2_moe_down_s8tc_stile<GT><<<dn_grid, 128, 0, stream>>>(lw.d_exp_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_off)
+                DISPATCH_MOE_STILE_TYPE(lw.dn_type, CALL_TP2_DN_ST);
+                #undef CALL_TP2_DN_ST
+            } else if (t1_branch) {
+                #define CALL_TP2_DN_T1(GT) k_moe_down_t1<GT><<<dim3(8, 128), 128, 0, stream>>>(lw.d_exp_ptrs, d_topk_ids, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off)
+                DISPATCH_GGML_TYPE(lw.dn_type, CALL_TP2_DN_T1);
+                #undef CALL_TP2_DN_T1
+            } else {
+                #define CALL_TP2_DN_GRP(GT) k_moe_down_grouped<GT><<<dim3(me, 128), 128, 0, stream>>>(lw.d_exp_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off)
+                DISPATCH_GGML_TYPE(lw.dn_type, CALL_TP2_DN_GRP);
+                #undef CALL_TP2_DN_GRP
+            }
+            if (par_shared) CUDA_CHECK(cudaStreamWaitEvent(stream, ev_join, 0));
+            k_moe_reduce8_shared_iq<<<dim3(B, 2), 64, 0, stream>>>(
+                d_moe_part8, d_sh_out + tp2_rank * 1024, d_sh_gate_f32,
+                d_tp2_dn_full + tp2_rank * 1024);
+            uint8_t* dn_src = reinterpret_cast<uint8_t*>(d_tp2_dn_full + tp2_rank * 1024);
+            do_xfer(dn_src, B, 2048, 4096, 0, 4096, tp2_rank * 2048,
+                    reinterpret_cast<uint8_t*>(tp2_peer_dn_full));
+            const float* next_nw = (l + 1 < NUM_LAYERS) ? layers[l + 1].ahc_norm : w_out_hc_norm;
+            k_hc_combine_cvec_norm_q8<<<dim3(B, 4), 256, 0, stream>>>(
+                d_hyper, d_tp2_dn_full, nullptr, nullptr, nullptr, d_inj_w,
+                nullptr, 0.0f, next_nw, d_normed, (l + 1 < NUM_LAYERS) ? d_q8_8192 : nullptr);
+        }
+
+        if (run_lm_head) {
+            const int lm_B = is_verify ? B : 1;
+            const __nv_bfloat16* norm_src = d_normed + (size_t)(B - lm_B) * HC_DIM;
+            matmul_iq(w_out_hc_down, norm_src, nullptr, d_hc_down_inj_f32, lm_B, true, false, true);
+            k_out_hc_silu_256<<<lm_B, 256, 0, stream>>>(d_hc_down_inj_f32, d_hc_down);
+            matmul_iq(w_out_hc_up, d_hc_down, nullptr, d_hc_up, lm_B, false, false, true);
+            k_hc_mix_finalize_q8<<<lm_B, 256, 0, stream>>>(norm_src, d_hc_up, d_mixed, d_q8_2048);
+
+            constexpr int lm_parts = 485;
+            const int lm_rows = VOCAB_SIZE / 2;
+            const int n_tiles = lm_rows / 16;
+            const int base_id = tp2_rank * lm_rows;
+            auto launch_lm_range = [&](auto bt_tag) {
+                constexpr int BT = decltype(bt_tag)::value;
+                if (tp2_no_lm_prefetch) {
+                    #define CALL_TLM_NP(GT) k_lmhead_packed_argmax_range<GT, BT, false><<<dim3(lm_parts, 1), 128, 0, stream>>>(w_lm_head.ptr, d_q8_2048, d_lm_part_v, d_lm_part_i, lm_B, n_tiles, base_id)
+                    DISPATCH_S8TC_TYPE(w_lm_head.gtype, CALL_TLM_NP);
+                    #undef CALL_TLM_NP
+                } else {
+                    #define CALL_TLM(GT) k_lmhead_packed_argmax_range<GT, BT, true><<<dim3(lm_parts, 1), 128, 0, stream>>>(w_lm_head.ptr, d_q8_2048, d_lm_part_v, d_lm_part_i, lm_B, n_tiles, base_id)
+                    DISPATCH_S8TC_TYPE(w_lm_head.gtype, CALL_TLM);
+                    #undef CALL_TLM
+                }
+            };
+            if      (lm_B <= 8)  launch_lm_range(std::integral_constant<int, 1>{});
+            else if (lm_B <= 16) launch_lm_range(std::integral_constant<int, 2>{});
+            else if (lm_B <= 32) launch_lm_range(std::integral_constant<int, 4>{});
+            else                 launch_lm_range(std::integral_constant<int, 8>{});
+            k_tp2_lm_local_stage2<<<lm_B, 256, 0, stream>>>(d_lm_part_v, d_lm_part_i, d_tp2_lm_local, lm_parts);
+            do_xfer(d_tp2_lm_local, 1, 8 * lm_B, 8 * lm_B, 0, 8 * lm_B, 0, nullptr);
+            k_tp2_lm_merge<<<lm_B, 32, 0, stream>>>(
+                d_tp2_lm_local, d_tp2_inbox, d_tp2_cur_seq, d_out_ids, lm_B);
+        } else {
+            // Keep a matching exchange step on both ranks even when LM is skipped.
+            do_xfer(nullptr, 0, 0, 0, 0, 0, 0, nullptr);
+        }
     }
 
     // ========================================================================
@@ -2826,6 +4100,11 @@ struct Qwen4IQEngine {
     // in order; only the routed-MoE GU/DN run once over the merged lists.
     void forward_target_body(int B, bool is_verify, bool use_sparse, const int* pos_ptr, int pos_imm, bool run_lm_head, bool use_tree_spec = false,
                              bool merged = false, const int* slice_rows_h = nullptr, int n_slices = 0) {
+        if (tp2_mode) {
+            tp2_forward_body(B, is_verify, use_sparse, pos_ptr, pos_imm, run_lm_head,
+                             use_tree_spec, merged, slice_rows_h, n_slices);
+            return;
+        }
         if (is_sm75 && !merged && (B < 1 || B > (is_verify ? 8 : pf_chunk) || B > 64 ||
                                    (use_tree_spec && (!is_verify || B > 8 || sm75_leaf_mode < 1)))) {
             fprintf(stderr, "ERROR: sm_75 supports linear verify up to 8 rows and prefill within the configured chunk.\n");
@@ -2836,6 +4115,11 @@ struct Qwen4IQEngine {
             fprintf(stderr, "ERROR: merged-slice forward is sm_75 prefill-only (window <= 1024 rows).\n");
             std::exit(1);
         }
+        if (pp2_stage_mode && merged) {
+            fprintf(stderr, "ERROR: --pp2 prototype does not support merged-slice forward.\n");
+            std::exit(1);
+        }
+        if (pp2_stage_mode && pp2_stage == 0) run_lm_head = false; // stage0 never owns output HC/LM head
         // Exact verify path (is_verify || B <= 64) guarantees 100% 0-DIFF across T=1, 8, 16, 32, 64, 128!
         // Prefill path (!is_verify && B > 64) uses 114-TFLOPS FP16-TC cuBLAS + Chunk-64 WY + 64-tok INT8-TC MoE!
         // Merged slices are each <=64 rows on the exact path.
@@ -2905,10 +4189,18 @@ struct Qwen4IQEngine {
 
         {
             if (!merged) {
-                // 1. Embed + widen to 4 streams [B, 8192]
-                k_embed_widen_iq<<<dim3(B, 8), 256, 0, stream>>>(d_tok_ids, d_embed, d_hyper);
-                // Initial grouped RMSNorm for Layer 0 attn HC
-                k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(d_hyper, layers[0].ahc_norm, d_normed, need_dense_q8 ? d_q8_8192 : nullptr);
+                if (pp2_stage_mode && pp2_stage == 1) {
+                    // Stage1 receives BF16 d_hyper from stage0; reproduce the
+                    // post-combine grouped RMSNorm/Q8_1 locally on GPU1.
+                    k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(
+                        d_hyper, layers[pp2_layer_begin].ahc_norm, d_normed,
+                        need_dense_q8 ? d_q8_8192 : nullptr);
+                } else {
+                    // 1. Embed + widen to 4 streams [B, 8192]
+                    k_embed_widen_iq<<<dim3(B, 8), 256, 0, stream>>>(d_tok_ids, d_embed, d_hyper);
+                    // Initial grouped RMSNorm for Layer 0 attn HC
+                    k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(d_hyper, layers[0].ahc_norm, d_normed, need_dense_q8 ? d_q8_8192 : nullptr);
+                }
             } else {
                 // Embed + Layer-0 norm per slice straight into the arena ranges.
                 for (int s = 0; s < n_slices; ++s) {
@@ -2963,7 +4255,9 @@ struct Qwen4IQEngine {
             }
         };
 
-        for (int l = 0; l < NUM_LAYERS; ++l) {
+        const int l_begin = pp2_stage_mode ? pp2_layer_begin : 0;
+        const int l_end   = pp2_stage_mode ? pp2_layer_end : NUM_LAYERS;
+        for (int l = l_begin; l < l_end; ++l) {
             const auto& lw = layers[l];
 
             // Per-slice pre-MoE section (PLE..router/group) and FFN
@@ -3725,6 +5019,14 @@ struct Qwen4IQEngine {
         return ok;
     }
     void enable_expert_profiler() {
+        // The expert profiler allocates d_exp_hist, which disables the fused
+        // router kernel that is the only writer of d_router_hist; verify
+        // requests would then silently produce an all-zero histogram.
+        if (router_hist_enabled || !router_hist_out_path.empty()) {
+            fprintf(stderr, "ERROR: --dump-expert-profile cannot be combined with "
+                            "Q4SM_ROUTER_HIST/Q4SM_HIST_OUT (expert profiling disables fused routing).\n");
+            std::exit(1);
+        }
         if (!d_exp_hist) {
             CUDA_CHECK(cudaMalloc(&d_exp_hist, NUM_LAYERS * NUM_EXPERTS * sizeof(uint32_t)));
             CUDA_CHECK(cudaMemset(d_exp_hist, 0, NUM_LAYERS * NUM_EXPERTS * sizeof(uint32_t)));
@@ -3851,17 +5153,19 @@ struct Qwen4IQEngine {
                     d_df_lm_q4, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, df_vocab_limit, df_lm_q4_compact,
                     is_sm75 ? d_df_extra_tiles : nullptr, is_sm75 ? d_df_num_extra : nullptr);
             } else if (w_lm_head.is_s8tc) {
-                #define CALL_DFLM_P(GT) k_df_lmhead_topk16_stage1_packed<GT><<<DF_TOPK_BLOCKS_IQ, 256, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, df_vocab_limit, false)
+                #define CALL_DFLM_P(GT) k_df_lmhead_topk16_stage1_packed<GT><<<DF_TOPK_BLOCKS_IQ, 256, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, df_vocab_limit, false, is_sm75 ? d_df_extra_tiles : nullptr, is_sm75 ? d_df_num_extra : nullptr)
                 DISPATCH_S8TC_TYPE(w_lm_head.gtype, CALL_DFLM_P);
                 #undef CALL_DFLM_P
             } else {
+                const int* df_extra_dev = is_sm75 ? d_df_extra_tiles : nullptr;
+                const int* df_num_extra_dev = is_sm75 ? d_df_num_extra : nullptr;
                 switch (w_lm_head.gtype) {
-                    case GGML_TYPE_Q4_0:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q4_0>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
-                    case GGML_TYPE_Q6_K:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q6_K>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
-                    case GGML_TYPE_Q8_0:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q8_0>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
-                    case GGML_TYPE_Q4_K:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q4_K>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
-                    case GGML_TYPE_Q5_K:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q5_K>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
-                    case GGML_TYPE_IQ4_XS: k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_IQ4_XS><<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit); break;
+                    case GGML_TYPE_Q4_0:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q4_0>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit, df_extra_dev, df_num_extra_dev); break;
+                    case GGML_TYPE_Q6_K:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q6_K>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit, df_extra_dev, df_num_extra_dev); break;
+                    case GGML_TYPE_Q8_0:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q8_0>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit, df_extra_dev, df_num_extra_dev); break;
+                    case GGML_TYPE_Q4_K:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q4_K>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit, df_extra_dev, df_num_extra_dev); break;
+                    case GGML_TYPE_Q5_K:   k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_Q5_K>  <<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit, df_extra_dev, df_num_extra_dev); break;
+                    case GGML_TYPE_IQ4_XS: k_df_lmhead_topk16_stage1_ggml<GGML_TYPE_IQ4_XS><<<DF_TOPK_BLOCKS_IQ, 128, 0, stream>>>(w_lm_head.ptr, d_df_q8_2048 + 64, d_df_part_v, d_df_part_i, w_lm_head.row_bytes, df_vocab_limit, df_extra_dev, df_num_extra_dev); break;
                     default: fprintf(stderr, "Unsupported lm_head gtype %u\n", w_lm_head.gtype); std::exit(1);
                 }
             }
@@ -3901,6 +5205,7 @@ struct Qwen4IQEngine {
     void capture_graphs() {
         auto clr = [](cudaGraphExec_t& g) { if (g) { cudaGraphExecDestroy(g); g = nullptr; } };
         clr(graph_t1_dense);         clr(graph_t1_sparse);
+        clr(graph_t1v_dense);        clr(graph_t1v_sparse);
         clr(graph_t2_dense);         clr(graph_t2_sparse);
         clr(graph_t3_dense);         clr(graph_t3_sparse);
         clr(graph_t4_dense);         clr(graph_t4_sparse);
@@ -3930,18 +5235,69 @@ struct Qwen4IQEngine {
         };
         int64_t dummy[128];
         for (int i = 0; i < 128; ++i) dummy[i] = 1;
-        {
+        if (!tp2_capture_no_warmup) {
             PoolGuard _pg(cpu_pool, hybrid_offload);
+            if (pp2_stage_mode && pp2_stage == 1) {
+                const size_t hyper_bytes =
+                    (size_t)std::max(pf_chunk, max_verify_T) * HC_DIM * sizeof(__nv_bfloat16);
+                CUDA_CHECK(cudaMemsetAsync(d_hyper, 0, hyper_bytes, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, dummy, (size_t)max_verify_T * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
             forward_target_body(1, false, false, d_pos, 0, true);
             CUDA_CHECK(cudaStreamSynchronize(stream));
+            reset_state();
         }
-        reset_state();
 
+        if (tp2_mode) {
+            graph_t1_dense  = cap([&]() { forward_target_body(1, false, false, d_pos, 0, true); });
+            graph_t1_sparse = cap([&]() { forward_target_body(1, false, true,  d_pos, 0, true); });
+            const bool verify_graphs = has_dflash || tp2_verify_only;
+            if (verify_graphs && !sm75_eager_verify) {
+                graph_t1v_dense  = cap([&]() { forward_target_body(1, true, false, d_pos, 0, true); });
+                graph_t1v_sparse = cap([&]() { forward_target_body(1, true, true,  d_pos, 0, true); });
+                graph_t2_dense  = cap([&]() { forward_target_body(2, true, false, d_pos, 0, true); });
+                graph_t2_sparse = cap([&]() { forward_target_body(2, true, true,  d_pos, 0, true); });
+                graph_t4_dense  = cap([&]() { forward_target_body(4, true, false, d_pos, 0, true); });
+                graph_t4_sparse = cap([&]() { forward_target_body(4, true, true,  d_pos, 0, true); });
+                graph_t6_dense  = cap([&]() { forward_target_body(6, true, false, d_pos, 0, true); });
+                graph_t6_sparse = cap([&]() { forward_target_body(6, true, true,  d_pos, 0, true); });
+                graph_t8_dense  = cap([&]() { forward_target_body(8, true, false, d_pos, 0, true); });
+                graph_t8_sparse = cap([&]() { forward_target_body(8, true, true,  d_pos, 0, true); });
+                graph_t4_tree_dense = cap([&]() { forward_target_body(4, true, false, d_pos, 0, true, true); });
+                graph_t6_tree_dense = cap([&]() { forward_target_body(6, true, false, d_pos, 0, true, true); });
+                graph_t8_tree_dense = cap([&]() { forward_target_body(8, true, false, d_pos, 0, true, true); });
+                for (int n = 1; n <= 8; ++n) {
+                    graph_commit[n - 1] = cap([&, n]() { tp2_commit_verify_state_body(n, d_pos, 0, false); });
+                    graph_commit_tree[n - 1] = cap([&, n]() { tp2_commit_verify_state_body(n, d_pos, 0, true); });
+                }
+            }
+            if (has_dflash) {
+                bool save_leaf = sm75_leaf_sel_now;
+                bool cap_leaf = (sm75_verify_T <= 0 && !sm75_teach_mode && sm75_leaf_mode >= 1);
+                sm75_leaf_sel_now = cap_leaf;
+                graph_df_draft = cap([&]() { dflash2_draft_body(d_df_ctx_len, 0); });
+                sm75_leaf_sel_now = save_leaf;
+                graph_df_draft_leaf_ok = cap_leaf;
+                // EXP-013 P2: no TP2 graph_df_verify_* mega graphs. TP2Runner
+                // always runs draft and verify as separate paired phases; a
+                // draft+verify mega graph captured on rank1 alone could never
+                // launch (its exchanges need rank0) and only wasted GPU1 VRAM.
+            }
+            graphs_captured = true;
+            if (debug_log) {
+                printf("[TP2] graphs captured: T1 ns dense/sparse%s%s\n",
+                       (verify_graphs && !sm75_eager_verify) ? ", T1v/linear2/4/6/8 dense+sparse, tree4/6/8 dense, commit[1..8]"
+                       : (verify_graphs ? ", verify/commit eager (no verify graphs)" : ""),
+                       has_dflash ? ", draft" : "");
+            }
+            return;
+        }
         graph_t1_dense  = cap([&]() { forward_target_body(1, false, false, d_pos, 0, true); });
         graph_t1_sparse = cap([&]() { forward_target_body(1, false, true,  d_pos, 0, true); });
         if (is_sm75) {
-            if (has_dflash && !sm75_eager_verify) {
+            const bool verify_graphs = has_dflash || pp2_verify_only;
+            if (verify_graphs && !sm75_eager_verify) {
                 graph_t2_dense  = cap([&]() { forward_target_body(2, true, false, d_pos, 0, true); });
                 graph_t2_sparse = cap([&]() { forward_target_body(2, true, true,  d_pos, 0, true); });
                 graph_t4_dense  = cap([&]() { forward_target_body(4, true, false, d_pos, 0, true); });
@@ -3950,20 +5306,24 @@ struct Qwen4IQEngine {
                 graph_t6_sparse = cap([&]() { forward_target_body(6, true, true,  d_pos, 0, true); });
                 graph_t8_dense = cap([&]() { forward_target_body(8, true, false, d_pos, 0, true); });
                 graph_t8_sparse = cap([&]() { forward_target_body(8, true, true, d_pos, 0, true); });
-                for (int n = 1; n <= 8; ++n)
-                    graph_commit[n - 1] = cap([&]() { commit_verify_state_body(n, d_pos, 0); });
+                if (!pp2_stage_mode) {
+                    for (int n = 1; n <= 8; ++n)
+                        graph_commit[n - 1] = cap([&]() { commit_verify_state_body(n, d_pos, 0); });
+                }
                 if (sm75_leaf_mode >= 1) {
                     graph_t4_tree_dense = cap([&]() { forward_target_body(4, true, false, d_pos, 0, true, true); });
                     graph_t6_tree_dense = cap([&]() { forward_target_body(6, true, false, d_pos, 0, true, true); });
                     graph_t8_tree_dense = cap([&]() { forward_target_body(8, true, false, d_pos, 0, true, true); });
-                    for (int n = 1; n <= 8; ++n)
-                        graph_commit_tree[n - 1] = cap([&, n]() { commit_verify_state_body(n, d_pos, 0, true); });
+                    if (!pp2_stage_mode) {
+                        for (int n = 1; n <= 8; ++n)
+                            graph_commit_tree[n - 1] = cap([&, n]() { commit_verify_state_body(n, d_pos, 0, true); });
+                    }
                 }
             }
             graphs_captured = true;
             if (debug_log) {
-                if (has_dflash) printf("sm_75 linear verify/commit: %s\n", sm75_eager_verify ? "eager" : "graphed");
-                if (has_dflash && sm75_leaf_mode >= 1) printf("sm_75 leaf-first tree graphs: T4/T6/T8 dense + commit_tree[1..8]\n");
+                if (verify_graphs) printf("sm_75 linear verify/commit: %s\n", sm75_eager_verify ? "eager" : "graphed");
+                if (verify_graphs && sm75_leaf_mode >= 1) printf("sm_75 leaf-first tree graphs: T4/T6/T8 dense + commit_tree[1..8]\n");
             }
             return;
         }
@@ -4150,8 +5510,11 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaStreamSynchronize(stream));
             next_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg), *rng);
         } else {
+            if (tp2_mode) CUDA_CHECK(cudaMemcpyAsync(h_tp2_err_pin, d_tp2_err, 2 * sizeof(unsigned long long),
+                                                     cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaMemcpyAsync(&next_tok, d_out_ids, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
+            tp2_check_err_host("prefill");
         }
         if (hybrid_offload && N >= 128) {
             // Promote this prompt's hottest cold experts into VRAM BEFORE Token 1 decode!
@@ -4215,8 +5578,11 @@ struct Qwen4IQEngine {
                 CUDA_CHECK(cudaStreamSynchronize(stream));
                 tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg), rng);
             } else {
+                if (tp2_mode) CUDA_CHECK(cudaMemcpyAsync(h_tp2_err_pin, d_tp2_err, 2 * sizeof(unsigned long long),
+                                                         cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaMemcpyAsync(&tok, d_out_ids, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaStreamSynchronize(stream));
+                tp2_check_err_host("decode");
             }
             ns_steps++;
             if (hybrid_offload && (ns_steps % 8 == 0)) {
@@ -4275,6 +5641,120 @@ struct Qwen4IQEngine {
                 k_gather_df_tap_inplace_iq<<<5, 256, 0, stream>>>(d_df_taps, cpath, n_acc);
             }
             dflash2_commit_ctx(n_acc, pos_ptr, base_pos_imm);
+        }
+    }
+
+    // TP2 commit: local sharded GDN/QSA/PLE states, local stride-1 KV/scales,
+    // local indexer tails/groups, and (rank1 owner only) tap gather + DFlash2
+    // context commit exactly once per verify window. No inter-rank exchange.
+    void tp2_commit_verify_state_body(int n_acc, const int* pos_ptr, int base_pos_imm, bool tree_commit = false) {
+        if (!tp2_mode) {
+            std::fprintf(stderr, "ERROR: tp2_commit_verify_state_body called without --tp2\n");
+            std::exit(1);
+        }
+        if (n_acc < 1 || n_acc > max_verify_T) {
+            std::fprintf(stderr, "ERROR: [TP2] invalid commit n_acc=%d (max_verify_T=%d)\n", n_acc, max_verify_T);
+            std::exit(1);
+        }
+        const int8_t* cpath = (tree_commit && d_commit_path != nullptr) ? d_commit_path : nullptr;
+        bool par_df = (has_dflash && n_acc <= 64 && (n_acc <= 8 || df_fc.is_s8tc));
+        if (par_df) {
+            CUDA_CHECK(cudaEventRecord(ev_fork, stream));
+            CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
+            if (cpath != nullptr && n_acc > 1) {
+                k_gather_df_tap_inplace_iq<<<5, 256, 0, stream_aux>>>(d_df_taps, cpath, n_acc);
+            }
+            dflash2_commit_ctx(n_acc, pos_ptr, base_pos_imm, stream_aux);
+            CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
+        }
+        k_tp2_gdn_recurrence_commit_all30_iq<<<dim3(16, 16, 30), 128, 0, stream>>>(
+            d_gdn_qkvz_save_ptrs, d_gdn_ba_save_ptrs, d_gdn_neg_A_ptrs, d_gdn_dt_bias_ptrs,
+            d_gdn_state_ptrs, n_acc, cpath);
+        k_tp2_gdn_conv_commit_all30_iq<<<dim3(24, 30), 256, 0, stream>>>(
+            d_gdn_conv_ptrs, d_gdn_preconv_ptrs, n_acc, cpath);
+        k_ple_dilated_conv_add_iq<<<32, 256, 0, stream>>>(
+            nullptr, nullptr, d_ple_gvn, w_ple_conv, d_ple_conv_state, n_acc, n_acc, nullptr, cpath);
+        k_ple_prev_commit_iq<<<1, 32, 0, stream>>>(d_ple_prev, d_tok_ids, n_acc, cpath);
+        if (cpath != nullptr && n_acc > 1) {
+            if (kv_mode == 0) {
+                k_tp2_qsa_kv_compact_commit_iq<0><<<NUM_QSA_LAYERS, 256, 0, stream>>>(
+                    d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs,
+                    pos_ptr, base_pos_imm, cpath, n_acc);
+            } else if (kv_mode == 1) {
+                k_tp2_qsa_kv_compact_commit_iq<1><<<NUM_QSA_LAYERS, 256, 0, stream>>>(
+                    d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs,
+                    pos_ptr, base_pos_imm, cpath, n_acc);
+            } else {
+                k_tp2_qsa_kv_compact_commit_iq<2><<<NUM_QSA_LAYERS, 256, 0, stream>>>(
+                    d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs,
+                    pos_ptr, base_pos_imm, cpath, n_acc);
+            }
+        }
+        k_qsa_idx_commit_tree_iq<<<NUM_QSA_LAYERS, 128, 0, stream>>>(
+            d_idx_tail_ptrs, d_idx_raw_save_ptrs, d_idx_k_grp_ptrs, d_idx_k_sc_ptrs, d_idx_kn_ptrs,
+            pos_ptr, base_pos_imm, n_acc, cpath);
+        if (par_df) {
+            CUDA_CHECK(cudaStreamWaitEvent(stream, ev_join, 0));
+        } else if (has_dflash) {
+            if (cpath != nullptr && n_acc > 1) {
+                k_gather_df_tap_inplace_iq<<<5, 256, 0, stream>>>(d_df_taps, cpath, n_acc);
+            }
+            dflash2_commit_ctx(n_acc, pos_ptr, base_pos_imm, stream);
+        }
+    }
+
+    // PP2 split commit: layers [0,20) live on GPU0, [20,40) on GPU1.
+    // PLE previous/conv and QSA/GDN commit ranges are restricted to owner
+    // rank; taps gather + DFlash2 context commit run only on GPU1.
+    void commit_verify_stage_pp2(int n_acc, const int* pos_ptr, int base_pos_imm, bool tree_commit) {
+        if (!pp2_stage_mode) {
+            std::fprintf(stderr, "ERROR: commit_verify_stage_pp2 requires --pp2\n");
+            std::exit(1);
+        }
+        const int8_t* cpath = (tree_commit && d_commit_path != nullptr) ? d_commit_path : nullptr;
+        const int gdn_beg = (pp2_stage == 0) ? 0 : 15;
+        const int qsa_beg = (pp2_stage == 0) ? 0 : 5;
+        const int gdn_cnt = 15;
+        const int qsa_cnt = 5;
+        if (pp2_stage == 0) {
+            k_ple_dilated_conv_add_iq<<<32, 256, 0, stream>>>(
+                nullptr, nullptr, d_ple_gvn, w_ple_conv, d_ple_conv_state,
+                n_acc, n_acc, nullptr, cpath);
+            k_ple_prev_commit_iq<<<1, 32, 0, stream>>>(d_ple_prev, d_tok_ids, n_acc, cpath);
+        }
+        k_gdn_recurrence_commit_all30_iq<<<dim3(32, 16, gdn_cnt), 128, 0, stream>>>(
+            d_gdn_qkvz_save_ptrs + gdn_beg, d_gdn_ba_save_ptrs + gdn_beg,
+            d_gdn_neg_A_ptrs + gdn_beg, d_gdn_dt_bias_ptrs + gdn_beg,
+            d_gdn_state_ptrs + gdn_beg, n_acc, cpath);
+        k_gdn_conv_commit_all30_any_iq<<<dim3(32, gdn_cnt), 256, 0, stream>>>(
+            d_gdn_conv_ptrs + gdn_beg, d_gdn_preconv_ptrs + gdn_beg, n_acc, cpath);
+        if (cpath != nullptr && n_acc > 1) {
+            if (kv_mode == 0) {
+                k_qsa_kv_compact_commit_iq<0><<<dim3(qsa_cnt, 2), 256, 0, stream>>>(
+                    d_k_cache_ptrs + qsa_beg, d_v_cache_ptrs + qsa_beg,
+                    d_k_scales_ptrs + qsa_beg, d_v_scales_ptrs + qsa_beg,
+                    pos_ptr, base_pos_imm, cpath, n_acc);
+            } else if (kv_mode == 1) {
+                k_qsa_kv_compact_commit_iq<1><<<dim3(qsa_cnt, 2), 256, 0, stream>>>(
+                    d_k_cache_ptrs + qsa_beg, d_v_cache_ptrs + qsa_beg,
+                    d_k_scales_ptrs + qsa_beg, d_v_scales_ptrs + qsa_beg,
+                    pos_ptr, base_pos_imm, cpath, n_acc);
+            } else {
+                k_qsa_kv_compact_commit_iq<2><<<dim3(qsa_cnt, 2), 256, 0, stream>>>(
+                    d_k_cache_ptrs + qsa_beg, d_v_cache_ptrs + qsa_beg,
+                    d_k_scales_ptrs + qsa_beg, d_v_scales_ptrs + qsa_beg,
+                    pos_ptr, base_pos_imm, cpath, n_acc);
+            }
+        }
+        k_qsa_idx_commit_tree_iq<<<qsa_cnt, 128, 0, stream>>>(
+            d_idx_tail_ptrs + qsa_beg, d_idx_raw_save_ptrs + qsa_beg,
+            d_idx_k_grp_ptrs + qsa_beg, d_idx_k_sc_ptrs + qsa_beg,
+            d_idx_kn_ptrs + qsa_beg, pos_ptr, base_pos_imm, n_acc, cpath);
+        if (pp2_stage == 1 && has_dflash) {
+            if (cpath != nullptr && n_acc > 1) {
+                k_gather_df_tap_inplace_iq<<<5, 256, 0, stream>>>(d_df_taps, cpath, n_acc);
+            }
+            dflash2_commit_ctx(n_acc, pos_ptr, base_pos_imm, stream);
         }
     }
 
@@ -4994,6 +6474,2285 @@ void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts
 }
 
 // ============================================================================
+// PP2 prototype driver: sequential 20+20 schedule over two Qwen4IQEngine ranks.
+// Stage0 (GPU0) owns layers [0,20), PLE and embedding and never runs LM head.
+// Stage1 (GPU1) owns layers [20,40), repeats input norm, runs output HC/LM head.
+// The only inter-stage state is BF16 d_hyper (B*16384 bytes). With direct NVLink
+// P2P enabled (Q4SM_PP2_P2P=1 default when cudaDeviceCanAccessPeer and
+// cudaDeviceEnablePeerAccess succeed) it is copied with cudaMemcpyPeerAsync on
+// the stage1 stream with cross-device events; split DFlash2 verify/commit also
+// peer-copy their stage0->stage1 control buffers. Otherwise (Q4SM_PP2_P2P=0 or
+// peer access unavailable) it falls back to the host-staging path: D2H stream
+// sync into one cudaHostAllocPortable buffer followed by H2D; the H2D event is
+// synchronized before the pinned buffer is reused.
+// ============================================================================
+struct PP2Runner {
+    Qwen4IQEngine* stages[2] = {nullptr, nullptr};
+    void* h_hyper = nullptr;
+    size_t h_hyper_bytes = 0;
+    int64_t* h_tokens_pin = nullptr;
+    TreeSpecIQ* h_tree_pin = nullptr;
+    cudaEvent_t ev_h2d = nullptr;
+    bool h2d_pending = false;
+    int pf_chunk = 0;
+    int transfer_max_rows = 0; // max(pf_chunk, stage max_verify_T): verify transfers may exceed the prefill chunk
+    int max_seq = 0;
+    bool overlap = false;
+    bool dflash_mode = false;
+    // Direct NVLink P2P transport (auto fallback to host staging).
+    bool p2p_enabled = false;
+    cudaEvent_t ev_p2p_src = nullptr; // stage0 source ready (recorded on device 0)
+    cudaEvent_t ev_p2p_dst = nullptr; // stage1 destination consumed (recorded on device 1)
+    cudaEvent_t ev_ctl_src = nullptr; // stage0 control buffer ready (recorded on device 0)
+    uint64_t spec_steps = 0;
+    uint64_t spec_acc = 0;
+    // EXP-011 diagnostic window timing (OFF by default; env Q4SM_SM75_WINDOW_TIMING=1)
+    bool window_timing = false;
+    uint64_t wt_req = 0;
+    cudaEvent_t wt_ev0a = nullptr, wt_ev0b = nullptr;
+    cudaEvent_t wt_ev1a = nullptr, wt_ev1b = nullptr;
+    // EXP-009 prefill overlap diagnostic timeline (OFF by default; env Q4SM_PP2_OVERLAP_TRACE=1)
+    bool overlap_trace = false;
+    static constexpr int OT_CAP = 256;
+    std::vector<cudaEvent_t> ot_ev0a, ot_ev0b, ot_ev1a, ot_ev1b;
+    struct WtRec {
+        uint64_t req = 0, step = 0;
+        int pos = 0, T_prop = 0, T_choice = 0, T_exec = 0, T_use = 0, rem_new = 0;
+        int tree = 0, stop = 0, clip = 0, n_acc = 0, emitted = 0;
+        int cur_pos_after = 0, sparse = 0;
+        int64_t draft[8] = {0,0,0,0,0,0,0,0};
+        double anchor_t_ms = 0.0, win_ms = 0.0, pre_ms = 0.0, draft_ms = 0.0;
+        double prep_ms = 0.0, v0_host_ms = 0.0, wait_h2d_ms = 0.0;
+        double v0_d2h_sync_ms = 0.0, h2d_host_ms = 0.0, v1_wait_ms = 0.0;
+        double select_ms = 0.0, commit0_host_ms = 0.0, commit1_host_ms = 0.0;
+        double c0_to_c1_host_ms = 0.0, commit0_gpu_ms = 0.0, commit1_gpu_ms = 0.0;
+    };
+    WtRec pending_wt;
+    bool pending_wt_valid = false;
+
+    PP2Runner(Qwen4IQEngine* s0, Qwen4IQEngine* s1, bool overlap_ = false, bool dflash_mode_ = false)
+        : overlap(overlap_), dflash_mode(dflash_mode_) {
+        stages[0] = s0;
+        stages[1] = s1;
+    }
+    ~PP2Runner() {
+        if (ev_h2d) {
+            if (stages[1]) (void)cudaSetDevice(stages[1]->cuda_device);
+            (void)cudaEventDestroy(ev_h2d);
+        }
+        if (wt_ev0a || wt_ev0b) {
+            if (stages[0]) (void)cudaSetDevice(stages[0]->cuda_device);
+            if (wt_ev0a) (void)cudaEventDestroy(wt_ev0a);
+            if (wt_ev0b) (void)cudaEventDestroy(wt_ev0b);
+        }
+        if (wt_ev1a || wt_ev1b) {
+            if (stages[1]) (void)cudaSetDevice(stages[1]->cuda_device);
+            if (wt_ev1a) (void)cudaEventDestroy(wt_ev1a);
+            if (wt_ev1b) (void)cudaEventDestroy(wt_ev1b);
+        }
+        if (!ot_ev0a.empty()) {
+            if (stages[0]) (void)cudaSetDevice(stages[0]->cuda_device);
+            for (size_t i = 0; i < ot_ev0a.size(); ++i) {
+                if (ot_ev0a[i]) (void)cudaEventDestroy(ot_ev0a[i]);
+                if (ot_ev0b[i]) (void)cudaEventDestroy(ot_ev0b[i]);
+            }
+        }
+        if (!ot_ev1a.empty()) {
+            if (stages[1]) (void)cudaSetDevice(stages[1]->cuda_device);
+            for (size_t i = 0; i < ot_ev1a.size(); ++i) {
+                if (ot_ev1a[i]) (void)cudaEventDestroy(ot_ev1a[i]);
+                if (ot_ev1b[i]) (void)cudaEventDestroy(ot_ev1b[i]);
+            }
+        }
+        if (ev_p2p_src || ev_ctl_src) {
+            if (stages[0]) (void)cudaSetDevice(stages[0]->cuda_device);
+            if (ev_p2p_src) (void)cudaEventDestroy(ev_p2p_src);
+            if (ev_ctl_src) (void)cudaEventDestroy(ev_ctl_src);
+        }
+        if (ev_p2p_dst) {
+            if (stages[1]) (void)cudaSetDevice(stages[1]->cuda_device);
+            (void)cudaEventDestroy(ev_p2p_dst);
+        }
+        if (h_hyper) (void)cudaFreeHost(h_hyper);
+        if (h_tokens_pin) (void)cudaFreeHost(h_tokens_pin);
+        if (h_tree_pin) (void)cudaFreeHost(h_tree_pin);
+    }
+
+    void init() {
+        Qwen4IQEngine* s0 = stages[0];
+        Qwen4IQEngine* s1 = stages[1];
+        if (s0 == nullptr || s1 == nullptr || !s0->pp2_stage_mode || !s1->pp2_stage_mode ||
+            s0->pp2_stage != 0 || s1->pp2_stage != 1 ||
+            s0->pp2_layer_begin != 0 || s0->pp2_layer_end != Qwen4IQEngine::PP2_SPLIT_LAYER ||
+            s1->pp2_layer_begin != Qwen4IQEngine::PP2_SPLIT_LAYER || s1->pp2_layer_end != NUM_LAYERS) {
+            std::fprintf(stderr, "ERROR: [PP2] invalid stage engines/ranges\n");
+            std::exit(1);
+        }
+        if (s0->cuda_device != 0 || s1->cuda_device != 1) {
+            std::fprintf(stderr, "ERROR: [PP2] expected stage0 on device 0 and stage1 on device 1\n");
+            std::exit(1);
+        }
+        if (s0->max_seq != s1->max_seq || s0->pf_chunk != s1->pf_chunk ||
+            s0->kv_mode != 1 || s1->kv_mode != 1 || s0->enable_sampling || s1->enable_sampling ||
+            s0->merge_slices != 0 || s1->merge_slices != 0) {
+            std::fprintf(stderr, "ERROR: [PP2] mismatched/unsupported stage configuration\n");
+            std::exit(1);
+        }
+        pf_chunk = s0->pf_chunk;
+        max_seq = s0->max_seq;
+        if (pf_chunk < 1 || pf_chunk > 64 || max_seq != 65536) {
+            std::fprintf(stderr, "ERROR: [PP2] expected pf_chunk<=64 and max_seq=65536 (got %d/%d)\n",
+                         pf_chunk, max_seq);
+            std::exit(1);
+        }
+        if (!s0->graphs_captured || !s1->graphs_captured ||
+            s0->graph_t1_dense == nullptr || s0->graph_t1_sparse == nullptr ||
+            s1->graph_t1_dense == nullptr || s1->graph_t1_sparse == nullptr) {
+            std::fprintf(stderr, "ERROR: [PP2] stage T1 dense/sparse graphs are not captured\n");
+            std::exit(1);
+        }
+        if (dflash_mode) {
+            if (!s1->has_dflash || !s0->pp2_verify_only || s0->has_dflash || s1->pp2_verify_only) {
+                std::fprintf(stderr, "ERROR: [PP2] dflash mode requires drafter on stage1 only "
+                                     "and verify-only stage0 (s0.has_df=%d s0.verify=%d s1.has_df=%d s1.verify=%d)\n",
+                             (int)s0->has_dflash, (int)s0->pp2_verify_only,
+                             (int)s1->has_dflash, (int)s1->pp2_verify_only);
+                std::exit(1);
+            }
+            if (!s0->d_tree_spec || !s0->d_commit_path || !s1->d_tree_spec || !s1->d_commit_path) {
+                std::fprintf(stderr, "ERROR: [PP2] dflash mode missing tree/commit buffers\n");
+                std::exit(1);
+            }
+            if (!s0->d_embed || !s1->d_embed) {
+                std::fprintf(stderr, "ERROR: [PP2] dflash mode requires local embedding mapping on both stages "
+                                     "(s0.embed=%p s1.embed=%p)\n",
+                             (const void*)s0->d_embed, (const void*)s1->d_embed);
+                std::exit(1);
+            }
+            if (s1->sm75_teach_mode || s0->sm75_teach_mode) {
+                std::fprintf(stderr, "ERROR: [PP2] dflash mode does not support Q4SM_SM75_TEACH\n");
+                std::exit(1);
+            }
+            if (s0->use_tree || s1->use_tree || s0->df_conf_thresh > 0.0f || s1->df_conf_thresh > 0.0f) {
+                std::fprintf(stderr, "ERROR: [PP2] dflash mode supports linear/leaf sm75 verify only "
+                                     "(use_tree=%d/%d df_conf=%.3f/%.3f)\n",
+                             (int)s0->use_tree, (int)s1->use_tree,
+                             s0->df_conf_thresh, s1->df_conf_thresh);
+                std::exit(1);
+            }
+            if (s0->sm75_verify_T != s1->sm75_verify_T ||
+                s0->sm75_conf_T_mode != s1->sm75_conf_T_mode ||
+                s0->sm75_leaf_mode != s1->sm75_leaf_mode ||
+                s0->sm75_eager_verify != s1->sm75_eager_verify ||
+                s0->sm75_no_extra_mode != s1->sm75_no_extra_mode ||
+                s0->df_vocab_limit != s1->df_vocab_limit) {
+                std::fprintf(stderr, "ERROR: [PP2] stage0/stage1 verify policy mismatch "
+                                     "(T=%d/%d confT=%d/%d leaf=%d/%d eager=%d/%d noextra=%d/%d dfvocab=%d/%d)\n",
+                             s0->sm75_verify_T, s1->sm75_verify_T,
+                             (int)s0->sm75_conf_T_mode, (int)s1->sm75_conf_T_mode,
+                             s0->sm75_leaf_mode, s1->sm75_leaf_mode,
+                             (int)s0->sm75_eager_verify, (int)s1->sm75_eager_verify,
+                             (int)s0->sm75_no_extra_mode, (int)s1->sm75_no_extra_mode,
+                             s0->df_vocab_limit, s1->df_vocab_limit);
+                std::exit(1);
+            }
+            if (!s0->sm75_eager_verify) {
+                if (s0->graph_t2_dense == nullptr || s1->graph_t2_dense == nullptr ||
+                    s0->graph_t4_dense == nullptr || s1->graph_t4_dense == nullptr ||
+                    s0->graph_t6_dense == nullptr || s1->graph_t6_dense == nullptr ||
+                    s0->graph_t8_dense == nullptr || s1->graph_t8_dense == nullptr ||
+                    s0->graph_t4_sparse == nullptr || s1->graph_t4_sparse == nullptr ||
+                    s0->graph_t8_sparse == nullptr || s1->graph_t8_sparse == nullptr) {
+                    std::fprintf(stderr, "ERROR: [PP2] dflash mode linear verify graphs are not captured\n");
+                    std::exit(1);
+                }
+                if (s0->sm75_leaf_mode >= 1 &&
+                    (s0->graph_t4_tree_dense == nullptr || s1->graph_t4_tree_dense == nullptr ||
+                     s0->graph_t6_tree_dense == nullptr || s1->graph_t6_tree_dense == nullptr ||
+                     s0->graph_t8_tree_dense == nullptr || s1->graph_t8_tree_dense == nullptr)) {
+                    std::fprintf(stderr, "ERROR: [PP2] dflash mode leaf tree verify graphs are not captured\n");
+                    std::exit(1);
+                }
+            }
+            std::printf("[PP2] dflash split: stage0 verify_only=1 has_drafter=0 local_embed=1; "
+                        "stage1 verify_only=0 has_drafter=1 local_embed=1 df_lm_q4=%d "
+                        "verify_T=%d leaf_mode=%d conf_T=%d eager=%d graphs=%d\n",
+                        (int)(s1->d_df_lm_q4 != nullptr), s1->sm75_verify_T, s1->sm75_leaf_mode,
+                        (int)s1->sm75_conf_T_mode, (int)s1->sm75_eager_verify, (int)!s1->sm75_eager_verify);
+        } else if (s0->pp2_verify_only || s1->pp2_verify_only || s0->has_dflash || s1->has_dflash) {
+            std::fprintf(stderr, "ERROR: [PP2] inconsistent nospec engines "
+                                 "(s0.verify=%d s0.has_df=%d s1.verify=%d s1.has_df=%d)\n",
+                         (int)s0->pp2_verify_only, (int)s0->has_dflash,
+                         (int)s1->pp2_verify_only, (int)s1->has_dflash);
+            std::exit(1);
+        }
+        transfer_max_rows = std::max(pf_chunk,
+            std::max(stages[0]->max_verify_T, stages[1]->max_verify_T));
+        h_hyper_bytes = (size_t)transfer_max_rows * HC_DIM * sizeof(__nv_bfloat16); // B x 16384 bytes max
+        select_stage(0);
+        CUDA_CHECK(cudaHostAlloc(&h_hyper, h_hyper_bytes, cudaHostAllocPortable));
+        CUDA_CHECK(cudaHostAlloc(&h_tokens_pin, 8 * sizeof(int64_t), cudaHostAllocPortable));
+        if (dflash_mode)
+            CUDA_CHECK(cudaHostAlloc(&h_tree_pin, sizeof(TreeSpecIQ), cudaHostAllocPortable));
+        select_stage(1);
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_h2d, cudaEventDisableTiming));
+        // Direct NVLink P2P transport: Q4SM_PP2_P2P=1|0 (default 1).
+        // If peer access is unavailable or cannot be enabled, automatically
+        // fall back to the portable pinned host-staging path.
+        bool p2p_req = true;
+        if (const char* pv = std::getenv("Q4SM_PP2_P2P")) {
+            std::string s(pv);
+            for (char& ch : s) ch = (char)std::tolower((unsigned char)ch);
+            if (s.empty()) p2p_req = true;
+            else if (s == "0" || s == "false" || s == "no" || s == "off") p2p_req = false;
+            else if (s == "1" || s == "true" || s == "yes" || s == "on") p2p_req = true;
+            else {
+                std::fprintf(stderr, "ERROR: Q4SM_PP2_P2P must be a boolean: 0/1, "
+                                     "true/false, yes/no, or on/off (got '%s').\n", pv);
+                std::exit(1);
+            }
+        }
+        int can01 = 0, can10 = 0;
+        if (p2p_req) {
+            select_stage(0);
+            cudaError_t e = cudaDeviceCanAccessPeer(&can01, 0, 1);
+            if (e != cudaSuccess) { (void)cudaGetLastError(); can01 = 0; }
+            select_stage(1);
+            e = cudaDeviceCanAccessPeer(&can10, 1, 0);
+            if (e != cudaSuccess) { (void)cudaGetLastError(); can10 = 0; }
+        }
+        bool p2p_ok = p2p_req && can01 && can10;
+        if (p2p_ok) {
+            select_stage(0);
+            cudaError_t e0 = cudaDeviceEnablePeerAccess(1, 0);
+            if (e0 == cudaErrorPeerAccessAlreadyEnabled) { (void)cudaGetLastError(); e0 = cudaSuccess; }
+            select_stage(1);
+            cudaError_t e1 = cudaDeviceEnablePeerAccess(0, 0);
+            if (e1 == cudaErrorPeerAccessAlreadyEnabled) { (void)cudaGetLastError(); e1 = cudaSuccess; }
+            if (e0 != cudaSuccess || e1 != cudaSuccess) {
+                std::printf("[PP2] peer access enable failed (dev0->1: %s; dev1->0: %s); "
+                            "falling back to host-staging\n",
+                            cudaGetErrorString(e0), cudaGetErrorString(e1));
+                if (e0 != cudaSuccess) (void)cudaGetLastError();
+                if (e1 != cudaSuccess) (void)cudaGetLastError();
+                p2p_ok = false;
+            }
+        }
+        p2p_enabled = p2p_ok;
+        if (p2p_enabled) {
+            select_stage(0);
+            CUDA_CHECK(cudaEventCreateWithFlags(&ev_p2p_src, cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&ev_ctl_src, cudaEventDisableTiming));
+            select_stage(1);
+            CUDA_CHECK(cudaEventCreateWithFlags(&ev_p2p_dst, cudaEventDisableTiming));
+            std::printf("[PP2] transport: direct P2P NVLink (cudaMemcpyPeerAsync; "
+                        "Q4SM_PP2_P2P=1; can01=%d can10=%d)\n", can01, can10);
+        } else {
+            const char* why = !p2p_req ? "Q4SM_PP2_P2P=0" : "peer access unavailable";
+            std::printf("[PP2] transport: host-staging fallback (%s; can01=%d can10=%d)\n",
+                        why, can01, can10);
+        }
+        const char* wt_env = std::getenv("Q4SM_SM75_WINDOW_TIMING");
+        window_timing = wt_env && wt_env[0] && std::strcmp(wt_env, "0") != 0;
+        if (window_timing) {
+            select_stage(0);
+            CUDA_CHECK(cudaEventCreate(&wt_ev0a));
+            CUDA_CHECK(cudaEventCreate(&wt_ev0b));
+            select_stage(1);
+            CUDA_CHECK(cudaEventCreate(&wt_ev1a));
+            CUDA_CHECK(cudaEventCreate(&wt_ev1b));
+            std::printf("[PP2] window timing ON (diagnostic Q4SM_SM75_WINDOW_TIMING; "
+                        "does not alter stream ordering; JSON lines prefixed WT )\n");
+        }
+        const char* ot_env = std::getenv("Q4SM_PP2_OVERLAP_TRACE");
+        overlap_trace = ot_env && ot_env[0] && std::strcmp(ot_env, "0") != 0;
+        if (overlap_trace) {
+            ot_ev0a.assign(OT_CAP, nullptr); ot_ev0b.assign(OT_CAP, nullptr);
+            ot_ev1a.assign(OT_CAP, nullptr); ot_ev1b.assign(OT_CAP, nullptr);
+            select_stage(0);
+            for (int i = 0; i < OT_CAP; ++i) {
+                CUDA_CHECK(cudaEventCreate(&ot_ev0a[i]));
+                CUDA_CHECK(cudaEventCreate(&ot_ev0b[i]));
+            }
+            select_stage(1);
+            for (int i = 0; i < OT_CAP; ++i) {
+                CUDA_CHECK(cudaEventCreate(&ot_ev1a[i]));
+                CUDA_CHECK(cudaEventCreate(&ot_ev1b[i]));
+            }
+            std::printf("[PP2] overlap trace ON (diagnostic Q4SM_PP2_OVERLAP_TRACE; "
+                        "per-device event elapsed + shared CPU monotonic timeline; JSON OT/OS lines)\n");
+        }
+        std::printf("[PP2] runner ready: portable pinned bridge %zu bytes (B<=%d, 16384 B/row), "
+                    "20+20 stages overlap=%d dflash=%d p2p=%d\n",
+                    h_hyper_bytes, pf_chunk, (int)overlap, (int)dflash_mode, (int)p2p_enabled);
+        std::fflush(stdout);
+    }
+
+    void select_stage(int idx) const {
+        CUDA_CHECK(cudaSetDevice(stages[idx]->cuda_device));
+    }
+
+    void wait_h2d_done() {
+        if (!h2d_pending) return;
+        select_stage(1);
+        CUDA_CHECK(cudaEventSynchronize(ev_h2d));
+        h2d_pending = false;
+    }
+
+    void reset_both() {
+        select_stage(0);
+        stages[0]->reset_state();
+        select_stage(1);
+        stages[1]->reset_state();
+    }
+
+    // D2H sync on stage0 stream -> H2D on stage1 stream. The recorded event
+    // proves stage1 finished reading the pinned buffer before the next reuse.
+    // Optional wt[4]: before wait_h2d, after wait_h2d, after s0 D2H sync,
+    // after H2D enqueue (EXP-011 diagnostic only).
+    void transfer_hyper(int B, double* wt = nullptr) {
+        if (B < 1 || B > transfer_max_rows) {
+            std::fprintf(stderr, "ERROR: [PP2] transfer B=%d outside 1..%d\n", B, transfer_max_rows);
+            std::exit(1);
+        }
+        const size_t bytes = (size_t)B * HC_DIM * sizeof(__nv_bfloat16);
+        if (bytes > h_hyper_bytes) {
+            std::fprintf(stderr, "ERROR: [PP2] transfer bytes=%zu exceeds pinned buffer %zu\n",
+                         bytes, h_hyper_bytes);
+            std::exit(1);
+        }
+        const double t0 = wt ? now_sec() : 0.0;
+        wait_h2d_done();
+        const double t1 = wt ? now_sec() : 0.0;
+        if (p2p_enabled) {
+            // Direct stage0->stage1 NVLink copy on the stage1 stream. The
+            // source event orders the copy after stage0 forward; the
+            // destination event makes stage0's next forward wait until the
+            // copy has consumed d_hyper (single-buffer ping-pong ordering,
+            // preserving one-fragment prefill overlap).
+            select_stage(0);
+            CUDA_CHECK(cudaEventRecord(ev_p2p_src, stages[0]->stream));
+            const double t2 = wt ? now_sec() : 0.0;
+            select_stage(1);
+            CUDA_CHECK(cudaStreamWaitEvent(stages[1]->stream, ev_p2p_src, 0));
+            CUDA_CHECK(cudaMemcpyPeerAsync(stages[1]->d_hyper, 1,
+                                           stages[0]->d_hyper, 0, bytes,
+                                           stages[1]->stream));
+            CUDA_CHECK(cudaEventRecord(ev_p2p_dst, stages[1]->stream));
+            select_stage(0);
+            CUDA_CHECK(cudaStreamWaitEvent(stages[0]->stream, ev_p2p_dst, 0));
+            if (wt) {
+                wt[0] = t0; wt[1] = t1; wt[2] = t2; wt[3] = now_sec();
+            }
+            return;
+        }
+        select_stage(0);
+        CUDA_CHECK(cudaMemcpyAsync(h_hyper, stages[0]->d_hyper, bytes,
+                                   cudaMemcpyDeviceToHost, stages[0]->stream));
+        CUDA_CHECK(cudaStreamSynchronize(stages[0]->stream));
+        const double t2 = wt ? now_sec() : 0.0;
+        select_stage(1);
+        CUDA_CHECK(cudaMemcpyAsync(stages[1]->d_hyper, h_hyper, bytes,
+                                   cudaMemcpyHostToDevice, stages[1]->stream));
+        CUDA_CHECK(cudaEventRecord(ev_h2d, stages[1]->stream));
+        h2d_pending = true;
+        if (wt) {
+            wt[0] = t0; wt[1] = t1; wt[2] = t2; wt[3] = now_sec();
+        }
+    }
+
+    int64_t prefill(const std::vector<int64_t>& ids) {
+        reset_both();
+        const int N = (int)ids.size();
+        if (N <= 0) return PLE_EOS_ID;
+        Qwen4IQEngine* s0 = stages[0];
+        Qwen4IQEngine* s1 = stages[1];
+        const int df_win_start = std::max(0, N - DF_SLIDING_WIN);
+        const bool ot_on = overlap_trace;
+        const char* ot_detail_env = ot_on ? std::getenv("Q4SM_PP2_OVERLAP_TRACE_DETAIL") : nullptr;
+        const bool ot_detail = ot_detail_env && ot_detail_env[0] && std::strcmp(ot_detail_env, "0") != 0;
+        const double ot_t0 = ot_on ? now_sec() : 0.0;
+        std::vector<int> ot_ps, ot_bs;
+        std::vector<double> ot_host; // 4 per fragment: s0_launch, transfer_done, s1_launch, s1_enqueued
+        int ot_n = 0;
+        for (int p = 0, B; p < N; p += B) {
+            B = s0->prefill_rows(p, N, pf_chunk);
+            if (B <= 0 || B != s1->prefill_rows(p, N, pf_chunk)) {
+                std::fprintf(stderr, "ERROR: [PP2] invalid prefill fragment p=%d B=%d N=%d\n", p, B, N);
+                std::exit(1);
+            }
+            const bool is_last = (p + B == N);
+            const bool sparse = (p + B > 2051);
+            const bool ot_rec = ot_on && ot_n < OT_CAP;
+            double ot_h0 = 0.0, ot_h1 = 0.0, ot_h2 = 0.0, ot_h3 = 0.0;
+            select_stage(0);
+            CUDA_CHECK(cudaMemcpyAsync(s0->d_tok_ids, ids.data() + p,
+                                       (size_t)B * sizeof(int64_t), cudaMemcpyHostToDevice, s0->stream));
+            if (ot_rec) {
+                CUDA_CHECK(cudaEventRecord(ot_ev0a[ot_n], s0->stream));
+                ot_h0 = now_sec();
+            }
+            s0->forward_target_body(B, false, sparse, nullptr, p, false);
+            if (ot_rec) CUDA_CHECK(cudaEventRecord(ot_ev0b[ot_n], s0->stream));
+            transfer_hyper(B);
+            if (ot_rec) ot_h1 = now_sec();
+            select_stage(1);
+            if (ot_rec) {
+                CUDA_CHECK(cudaEventRecord(ot_ev1a[ot_n], s1->stream));
+                ot_h2 = now_sec();
+            }
+            s1->forward_target_body(B, false, sparse, nullptr, p, is_last);
+            if (dflash_mode && s1->has_dflash && p + B > df_win_start) {
+                const int skip = std::max(0, df_win_start - p);
+                s1->dflash2_commit_ctx(B - skip, nullptr, p + skip, s1->stream, skip);
+            }
+            if (ot_rec) {
+                CUDA_CHECK(cudaEventRecord(ot_ev1b[ot_n], s1->stream));
+                ot_h3 = now_sec();
+                ot_ps.push_back(p);
+                ot_bs.push_back(B);
+                ot_host.push_back(ot_h0); ot_host.push_back(ot_h1);
+                ot_host.push_back(ot_h2); ot_host.push_back(ot_h3);
+                ot_n++;
+            }
+            if (!overlap) CUDA_CHECK(cudaStreamSynchronize(s1->stream));
+        }
+        select_stage(1);
+        CUDA_CHECK(cudaStreamSynchronize(s1->stream));
+        if (overlap) {
+            // Join each stage's auxiliary stream on its own device before
+            // sampling the final token and returning control to decode.
+            select_stage(0);
+            CUDA_CHECK(cudaStreamSynchronize(stages[0]->stream));
+            CUDA_CHECK(cudaStreamSynchronize(stages[0]->stream_aux));
+            select_stage(1);
+            CUDA_CHECK(cudaStreamSynchronize(stages[1]->stream_aux));
+        }
+        select_stage(1);
+        int64_t next_tok = 0;
+        CUDA_CHECK(cudaMemcpyAsync(&next_tok, s1->d_out_ids, sizeof(int64_t),
+                                   cudaMemcpyDeviceToHost, s1->stream));
+        CUDA_CHECK(cudaStreamSynchronize(s1->stream));
+        if (ot_on) {
+            const double wall_ms = (now_sec() - ot_t0) * 1000.0;
+            std::vector<float> ms0(ot_n, -1.0f), ms1(ot_n, -1.0f);
+            select_stage(0);
+            for (int i = 0; i < ot_n; ++i) {
+                if (cudaEventElapsedTime(&ms0[i], ot_ev0a[i], ot_ev0b[i]) != cudaSuccess) {
+                    ms0[i] = -1.0f; (void)cudaGetLastError();
+                }
+            }
+            select_stage(1);
+            for (int i = 0; i < ot_n; ++i) {
+                if (cudaEventElapsedTime(&ms1[i], ot_ev1a[i], ot_ev1b[i]) != cudaSuccess) {
+                    ms1[i] = -1.0f; (void)cudaGetLastError();
+                }
+            }
+            double sum0 = 0.0, sum1 = 0.0;
+            for (int i = 0; i < ot_n; ++i) {
+                if (ms0[i] > 0.0f) sum0 += ms0[i];
+                if (ms1[i] > 0.0f) sum1 += ms1[i];
+            }
+            if (ot_detail) {
+                for (int i = 0; i < ot_n; ++i) {
+                    std::printf("OT {\"N\":%d,\"frag\":%d,\"p\":%d,\"B\":%d,"
+                                "\"s0_ms\":%.3f,\"s1_ms\":%.3f,"
+                                "\"s0_launch_ms\":%.3f,\"transfer_done_ms\":%.3f,"
+                                "\"s1_launch_ms\":%.3f,\"s1_enqueued_ms\":%.3f}\n",
+                                N, i, ot_ps[i], ot_bs[i], (double)ms0[i], (double)ms1[i],
+                                (ot_host[4*i+0] - ot_t0) * 1000.0,
+                                (ot_host[4*i+1] - ot_t0) * 1000.0,
+                                (ot_host[4*i+2] - ot_t0) * 1000.0,
+                                (ot_host[4*i+3] - ot_t0) * 1000.0);
+                }
+            }
+            std::printf("OS {\"N\":%d,\"overlap\":%d,\"fragments\":%d,\"capped\":%d,"
+                        "\"wall_ms\":%.3f,\"s0_gpu_ms\":%.3f,\"s1_gpu_ms\":%.3f,"
+                        "\"sum_gpu_ms\":%.3f,\"overlap_lb_ms\":%.3f}\n",
+                        N, (int)overlap, ot_n, (int)(N > ot_n * pf_chunk ? 1 : 0),
+                        wall_ms, sum0, sum1, sum0 + sum1, sum0 + sum1 - wall_ms);
+            std::fflush(stdout);
+            select_stage(1);
+        }
+        select_stage(1);
+        s0->cur_pos = s1->cur_pos = N;
+        if (dflash_mode && s1->has_dflash) s1->df_ctx_len = N;
+        return next_tok;
+    }
+
+    // Launch one target verify window (T rows, dense/sparse or tree) on both
+    // stages: stage0 layers[0,20) receives tokens/pos/tree from host, transfers
+    // BF16 d_hyper rows to stage1, stage1 runs layers[20,40)+head and returns
+    // verify_ids[T] on GPU1. No cross-device pointers in either graph.
+    // Optional wt[8]: t_start, t_g0_launched, transfer times [4] t0,t_wait,
+    // t_s0_sync, t_h2d_enqueue, t_g1_launched, t_done.
+    void launch_verify(int T, bool sparse, bool use_tree, const int64_t* tokens_host,
+                       const TreeSpecIQ* tree_host, int cur_pos, int64_t* verify_ids_out,
+                       double* wt = nullptr) {
+        if (T < 1 || T > 8) {
+            std::fprintf(stderr, "ERROR: [PP2] verify T=%d outside 1..8\n", T);
+            std::exit(1);
+        }
+        Qwen4IQEngine* s0 = stages[0];
+        Qwen4IQEngine* s1 = stages[1];
+        const double t_start = wt ? now_sec() : 0.0;
+        auto pick_graph = [&](Qwen4IQEngine* s) -> cudaGraphExec_t {
+            if (s->sm75_eager_verify) return nullptr;
+            if (use_tree) {
+                if (T == 4) return s->graph_t4_tree_dense;
+                if (T == 6) return s->graph_t6_tree_dense;
+                if (T == 8) return s->graph_t8_tree_dense;
+                return nullptr;
+            }
+            if (T == 2) return sparse ? s->graph_t2_sparse : s->graph_t2_dense;
+            if (T == 4) return sparse ? s->graph_t4_sparse : s->graph_t4_dense;
+            if (T == 6) return sparse ? s->graph_t6_sparse : s->graph_t6_dense;
+            if (T == 8) return sparse ? s->graph_t8_sparse : s->graph_t8_dense;
+            return nullptr;
+        };
+        select_stage(0);
+        CUDA_CHECK(cudaMemcpyAsync(s0->d_pos, &cur_pos, sizeof(int),
+                                   cudaMemcpyHostToDevice, s0->stream));
+        CUDA_CHECK(cudaMemcpyAsync(s0->d_tok_ids, tokens_host, (size_t)T * sizeof(int64_t),
+                                   cudaMemcpyHostToDevice, s0->stream));
+        if (use_tree) {
+            CUDA_CHECK(cudaMemcpyAsync(s0->d_tree_spec, tree_host, sizeof(TreeSpecIQ),
+                                       cudaMemcpyHostToDevice, s0->stream));
+        }
+        cudaGraphExec_t g0 = pick_graph(s0);
+        if (g0 != nullptr) CUDA_CHECK(cudaGraphLaunch(g0, s0->stream));
+        else s0->forward_target_body(T, true, sparse, s0->d_pos, 0, false, use_tree);
+        const double t_g0 = wt ? now_sec() : 0.0;
+        double tt[4] = {0.0, 0.0, 0.0, 0.0};
+        transfer_hyper(T, wt ? tt : nullptr);
+        select_stage(1);
+        if (p2p_enabled) {
+            // Split verify: stage0 already received pos/tree from host on its
+            // stream before the d_hyper source event; the stage1 stream waited
+            // on that event inside transfer_hyper(), so peer-copy the shared
+            // control state directly over NVLink instead of duplicating H2D.
+            CUDA_CHECK(cudaMemcpyPeerAsync(s1->d_pos, 1, s0->d_pos, 0,
+                                           sizeof(int), s1->stream));
+            if (use_tree) {
+                CUDA_CHECK(cudaMemcpyPeerAsync(s1->d_tree_spec, 1, s0->d_tree_spec, 0,
+                                               sizeof(TreeSpecIQ), s1->stream));
+            }
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(s1->d_pos, &cur_pos, sizeof(int),
+                                       cudaMemcpyHostToDevice, s1->stream));
+            if (use_tree) {
+                CUDA_CHECK(cudaMemcpyAsync(s1->d_tree_spec, tree_host, sizeof(TreeSpecIQ),
+                                           cudaMemcpyHostToDevice, s1->stream));
+            }
+        }
+        cudaGraphExec_t g1 = pick_graph(s1);
+        if (g1 != nullptr) CUDA_CHECK(cudaGraphLaunch(g1, s1->stream));
+        else s1->forward_target_body(T, true, sparse, s1->d_pos, 0, true, use_tree);
+        const double t_g1 = wt ? now_sec() : 0.0;
+        CUDA_CHECK(cudaMemcpyAsync(verify_ids_out, s1->d_out_ids, (size_t)T * sizeof(int64_t),
+                                   cudaMemcpyDeviceToHost, s1->stream));
+        CUDA_CHECK(cudaStreamSynchronize(s1->stream));
+        if (wt) {
+            wt[0] = t_start; wt[1] = t_g0;
+            wt[2] = tt[0]; wt[3] = tt[1]; wt[4] = tt[2]; wt[5] = tt[3];
+            wt[6] = t_g1; wt[7] = now_sec();
+        }
+    }
+
+    std::vector<int64_t> generate_spec(const std::vector<int64_t>& prompt_ids, int max_new,
+                                       const std::vector<int64_t>& stop_ids, double& pf_sec,
+                                       double& dec_sec, double& avg_accept,
+                                       bool stream_tokens = false) {
+        if (!dflash_mode) {
+            std::fprintf(stderr, "ERROR: [PP2] generate_spec requires dflash mode\n");
+            std::exit(1);
+        }
+        pf_sec = 0.0;
+        dec_sec = 1e-9;
+        avg_accept = 1.0;
+        if (max_new < 1 || prompt_ids.empty()) return {};
+        double t0 = now_sec();
+        int64_t anchor = prefill(prompt_ids);
+        pf_sec = now_sec() - t0;
+        Qwen4IQEngine* s0 = stages[0];
+        Qwen4IQEngine* s1 = stages[1];
+        std::vector<int64_t> hist = prompt_ids;
+        std::vector<int64_t> out;
+        out.reserve(max_new);
+        auto is_stop = [&](int64_t t) {
+            return std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end();
+        };
+        out.push_back(anchor);
+        hist.push_back(anchor);
+        if (stream_tokens) { std::printf("T %lld\n", (long long)anchor); std::fflush(stdout); }
+        if (is_stop(anchor) || max_new <= 1) { dec_sec = 1e-9; avg_accept = 1.0; return out; }
+
+        std::vector<int> df_extra_tiles;
+        std::unordered_set<int> df_extra_tile_set;
+        bool df_extra_dirty = true;
+        const bool df_extra_on = s1->has_dflash && s1->is_sm75 && s1->df_vocab_limit > 0 &&
+            s1->df_vocab_limit < VOCAB_SIZE && s1->d_df_extra_tiles != nullptr &&
+            s1->d_df_num_extra != nullptr;
+        auto add_df_extra = [&](int64_t tok) {
+            if (!df_extra_on || s1->sm75_no_extra_mode) return;
+            if (tok < s1->df_vocab_limit || tok >= VOCAB_SIZE) return;
+            if (tok >= 248032 && tok < 248096) return;
+            int tile = (int)(tok >> 4);
+            if (df_extra_tiles.size() < 512 && df_extra_tile_set.insert(tile).second) {
+                df_extra_tiles.push_back(tile);
+                df_extra_dirty = true;
+            }
+        };
+        auto flush_df_extra = [&]() {
+            if (!df_extra_on || !df_extra_dirty) return;
+            int n = (int)df_extra_tiles.size();
+            if (n > 0) std::memcpy(s1->h_df_extra_tiles, df_extra_tiles.data(), (size_t)n * sizeof(int));
+            *s1->h_df_num_extra = n;
+            select_stage(1);
+            CUDA_CHECK(cudaMemcpyAsync(s1->d_df_extra_tiles, s1->h_df_extra_tiles,
+                                       (size_t)n * sizeof(int), cudaMemcpyHostToDevice, s1->stream));
+            CUDA_CHECK(cudaMemcpyAsync(s1->d_df_num_extra, s1->h_df_num_extra, sizeof(int),
+                                       cudaMemcpyHostToDevice, s1->stream));
+            df_extra_dirty = false;
+        };
+        for (int64_t t : prompt_ids) add_df_extra(t);
+        add_df_extra(anchor);
+        flush_df_extra();
+
+        double td0 = now_sec();
+        int steps = 0, total_acc = 0;
+        int sm75_cur_T = (s1->sm75_verify_T <= 0) ? 4 : 8;
+        double sm75_acc_ema = 0.0;
+        int sm75_adapt_steps = 0;
+        int64_t draft_blk[8], verify_ids[8], emitted[8];
+        const bool leaf_bc = (s1->sm75_verify_T <= 0) && !s1->sm75_teach_mode &&
+                             (s1->sm75_leaf_mode >= 1) && s1->has_dflash && s1->kv_mode == 1;
+        const char* trace = std::getenv("Q4SM_SM75_TRACE_VERIFY");
+        const bool trace_verify = trace && !strcmp(trace, "1");
+        int cur_pos = s0->cur_pos;
+        int df_ctx_len = s1->df_ctx_len;
+
+        const bool wt_on = window_timing;
+        const uint64_t wt_req_id = wt_on ? wt_req++ : 0;
+        double wt_prev_anchor_t = wt_on ? td0 : 0.0;
+        int wt_T_req_saved = 0, wt_T_launch = 0, wt_T_consumed = 0, wt_sparse_flag = 0;
+        double wt_vt[8] = {0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0};
+        auto wt_print_pending = [&]() {
+            if (!wt_on || !pending_wt_valid) return;
+            float ms0 = -1.0f, ms1 = -1.0f;
+            if (wt_ev0a && wt_ev0b) {
+                select_stage(0);
+                if (cudaEventElapsedTime(&ms0, wt_ev0a, wt_ev0b) != cudaSuccess) {
+                    ms0 = -1.0f; (void)cudaGetLastError();
+                }
+            }
+            if (wt_ev1a && wt_ev1b) {
+                select_stage(1);
+                if (cudaEventElapsedTime(&ms1, wt_ev1a, wt_ev1b) != cudaSuccess) {
+                    ms1 = -1.0f; (void)cudaGetLastError();
+                }
+            }
+            WtRec r = pending_wt;
+            r.commit0_gpu_ms = (double)ms0;
+            r.commit1_gpu_ms = (double)ms1;
+            std::printf("WT {\"req\":%llu,\"step\":%llu,\"pos\":%d,\"T_prop\":%d,"
+                        "\"T_choice\":%d,\"T_exec\":%d,\"T_use\":%d,\"rem_new\":%d,"
+                        "\"sparse\":%d,\"tree\":%d,\"stop\":%d,\"clip\":%d,\"n_acc\":%d,"
+                        "\"emitted\":%d,\"cur_pos_after\":%d,\"anchor_t_ms\":%.3f,"
+                        "\"win_ms\":%.3f,\"pre_ms\":%.3f,\"draft_ms\":%.3f,\"prep_ms\":%.3f,"
+                        "\"v0_host_ms\":%.3f,\"wait_h2d_ms\":%.3f,\"v0_d2h_sync_ms\":%.3f,"
+                        "\"h2d_host_ms\":%.3f,\"v1_wait_ms\":%.3f,\"select_ms\":%.3f,"
+                        "\"commit0_host_ms\":%.3f,\"commit1_host_ms\":%.3f,"
+                        "\"c0_to_c1_host_ms\":%.3f,\"commit0_gpu_ms\":%.3f,"
+                        "\"commit1_gpu_ms\":%.3f,"
+                        "\"draft\":[%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld],"
+                        "\"uniq_exp\":-1}\n",
+                        (unsigned long long)r.req, (unsigned long long)r.step, r.pos,
+                        r.T_prop, r.T_choice, r.T_exec, r.T_use, r.rem_new, r.sparse,
+                        r.tree, r.stop, r.clip, r.n_acc, r.emitted, r.cur_pos_after,
+                        r.anchor_t_ms, r.win_ms, r.pre_ms, r.draft_ms, r.prep_ms,
+                        r.v0_host_ms, r.wait_h2d_ms, r.v0_d2h_sync_ms, r.h2d_host_ms,
+                        r.v1_wait_ms, r.select_ms, r.commit0_host_ms, r.commit1_host_ms,
+                        r.c0_to_c1_host_ms, r.commit0_gpu_ms, r.commit1_gpu_ms,
+                        (long long)r.draft[0], (long long)r.draft[1], (long long)r.draft[2],
+                        (long long)r.draft[3], (long long)r.draft[4], (long long)r.draft[5],
+                        (long long)r.draft[6], (long long)r.draft[7]);
+            std::fflush(stdout);
+            pending_wt_valid = false;
+        };
+
+        auto verify_linear_pp2 = [&](int T) -> int {
+            wt_T_req_saved = T;
+            const bool sparse = (cur_pos >= 2051);
+            wt_sparse_flag = sparse ? 1 : 0;
+            T = std::min(T, max_seq - cur_pos - 1);
+            if (T < 1) { wt_T_launch = 0; wt_T_consumed = 0; return 0; }
+            wt_T_launch = T;
+            launch_verify(T, sparse, false, h_tokens_pin, nullptr, cur_pos, verify_ids,
+                          wt_on ? wt_vt : nullptr);
+            if (!sparse) T = std::min(T, 2051 - cur_pos);
+            T = std::min(T, max_new - (int)out.size());
+            wt_T_consumed = T;
+            return T;
+        };
+        auto verify_tree_pp2 = [&](int T) -> int {
+            if (!(T == 4 || T == 6 || T == 8)) {
+                std::fprintf(stderr, "ERROR: [PP2] invalid tree verify T=%d\n", T);
+                std::exit(1);
+            }
+            wt_T_req_saved = T;
+            wt_T_launch = T;
+            wt_T_consumed = T;
+            wt_sparse_flag = 0;
+            launch_verify(T, false, true, h_tokens_pin, h_tree_pin, cur_pos, verify_ids,
+                          wt_on ? wt_vt : nullptr);
+            return T;
+        };
+
+        while ((int)out.size() < max_new && cur_pos + 1 < max_seq) {
+            flush_df_extra();
+            const double wt_t_top = wt_on ? now_sec() : 0.0;
+            const uint64_t wt_step_id = (uint64_t)steps;
+            const int wt_loop_pos = cur_pos;
+            const int wt_rem_new = max_new - (int)out.size();
+            int T = (s1->sm75_verify_T > 0) ? s1->sm75_verify_T : sm75_cur_T;
+            bool leaf_tree_step = false;
+            bool leaf_node_is_side[8] = {false,false,false,false,false,false,false,false};
+            int leaf_side_selected_count = 0;
+            int step_T = T;
+            select_stage(1);
+            CUDA_CHECK(cudaMemcpyAsync(s1->d_df_anchor, &anchor, sizeof(int64_t),
+                                       cudaMemcpyHostToDevice, s1->stream));
+            CUDA_CHECK(cudaMemcpyAsync(s1->d_df_ctx_len, &df_ctx_len, sizeof(int),
+                                       cudaMemcpyHostToDevice, s1->stream));
+            s1->sm75_leaf_sel_now = leaf_bc;
+            s1->dflash2_draft_body(s1->d_df_ctx_len, 0);
+            s1->sm75_leaf_sel_now = false;
+            CUDA_CHECK(cudaMemcpyAsync(h_tokens_pin, s1->d_df_block, 8 * sizeof(int64_t),
+                                       cudaMemcpyDeviceToHost, s1->stream));
+            CUDA_CHECK(cudaMemcpyAsync(s1->h_df_verify_len_pin, s1->d_df_verify_len,
+                                       22 * sizeof(int), cudaMemcpyDeviceToHost, s1->stream));
+            CUDA_CHECK(cudaStreamSynchronize(s1->stream));
+            const double wt_draft_done = wt_on ? now_sec() : 0.0;
+            int64_t host_block[8];
+            std::memcpy(host_block, h_tokens_pin, 8 * sizeof(int64_t));
+            const int Tsel_raw = s1->h_df_verify_len_pin[0];
+            wt_T_req_saved = 0; wt_T_launch = 0; wt_T_consumed = 0; wt_sparse_flag = 0;
+            for (int z = 0; z < 8; ++z) wt_vt[z] = 0.0;
+
+            if (leaf_bc) {
+                int chosenT = 8;
+                TreeSpecIQ tree_h{};
+                int64_t tree_tokens[8] = {0,0,0,0,0,0,0,0};
+                bool has_side = false;
+                bool node_is_side[8] = {false,false,false,false,false,false,false,false};
+                leaf_build_tree(s1->h_df_verify_len_pin, host_block, s1->sm75_leaf_mode,
+                                chosenT, tree_h, tree_tokens, has_side, node_is_side);
+                bool safe_bounds = (cur_pos + 8 <= 2051) &&
+                                   (max_new - (int)out.size() >= 8) &&
+                                   (cur_pos + 8 < max_seq);
+                bool can_tree = has_side && (chosenT == 4 || chosenT == 6 || chosenT == 8) && safe_bounds;
+                bool can_linear_chosen = (!has_side) && safe_bounds &&
+                                          (chosenT == 2 || chosenT == 4 || chosenT == 6 || chosenT == 8);
+                int Tsel = Tsel_raw;
+                if (!(Tsel == 2 || Tsel == 4 || Tsel == 6 || Tsel == 8)) Tsel = 8;
+                std::memcpy(draft_blk, host_block, 8 * sizeof(int64_t));
+                step_T = Tsel;
+                if (can_tree) {
+                    T = chosenT;
+                    step_T = chosenT;
+                    for (int k = 0; k < T; ++k) {
+                        draft_blk[k] = tree_tokens[k];
+                        leaf_node_is_side[k] = node_is_side[k];
+                        if (node_is_side[k]) leaf_side_selected_count++;
+                    }
+                    std::memcpy(h_tree_pin, &tree_h, sizeof(TreeSpecIQ));
+                    std::memcpy(h_tokens_pin, tree_tokens, (size_t)T * sizeof(int64_t));
+                    verify_tree_pp2(T);
+                    leaf_tree_step = true;
+                } else if (can_linear_chosen) {
+                    T = chosenT;
+                    step_T = chosenT;
+                    T = verify_linear_pp2(T);
+                } else {
+                    T = Tsel;
+                    T = verify_linear_pp2(T);
+                }
+                s1->sm75_leaf_steps++;
+                s1->sm75_conf_T_counts[step_T]++;
+            } else if (s1->sm75_conf_T_mode && s1->sm75_verify_T <= 0) {
+                if (Tsel_raw == 2 || Tsel_raw == 4 || Tsel_raw == 6 || Tsel_raw == 8) {
+                    T = Tsel_raw;
+                    s1->sm75_conf_T_counts[Tsel_raw]++;
+                }
+                T = verify_linear_pp2(T);
+                std::memcpy(draft_blk, host_block, 8 * sizeof(int64_t));
+            } else {
+                T = (s1->sm75_verify_T > 0) ? s1->sm75_verify_T : sm75_cur_T;
+                T = verify_linear_pp2(T);
+                std::memcpy(draft_blk, host_block, 8 * sizeof(int64_t));
+            }
+            if (wt_on && pending_wt_valid) wt_print_pending();
+
+            const bool is_tree_step = leaf_tree_step;
+            int8_t h_cpath[8] = {0,1,2,3,4,5,6,7};
+            int n_acc = 0;
+            if (is_tree_step) {
+                int cur = 0;
+                while (n_acc < T) {
+                    h_cpath[n_acc] = (int8_t)cur;
+                    int64_t pred = verify_ids[cur];
+                    emitted[n_acc++] = pred;
+                    if (is_stop(pred)) break;
+                    int next_c = -1;
+                    for (int c = cur + 1; c < T; ++c) {
+                        if ((int)h_tree_pin->parent[c] == cur && draft_blk[c] == pred) {
+                            next_c = c;
+                            break;
+                        }
+                    }
+                    if (next_c < 0) break;
+                    cur = next_c;
+                }
+                if (leaf_tree_step) {
+                    s1->sm75_leaf_tree_steps++;
+                    s1->sm75_leaf_side_selected += (uint64_t)leaf_side_selected_count;
+                    bool side_acc = false;
+                    int side_nodes_acc = 0;
+                    for (int k = 1; k < n_acc; ++k) {
+                        int node = (int)h_cpath[k];
+                        if (node >= 0 && node < 8 && leaf_node_is_side[node]) {
+                            side_acc = true;
+                            side_nodes_acc++;
+                        }
+                    }
+                    if (side_acc) s1->sm75_leaf_side_accepted_steps++;
+                    s1->sm75_leaf_side_accepted_nodes += (uint64_t)side_nodes_acc;
+                }
+            } else {
+                n_acc = 1;
+                for (int k = 0; k < T; ++k) {
+                    emitted[k] = verify_ids[k];
+                    if (is_stop(emitted[k])) break;
+                    if (k + 1 < T && verify_ids[k] == draft_blk[k + 1]) n_acc++;
+                    else break;
+                }
+            }
+            if (trace_verify) {
+                std::printf("SM75_VERIFY source=draft pos=%d eligible=%d commit=%d stop=%d\n",
+                            cur_pos, T, n_acc, is_stop(emitted[n_acc - 1]));
+            }
+            const double wt_this_anchor = wt_on ? now_sec() : 0.0;
+            double wt_win_ms = 0.0, wt_pre_ms = 0.0, wt_anchor_ms = 0.0;
+            if (wt_on) {
+                wt_win_ms = (wt_this_anchor - wt_prev_anchor_t) * 1000.0;
+                wt_pre_ms = (wt_t_top - wt_prev_anchor_t) * 1000.0;
+                wt_anchor_ms = (wt_this_anchor - td0) * 1000.0;
+                wt_prev_anchor_t = wt_this_anchor;
+            }
+            double wt_c0_t0 = 0.0, wt_c0_t1 = 0.0, wt_c1_t0 = 0.0, wt_c1_t1 = 0.0;
+            select_stage(0);
+            if (is_tree_step) {
+                CUDA_CHECK(cudaMemcpyAsync(s0->d_commit_path, h_cpath, 8 * sizeof(int8_t),
+                                           cudaMemcpyHostToDevice, s0->stream));
+                if (p2p_enabled)
+                    CUDA_CHECK(cudaEventRecord(ev_ctl_src, s0->stream));
+            }
+            if (wt_on) CUDA_CHECK(cudaEventRecord(wt_ev0a, s0->stream));
+            wt_c0_t0 = wt_on ? now_sec() : 0.0;
+            s0->commit_verify_stage_pp2(n_acc, s0->d_pos, 0, is_tree_step);
+            wt_c0_t1 = wt_on ? now_sec() : 0.0;
+            if (wt_on) CUDA_CHECK(cudaEventRecord(wt_ev0b, s0->stream));
+            select_stage(1);
+            if (is_tree_step) {
+                if (p2p_enabled) {
+                    // Split commit: stage1 commit_path arrives from stage0 over
+                    // NVLink right after the host H2D completes, overlapping
+                    // the stage0 commit kernels.
+                    CUDA_CHECK(cudaStreamWaitEvent(s1->stream, ev_ctl_src, 0));
+                    CUDA_CHECK(cudaMemcpyPeerAsync(s1->d_commit_path, 1, s0->d_commit_path, 0,
+                                                   8 * sizeof(int8_t), s1->stream));
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(s1->d_commit_path, h_cpath, 8 * sizeof(int8_t),
+                                               cudaMemcpyHostToDevice, s1->stream));
+                }
+            }
+            if (wt_on) CUDA_CHECK(cudaEventRecord(wt_ev1a, s1->stream));
+            wt_c1_t0 = wt_on ? now_sec() : 0.0;
+            s1->commit_verify_stage_pp2(n_acc, s1->d_pos, 0, is_tree_step);
+            wt_c1_t1 = wt_on ? now_sec() : 0.0;
+            if (wt_on) CUDA_CHECK(cudaEventRecord(wt_ev1b, s1->stream));
+            cur_pos += n_acc;
+            s0->cur_pos = s1->cur_pos = cur_pos;
+            if (s1->has_dflash) s1->df_ctx_len = cur_pos;
+            df_ctx_len = cur_pos;
+            steps++;
+            total_acc += n_acc;
+            spec_steps++;
+            spec_acc += (uint64_t)n_acc;
+            if (s1->sm75_verify_T <= 0 && !s1->sm75_conf_T_mode && !leaf_bc) {
+                if (n_acc >= sm75_cur_T && sm75_cur_T < 8) {
+                    sm75_acc_ema = (sm75_adapt_steps == 0) ? (double)n_acc
+                                                          : (0.75 * sm75_acc_ema + 0.25 * n_acc);
+                    sm75_cur_T = (sm75_cur_T == 4) ? 6 : 8;
+                } else {
+                    sm75_acc_ema = (sm75_adapt_steps == 0) ? (double)n_acc
+                                                          : (0.75 * sm75_acc_ema + 0.25 * n_acc);
+                    if (sm75_cur_T == 8) {
+                        if      (sm75_acc_ema < 2.45) sm75_cur_T = 4;
+                        else if (sm75_acc_ema < 3.15) sm75_cur_T = 6;
+                    } else if (sm75_cur_T == 6) {
+                        if      (sm75_acc_ema >= 3.0) sm75_cur_T = 8;
+                        else if (sm75_acc_ema < 2.45) sm75_cur_T = 4;
+                    } else {
+                        if (sm75_acc_ema >= 2.70) sm75_cur_T = 6;
+                    }
+                }
+                sm75_adapt_steps++;
+            }
+            bool stopped = false;
+            size_t prev_sz = out.size();
+            for (int k = 0; k < n_acc && (int)out.size() < max_new; ++k) {
+                int64_t tok = emitted[k];
+                out.push_back(tok);
+                hist.push_back(tok);
+                add_df_extra(tok);
+                if (is_stop(tok)) { stopped = true; break; }
+            }
+            if (stream_tokens && out.size() > prev_sz) {
+                std::printf("T ");
+                for (size_t k = prev_sz; k < out.size(); ++k)
+                    std::printf("%s%lld", (k > prev_sz) ? "," : "", (long long)out[k]);
+                std::printf("\n");
+                std::fflush(stdout);
+            }
+            if (wt_on) {
+                WtRec rec;
+                rec.req = wt_req_id;
+                rec.step = wt_step_id;
+                rec.pos = wt_loop_pos;
+                rec.T_prop = Tsel_raw;
+                rec.T_choice = wt_T_req_saved;
+                rec.T_exec = wt_T_launch;
+                rec.T_use = wt_T_consumed;
+                rec.rem_new = wt_rem_new;
+                rec.sparse = wt_sparse_flag;
+                rec.tree = is_tree_step ? 1 : 0;
+                rec.stop = stopped ? 1 : 0;
+                rec.clip = (wt_T_consumed < wt_T_launch || wt_T_consumed < wt_T_req_saved) ? 1 : 0;
+                rec.n_acc = n_acc;
+                rec.emitted = (int)(out.size() - prev_sz);
+                rec.cur_pos_after = cur_pos;
+                for (int k = 0; k < 8; ++k) rec.draft[k] = draft_blk[k];
+                rec.anchor_t_ms = wt_anchor_ms;
+                rec.win_ms = wt_win_ms;
+                rec.pre_ms = wt_pre_ms;
+                rec.draft_ms = (wt_draft_done - wt_t_top) * 1000.0;
+                rec.prep_ms = (wt_vt[0] - wt_draft_done) * 1000.0;
+                rec.v0_host_ms = (wt_vt[1] - wt_vt[0]) * 1000.0;
+                rec.wait_h2d_ms = (wt_vt[3] - wt_vt[2]) * 1000.0;
+                rec.v0_d2h_sync_ms = (wt_vt[4] - wt_vt[3]) * 1000.0;
+                rec.h2d_host_ms = (wt_vt[5] - wt_vt[4]) * 1000.0;
+                rec.v1_wait_ms = (wt_vt[7] - wt_vt[6]) * 1000.0;
+                rec.select_ms = (wt_this_anchor - wt_vt[7]) * 1000.0;
+                rec.commit0_host_ms = (wt_c0_t1 - wt_c0_t0) * 1000.0;
+                rec.commit1_host_ms = (wt_c1_t1 - wt_c1_t0) * 1000.0;
+                rec.c0_to_c1_host_ms = (wt_c1_t0 - wt_c0_t0) * 1000.0;
+                pending_wt = rec;
+                pending_wt_valid = true;
+            }
+            if (stopped) break;
+            anchor = emitted[n_acc - 1];
+        }
+        select_stage(1);
+        CUDA_CHECK(cudaStreamSynchronize(s1->stream));
+        select_stage(0);
+        CUDA_CHECK(cudaStreamSynchronize(s0->stream));
+        dec_sec = now_sec() - td0;
+        avg_accept = (steps > 0) ? ((double)total_acc / steps) : 1.0;
+        if (wt_on) wt_print_pending();
+        return out;
+    }
+
+    std::vector<int64_t> generate_nospec(const std::vector<int64_t>& prompt_ids, int max_new,
+                                         const std::vector<int64_t>& stop_ids, double& pf_sec,
+                                         double& dec_sec, bool stream_tokens = false) {
+        pf_sec = 0.0;
+        dec_sec = 1e-9;
+        if (max_new < 1 || prompt_ids.empty()) return {};
+        double t0 = now_sec();
+        int64_t tok = prefill(prompt_ids);
+        pf_sec = now_sec() - t0;
+        Qwen4IQEngine* s0 = stages[0];
+        Qwen4IQEngine* s1 = stages[1];
+        std::vector<int64_t> out;
+        out.reserve(max_new);
+        auto is_stop = [&](int64_t t) {
+            return std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end();
+        };
+        out.push_back(tok);
+        if (stream_tokens) {
+            std::printf("T %lld\n", (long long)tok);
+            std::fflush(stdout);
+        }
+        if (is_stop(tok) || max_new <= 1) return out;
+        int cur_pos = s0->cur_pos;
+        double td0 = now_sec();
+        while ((int)out.size() < max_new && cur_pos + 1 < max_seq) {
+            select_stage(0);
+            CUDA_CHECK(cudaMemcpyAsync(s0->d_tok_ids, &tok, sizeof(int64_t),
+                                       cudaMemcpyHostToDevice, s0->stream));
+            CUDA_CHECK(cudaMemcpyAsync(s0->d_pos, &cur_pos, sizeof(int),
+                                       cudaMemcpyHostToDevice, s0->stream));
+            cudaGraphExec_t g0 = (cur_pos + 1 > 2051) ? s0->graph_t1_sparse : s0->graph_t1_dense;
+            if (g0 == nullptr) {
+                std::fprintf(stderr, "ERROR: [PP2] stage0 T1 graph missing\n");
+                std::exit(1);
+            }
+            CUDA_CHECK(cudaGraphLaunch(g0, s0->stream));
+            transfer_hyper(1);
+            select_stage(1);
+            CUDA_CHECK(cudaMemcpyAsync(s1->d_pos, &cur_pos, sizeof(int),
+                                       cudaMemcpyHostToDevice, s1->stream));
+            cudaGraphExec_t g1 = (cur_pos + 1 > 2051) ? s1->graph_t1_sparse : s1->graph_t1_dense;
+            if (g1 == nullptr) {
+                std::fprintf(stderr, "ERROR: [PP2] stage1 T1 graph missing\n");
+                std::exit(1);
+            }
+            CUDA_CHECK(cudaGraphLaunch(g1, s1->stream));
+            CUDA_CHECK(cudaMemcpyAsync(&tok, s1->d_out_ids, sizeof(int64_t),
+                                       cudaMemcpyDeviceToHost, s1->stream));
+            CUDA_CHECK(cudaStreamSynchronize(s1->stream));
+            cur_pos += 1;
+            s0->cur_pos = s1->cur_pos = cur_pos;
+            out.push_back(tok);
+            if (stream_tokens) {
+                std::printf("T %lld\n", (long long)tok);
+                std::fflush(stdout);
+            }
+            if (is_stop(tok)) break;
+        }
+        dec_sec = now_sec() - td0;
+        return out;
+    }
+};
+
+// ============================================================================
+// TP2 Stage A runner: two per-rank host threads drive per-rank graphs/eager
+// forwards on GPU0/GPU1; direct-push exchange kernels rendezvous per meeting.
+// ============================================================================
+struct TP2Runner {
+    Qwen4IQEngine* ranks[2] = {nullptr, nullptr};
+    int nodes[2] = {-1, -1};
+    bool p2p_enabled = false;
+    bool dflash_mode = false;
+    uint64_t spec_steps = 0, spec_acc = 0;
+
+    struct alignas(64) Tp2DfControl {
+        int epoch;
+        int base_pos;
+        int64_t anchor;
+        int T_exec;
+        int T_use;
+        int sparse;
+        int tree;
+        int n_acc;
+        int stop;
+        int leaf_sel_now;
+        int extra_dirty;
+        int draft_next;  // EXP-013 opt: fuse next draft into CMD_COMMIT_DRAFT (rank1)
+        int inject_skip_commit;  // EXP-013 P0-4 test: rank skipping this window's commit, -1 = none
+        int64_t tok[8];
+        TreeSpecIQ tree_spec;
+        int8_t cpath[8];
+        int64_t emitted[8];
+        int64_t next_anchor;
+        int64_t draft_block[8];
+        int verify_len[22];
+        int64_t verify_ids[2][8];
+        int64_t anchor_out[2];
+        unsigned long long errs[2][2];
+        unsigned long long seq_after[2];
+    };
+    Tp2DfControl* h_ctl = nullptr;
+
+    TP2Runner(Qwen4IQEngine* r0, Qwen4IQEngine* r1) {
+        ranks[0] = r0; ranks[1] = r1;
+    }
+    ~TP2Runner() {
+        if (h_ctl) { (void)cudaFreeHost(h_ctl); h_ctl = nullptr; }
+    }
+
+    void init() {
+        Qwen4IQEngine* r0 = ranks[0];
+        Qwen4IQEngine* r1 = ranks[1];
+        if (!r0 || !r1 || !r0->tp2_mode || !r1->tp2_mode || r0->tp2_rank != 0 || r1->tp2_rank != 1 ||
+            r0->cuda_device != 0 || r1->cuda_device != 1) {
+            std::fprintf(stderr, "ERROR: [TP2] invalid rank engines/devices\n");
+            std::exit(1);
+        }
+        if (r0->max_seq != 65536 || r1->max_seq != 65536 || r0->kv_mode != 1 || r1->kv_mode != 1 ||
+            r0->pf_chunk != 64 || r1->pf_chunk != 64) {
+            std::fprintf(stderr, "ERROR: [TP2] unsupported rank configuration\n");
+            std::exit(1);
+        }
+        nodes[0] = gpu_numa_node_for_device(0);
+        nodes[1] = gpu_numa_node_for_device(1);
+        if (nodes[0] < 0 || nodes[1] < 0) {
+            std::fprintf(stderr, "ERROR: [TP2] cannot resolve GPU NUMA nodes from PCI sysfs\n");
+            std::exit(1);
+        }
+        int can01 = 0, can10 = 0;
+        CUDA_CHECK(cudaSetDevice(0));
+        if (cudaDeviceCanAccessPeer(&can01, 0, 1) != cudaSuccess) { (void)cudaGetLastError(); can01 = 0; }
+        CUDA_CHECK(cudaSetDevice(1));
+        if (cudaDeviceCanAccessPeer(&can10, 1, 0) != cudaSuccess) { (void)cudaGetLastError(); can10 = 0; }
+        if (!can01 || !can10) {
+            std::fprintf(stderr, "ERROR: [TP2] peer access unavailable (can01=%d can10=%d)\n", can01, can10);
+            std::exit(1);
+        }
+        CUDA_CHECK(cudaSetDevice(0));
+        cudaError_t e0 = cudaDeviceEnablePeerAccess(1, 0);
+        if (e0 == cudaErrorPeerAccessAlreadyEnabled) { (void)cudaGetLastError(); e0 = cudaSuccess; }
+        CUDA_CHECK(cudaSetDevice(1));
+        cudaError_t e1 = cudaDeviceEnablePeerAccess(0, 0);
+        if (e1 == cudaErrorPeerAccessAlreadyEnabled) { (void)cudaGetLastError(); e1 = cudaSuccess; }
+        if (e0 != cudaSuccess || e1 != cudaSuccess) {
+            std::fprintf(stderr, "ERROR: [TP2] cudaDeviceEnablePeerAccess failed (e0=%s e1=%s)\n",
+                         cudaGetErrorString(e0), cudaGetErrorString(e1));
+            std::exit(1);
+        }
+        int nat01 = 0, nat10 = 0;
+        CUDA_CHECK(cudaSetDevice(0));
+        {
+            cudaError_t ne = cudaDeviceGetP2PAttribute(&nat01, cudaDevP2PAttrNativeAtomicSupported, 0, 1);
+            if (ne != cudaSuccess) { (void)cudaGetLastError(); nat01 = 0; }
+        }
+        CUDA_CHECK(cudaSetDevice(1));
+        {
+            cudaError_t ne = cudaDeviceGetP2PAttribute(&nat10, cudaDevP2PAttrNativeAtomicSupported, 1, 0);
+            if (ne != cudaSuccess) { (void)cudaGetLastError(); nat10 = 0; }
+        }
+        if (!nat01 || !nat10) {
+            std::fprintf(stderr, "ERROR: [TP2] P2P native atomics unsupported (0->1=%d 1->0=%d); "
+                                 "system-scope exchange fast path requires native atomics\n", nat01, nat10);
+            std::exit(1);
+        }
+        p2p_enabled = true;
+        ranks[0]->tp2_peer_inbox = ranks[1]->d_tp2_inbox;
+        ranks[0]->tp2_peer_ready = ranks[1]->d_tp2_ready;
+        ranks[0]->tp2_peer_consumed = ranks[1]->d_tp2_consumed;
+        ranks[1]->tp2_peer_inbox = ranks[0]->d_tp2_inbox;
+        ranks[1]->tp2_peer_ready = ranks[0]->d_tp2_ready;
+        ranks[1]->tp2_peer_consumed = ranks[0]->d_tp2_consumed;
+        ranks[0]->tp2_peer_sk2_part = ranks[1]->d_sk2_part;
+        ranks[1]->tp2_peer_sk2_part = ranks[0]->d_sk2_part;
+        ranks[0]->tp2_peer_dn_full = ranks[1]->d_tp2_dn_full;
+        ranks[1]->tp2_peer_dn_full = ranks[0]->d_tp2_dn_full;
+        ranks[0]->tp2_peer_ple_emb = ranks[1]->d_ple_emb;
+        ranks[1]->tp2_peer_ple_emb = ranks[0]->d_ple_emb;
+        for (int r = 0; r < 2; ++r) {
+            CUDA_CHECK(cudaSetDevice(r));
+            CUDA_CHECK(cudaMemsetAsync(ranks[r]->d_tp2_ready, 0, TP2_INBOX_SLOTS * sizeof(uint64_t), ranks[r]->stream));
+            CUDA_CHECK(cudaMemsetAsync(ranks[r]->d_tp2_consumed, 0, TP2_INBOX_SLOTS * sizeof(uint64_t), ranks[r]->stream));
+            CUDA_CHECK(cudaMemsetAsync(ranks[r]->d_tp2_seq, 0, sizeof(uint64_t), ranks[r]->stream));
+            CUDA_CHECK(cudaMemsetAsync(ranks[r]->d_tp2_cur_seq, 0, sizeof(uint64_t), ranks[r]->stream));
+            CUDA_CHECK(cudaMemsetAsync(ranks[r]->d_tp2_err, 0, 2 * sizeof(unsigned long long), ranks[r]->stream));
+            CUDA_CHECK(cudaStreamSynchronize(ranks[r]->stream));
+        }
+        const bool dflash_mode = r1->has_dflash;
+        this->dflash_mode = dflash_mode;
+        if (dflash_mode) {
+            if (r0->has_dflash || !r0->tp2_verify_only || r1->tp2_verify_only) {
+                std::fprintf(stderr, "ERROR: [TP2] dflash mode requires drafter on rank1 only and "
+                                     "verify-only rank0 (r0.has_df=%d r0.verify=%d r1.has_df=%d r1.verify=%d)\n",
+                             (int)r0->has_dflash, (int)r0->tp2_verify_only,
+                             (int)r1->has_dflash, (int)r1->tp2_verify_only);
+                std::exit(1);
+            }
+            if (!r0->d_tree_spec || !r0->d_commit_path || !r1->d_tree_spec || !r1->d_commit_path) {
+                std::fprintf(stderr, "ERROR: [TP2] dflash mode missing tree/commit buffers\n");
+                std::exit(1);
+            }
+            if (!r0->d_embed || !r1->d_embed) {
+                std::fprintf(stderr, "ERROR: [TP2] dflash mode requires local embedding mapping on both ranks\n");
+                std::exit(1);
+            }
+            if (r0->sm75_teach_mode || r1->sm75_teach_mode) {
+                std::fprintf(stderr, "ERROR: [TP2] dflash mode does not support Q4SM_SM75_TEACH\n");
+                std::exit(1);
+            }
+            if (r0->use_tree || r1->use_tree || r0->df_conf_thresh > 0.0f || r1->df_conf_thresh > 0.0f) {
+                std::fprintf(stderr, "ERROR: [TP2] dflash mode supports sm75 linear/leaf verify only "
+                                     "(use_tree=%d/%d df_conf=%.3f/%.3f)\n",
+                             (int)r0->use_tree, (int)r1->use_tree,
+                             r0->df_conf_thresh, r1->df_conf_thresh);
+                std::exit(1);
+            }
+            if (r0->sm75_verify_T != r1->sm75_verify_T ||
+                r0->sm75_conf_T_mode != r1->sm75_conf_T_mode ||
+                r0->sm75_leaf_mode != r1->sm75_leaf_mode ||
+                r0->sm75_eager_verify != r1->sm75_eager_verify ||
+                r0->tp2_no_leaf_gdn != r1->tp2_no_leaf_gdn ||
+                r0->tp2_no_lm_prefetch != r1->tp2_no_lm_prefetch ||
+                r0->tp2_no_fuse_draft != r1->tp2_no_fuse_draft ||
+                r0->sm75_no_extra_mode != r1->sm75_no_extra_mode ||
+                r0->df_vocab_limit != r1->df_vocab_limit) {
+                std::fprintf(stderr, "ERROR: [TP2] rank0/rank1 verify policy mismatch\n");
+                std::exit(1);
+            }
+            if (r1->d_df_lm_q4 == nullptr) {
+                std::fprintf(stderr, "ERROR: [TP2] rank1 DFlash2 Q4 LM-head missing (make_df_lm_q4)\n");
+                std::exit(1);
+            }
+        } else if (r0->tp2_verify_only || r1->tp2_verify_only || r0->has_dflash || r1->has_dflash) {
+            std::fprintf(stderr, "ERROR: [TP2] inconsistent nospec engines "
+                                 "(r0.verify=%d r0.has_df=%d r1.verify=%d r1.has_df=%d)\n",
+                         (int)r0->tp2_verify_only, (int)r0->has_dflash,
+                         (int)r1->tp2_verify_only, (int)r1->has_dflash);
+            std::exit(1);
+        }
+
+        if (!h_ctl) {
+            CUDA_CHECK(cudaHostAlloc(&h_ctl, sizeof(Tp2DfControl), cudaHostAllocDefault));
+            std::memset(h_ctl, 0, sizeof(Tp2DfControl));
+            h_ctl->inject_skip_commit = -1;
+        }
+        // Paired eager warmup with both ranks executing the same sequence, so
+        // every exchange rendezvous has a peer and no capture-time warmup ever
+        // waits alone. Capture itself only records kernels (no execution).
+        {
+            int64_t dummy[128];
+            for (int i = 0; i < 128; ++i) dummy[i] = 1;
+            struct WarmSpec { int T; bool verify; bool sparse; bool tree; };
+            std::vector<WarmSpec> specs;
+            specs.push_back({1, false, false, false});
+            specs.push_back({1, false, true,  false});
+            if (dflash_mode) {
+                specs.push_back({1, true, false, false});
+                specs.push_back({1, true, true,  false});
+                for (int T : {2, 4, 6, 8}) {
+                    specs.push_back({T, true, false, false});
+                    specs.push_back({T, true, true,  false});
+                }
+                for (int T : {4, 6, 8}) specs.push_back({T, true, false, true});
+            }
+            std::thread t0([&]() {
+                if (pp2_bind_thread_to_numa_node(nodes[0], "tp2 rank0 warmup", false) < 0) std::exit(1);
+                CUDA_CHECK(cudaSetDevice(0));
+                Qwen4IQEngine* e = ranks[0];
+                CUDA_CHECK(cudaMemcpyAsync(e->d_tok_ids, dummy, (size_t)e->max_verify_T * sizeof(int64_t),
+                                           cudaMemcpyHostToDevice, e->stream));
+                int z = 0;
+                CUDA_CHECK(cudaMemcpyAsync(e->d_pos, &z, sizeof(int), cudaMemcpyHostToDevice, e->stream));
+                if (e->d_tree_spec) k_set_linear_tree_spec_iq<<<1, 32, 0, e->stream>>>(e->d_tree_spec);
+                for (const auto& sp : specs)
+                    e->forward_target_body(sp.T, sp.verify, sp.sparse, e->d_pos, 0, true, sp.tree);
+                CUDA_CHECK(cudaStreamSynchronize(e->stream));
+            });
+            std::thread t1([&]() {
+                if (pp2_bind_thread_to_numa_node(nodes[1], "tp2 rank1 warmup", false) < 0) std::exit(1);
+                CUDA_CHECK(cudaSetDevice(1));
+                Qwen4IQEngine* e = ranks[1];
+                CUDA_CHECK(cudaMemcpyAsync(e->d_tok_ids, dummy, (size_t)e->max_verify_T * sizeof(int64_t),
+                                           cudaMemcpyHostToDevice, e->stream));
+                int z = 0;
+                CUDA_CHECK(cudaMemcpyAsync(e->d_pos, &z, sizeof(int), cudaMemcpyHostToDevice, e->stream));
+                if (e->d_tree_spec) k_set_linear_tree_spec_iq<<<1, 32, 0, e->stream>>>(e->d_tree_spec);
+                for (const auto& sp : specs)
+                    e->forward_target_body(sp.T, sp.verify, sp.sparse, e->d_pos, 0, true, sp.tree);
+                CUDA_CHECK(cudaStreamSynchronize(e->stream));
+            });
+            t0.join(); t1.join();
+            for (int r = 0; r < 2; ++r) {
+                CUDA_CHECK(cudaSetDevice(r));
+                CUDA_CHECK(cudaMemcpyAsync(ranks[r]->h_tp2_err_pin, ranks[r]->d_tp2_err,
+                                           2 * sizeof(unsigned long long), cudaMemcpyDeviceToHost,
+                                           ranks[r]->stream));
+                CUDA_CHECK(cudaStreamSynchronize(ranks[r]->stream));
+                ranks[r]->tp2_check_err_host("paired warmup");
+            }
+            if (dflash_mode) {
+                CUDA_CHECK(cudaSetDevice(1));
+                Qwen4IQEngine* e = ranks[1];
+                int z = 0; int64_t one = 1;
+                CUDA_CHECK(cudaMemcpyAsync(e->d_df_ctx_len, &z, sizeof(int), cudaMemcpyHostToDevice, e->stream));
+                CUDA_CHECK(cudaMemcpyAsync(e->d_df_anchor, &one, sizeof(int64_t), cudaMemcpyHostToDevice, e->stream));
+                e->dflash2_draft_body(e->d_df_ctx_len, 0);
+                CUDA_CHECK(cudaStreamSynchronize(e->stream));
+            }
+            for (int r = 0; r < 2; ++r) {
+                CUDA_CHECK(cudaSetDevice(r));
+                ranks[r]->reset_state();
+            }
+        }
+        for (int r = 0; r < 2; ++r) {
+            CUDA_CHECK(cudaSetDevice(ranks[r]->cuda_device));
+            ranks[r]->tp2_capture_no_warmup = true;
+            ranks[r]->capture_graphs();
+        }
+        if (!ranks[0]->graph_t1_dense || !ranks[0]->graph_t1_sparse ||
+            !ranks[1]->graph_t1_dense || !ranks[1]->graph_t1_sparse) {
+            std::fprintf(stderr, "ERROR: [TP2] per-rank T1 graphs missing after capture\n");
+            std::exit(1);
+        }
+        if (dflash_mode) {
+            // EXP-013 P1-3: with Q4SM_SM75_EAGER_VERIFY=1 capture_graphs()
+            // deliberately skips verify/tree/commit graphs and CMD_VERIFY /
+            // CMD_COMMIT_DRAFT fall back to eager bodies on both ranks. Only the
+            // T1 ns graphs (checked above) and the rank1 draft graph are
+            // mandatory then. Rank policies are enforced equal above.
+            if (!ranks[0]->sm75_eager_verify) {
+                for (int r = 0; r < 2; ++r) {
+                    Qwen4IQEngine* e = ranks[r];
+                    if (!e->graph_t1v_dense || !e->graph_t1v_sparse ||
+                        !e->graph_t2_dense || !e->graph_t2_sparse ||
+                        !e->graph_t4_dense || !e->graph_t4_sparse ||
+                        !e->graph_t6_dense || !e->graph_t6_sparse ||
+                        !e->graph_t8_dense || !e->graph_t8_sparse ||
+                        !e->graph_t4_tree_dense || !e->graph_t6_tree_dense || !e->graph_t8_tree_dense) {
+                        std::fprintf(stderr, "ERROR: [TP2] rank%d verify/tree graphs missing after capture\n", r);
+                        std::exit(1);
+                    }
+                    for (int n = 0; n < 8; ++n) {
+                        if (!e->graph_commit[n] || !e->graph_commit_tree[n]) {
+                            std::fprintf(stderr, "ERROR: [TP2] rank%d commit graphs missing after capture\n", r);
+                            std::exit(1);
+                        }
+                    }
+                }
+            }
+            if (!ranks[1]->graph_df_draft) {
+                std::fprintf(stderr, "ERROR: [TP2] rank1 DFlash2 draft graph missing after capture\n");
+                std::exit(1);
+            }
+        }
+        for (int d = 0; d < 2; ++d) {
+            CUDA_CHECK(cudaSetDevice(d));
+            size_t free_b = 0, total_b = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+            std::printf("[TP2] VRAM after graphs device=%d used=%.2f/%.2f GiB free=%.2f GiB\n",
+                        d, (total_b - free_b) / 1073741824.0,
+                        total_b / 1073741824.0, free_b / 1073741824.0);
+        }
+        std::printf("[TP2] transport: direct push NVLink (system-scope 64-bit release/acquire; "
+                    "2 pairs x 2 slots; per-rank graphs; nodes=%d/%d; native_atomics=%d/%d)\n",
+                    nodes[0], nodes[1], nat01, nat10);
+        std::fflush(stdout);
+    }
+
+    std::vector<int64_t> generate_spec(const std::vector<int64_t>& prompt_ids, int max_new,
+                                       const std::vector<int64_t>& stop_ids, double& pf_sec,
+                                       double& dec_sec, double& avg_accept, bool stream_tokens = false) {
+        if (!dflash_mode) {
+            std::fprintf(stderr, "ERROR: [TP2] generate_spec requires dflash mode\n");
+            std::exit(1);
+        }
+        if (!h_ctl) {
+            std::fprintf(stderr, "ERROR: [TP2] control slot not allocated\n");
+            std::exit(1);
+        }
+        pf_sec = 0.0; dec_sec = 1e-9; avg_accept = 1.0;
+        if (max_new < 1 || prompt_ids.empty()) return {};
+        Qwen4IQEngine* r0 = ranks[0];
+        Qwen4IQEngine* r1 = ranks[1];
+        Tp2DfControl* ctl = h_ctl;
+        std::memset(ctl, 0, sizeof(*ctl));
+        ctl->inject_skip_commit = -1;  // memset would leave rank0; -1 = none
+        const int max_seq = r0->max_seq;
+        const int max_verify_T = r0->max_verify_T;
+
+        struct PairSync {
+            std::mutex m;
+            std::condition_variable cv;
+            uint64_t gen = 0;
+            uint64_t done[2] = {0, 0};
+            int cmd = 0;
+            bool quit = false;
+        };
+        enum { CMD_NONE = 0, CMD_PREFILL = 1, CMD_DRAFT = 2, CMD_VERIFY = 3, CMD_COMMIT_DRAFT = 4, CMD_RECOVER_PREFILL = 5 };
+        PairSync sync;
+        const std::vector<int64_t>* prompt_ptr = &prompt_ids;
+        std::thread thr[2];
+        for (int r = 0; r < 2; ++r) {
+            thr[r] = std::thread([&, r]() {
+                if (pp2_bind_thread_to_numa_node(nodes[r], r == 0 ? "tp2 rank0" : "tp2 rank1", false) < 0)
+                    std::exit(1);
+                CUDA_CHECK(cudaSetDevice(r));
+                Qwen4IQEngine* e = ranks[r];
+                uint64_t seen = 0;
+                // EXP-013 opt: draft body shared by CMD_DRAFT and the
+                // fused CMD_COMMIT_DRAFT (rank1 only).
+                auto run_draft_body = [&]() {
+                        CUDA_CHECK(cudaMemcpyAsync(e->d_df_anchor, &ctl->anchor, sizeof(int64_t),
+                                                   cudaMemcpyHostToDevice, e->stream));
+                        CUDA_CHECK(cudaMemcpyAsync(e->d_df_ctx_len, &ctl->base_pos, sizeof(int),
+                                                   cudaMemcpyHostToDevice, e->stream));
+                        if (ctl->extra_dirty) {
+                            int n = *e->h_df_num_extra;
+                            if (n > 0)
+                                CUDA_CHECK(cudaMemcpyAsync(e->d_df_extra_tiles, e->h_df_extra_tiles,
+                                                           (size_t)n * sizeof(int),
+                                                           cudaMemcpyHostToDevice, e->stream));
+                            CUDA_CHECK(cudaMemcpyAsync(e->d_df_num_extra, e->h_df_num_extra,
+                                                       sizeof(int), cudaMemcpyHostToDevice, e->stream));
+                        }
+                        {
+                            // EXP-013 fix-1 verification aid (env-gated, off by
+                            // default): print the device-side shortlist staged
+                            // for the first draft of a prompt.
+                            static const bool dbg_extra = []() {
+                                const char* v = std::getenv("Q4SM_TP2_DEBUG_EXTRA");
+                                return v != nullptr && std::strcmp(v, "1") == 0;
+                            }();
+                            if (dbg_extra && ctl->epoch == 0 && e->d_df_num_extra != nullptr) {
+                                CUDA_CHECK(cudaStreamSynchronize(e->stream));
+                                int ndev = -1;
+                                CUDA_CHECK(cudaMemcpy(&ndev, e->d_df_num_extra, sizeof(int),
+                                                      cudaMemcpyDeviceToHost));
+                                int tiles_dev[512];
+                                int nt = (ndev > 0 && ndev <= 512) ? ndev : 0;
+                                if (nt > 0)
+                                    CUDA_CHECK(cudaMemcpy(tiles_dev, e->d_df_extra_tiles,
+                                                          (size_t)nt * sizeof(int),
+                                                          cudaMemcpyDeviceToHost));
+                                std::printf("[TP2][EXTRA] epoch=0 device_num_extra=%d host_num_extra=%d tiles:",
+                                            ndev, e->h_df_num_extra ? *e->h_df_num_extra : -1);
+                                for (int i = 0; i < nt; ++i) std::printf(" %d", tiles_dev[i]);
+                                std::printf("\n");
+                                std::fflush(stdout);
+                            }
+                        }
+                        bool want_leaf = (ctl->leaf_sel_now != 0);
+                        bool use_graph = (e->graph_df_draft != nullptr &&
+                                          e->graph_df_draft_leaf_ok == want_leaf);
+                        e->sm75_leaf_sel_now = want_leaf;
+                        if (use_graph) CUDA_CHECK(cudaGraphLaunch(e->graph_df_draft, e->stream));
+                        else e->dflash2_draft_body(e->d_df_ctx_len, 0);
+                        e->sm75_leaf_sel_now = false;
+                        CUDA_CHECK(cudaMemcpyAsync(ctl->draft_block, e->d_df_block,
+                                                   8 * sizeof(int64_t), cudaMemcpyDeviceToHost, e->stream));
+                        CUDA_CHECK(cudaMemcpyAsync(ctl->verify_len, e->d_df_verify_len,
+                                                   22 * sizeof(int), cudaMemcpyDeviceToHost, e->stream));
+                        CUDA_CHECK(cudaStreamSynchronize(e->stream));
+                };
+                // EXP-013 P0-4 recovery: prefill body shared by CMD_PREFILL
+                // and CMD_RECOVER_PREFILL (re-prefill of the original
+                // prompt; the main loop then deterministically replays
+                // the confirmed windows). Recovery clears the rank err
+                // slot first so the
+                // controller adjudicates only errors from the recovery
+                // prefill itself, not the injected skip-commit error.
+                auto run_prefill_body = [&](bool clear_err) {
+                        if (clear_err)
+                            CUDA_CHECK(cudaMemsetAsync(e->d_tp2_err, 0,
+                                                       2 * sizeof(unsigned long long), e->stream));
+                        e->tp2_prefill_defer_err = true;
+                        int64_t a = e->prefill(*prompt_ptr, nullptr);
+                        e->tp2_prefill_defer_err = false;
+                        ctl->anchor_out[r] = a;
+                        CUDA_CHECK(cudaMemcpy(ctl->errs[r], e->d_tp2_err,
+                                              2 * sizeof(unsigned long long),
+                                              cudaMemcpyDeviceToHost));
+                        CUDA_CHECK(cudaMemcpy(&ctl->seq_after[r], e->d_tp2_cur_seq,
+                                              sizeof(unsigned long long),
+                                              cudaMemcpyDeviceToHost));
+                    };
+                // EXP-013 opt: commit body. do_sync=false when the next
+                // draft is fused on the same stream (single sync at draft end).
+                auto run_commit_body = [&](bool do_sync) {
+                    int n = ctl->n_acc;
+                    bool tree = (ctl->tree != 0);
+                    if (ctl->inject_skip_commit == r) {
+                        // EXP-013 P0-4 fault injection (env-gated): this rank
+                        // skips the commit its peer launches for the same
+                        // window and reports a synthetic exchange error. The
+                        // controller discards the pending window (host state
+                        // was never advanced) and recovers both ranks from
+                        // the last confirmed prefix.
+                        std::fprintf(stderr, "[TP2][INJECT] rank%d SKIPPED commit (epoch=%d n_acc=%d); peer commit launched\n",
+                                     r, ctl->epoch, n);
+                        std::fflush(stderr);
+                        CUDA_CHECK(cudaMemsetAsync(e->d_tp2_err, 1, 1, e->stream));
+                        CUDA_CHECK(cudaMemcpyAsync(ctl->errs[r], e->d_tp2_err,
+                                                   2 * sizeof(unsigned long long),
+                                                   cudaMemcpyDeviceToHost, e->stream));
+                        if (do_sync) CUDA_CHECK(cudaStreamSynchronize(e->stream));
+                        return;
+                    }
+                    if (ctl->inject_skip_commit >= 0 && ctl->inject_skip_commit != r) {
+                        std::fprintf(stderr, "[TP2][INJECT] rank%d commit launched (epoch=%d n_acc=%d); peer skipped; controller will roll both ranks back to the confirmed prefix\n",
+                                     r, ctl->epoch, n);
+                        std::fflush(stderr);
+                    }
+                    if (tree) {
+                        CUDA_CHECK(cudaMemcpyAsync(e->d_commit_path, ctl->cpath,
+                                                   8 * sizeof(int8_t), cudaMemcpyHostToDevice, e->stream));
+                    }
+                    cudaGraphExec_t g = (n >= 1 && n <= 8)
+                        ? (tree ? e->graph_commit_tree[n - 1] : e->graph_commit[n - 1]) : nullptr;
+                    if (e->sm75_eager_verify || g == nullptr)
+                        e->tp2_commit_verify_state_body(n, e->d_pos, 0, tree);
+                    else
+                        CUDA_CHECK(cudaGraphLaunch(g, e->stream));
+                    {
+                        // EXP-013 Part 3 fault injection (env-gated): corrupt
+                        // rank1 err after local commit launch, before reporting.
+                        static const bool inject_c = []() {
+                            const char* v = std::getenv("Q4SM_TP2_INJECT_ERR_AFTER_COMMIT");
+                            return v != nullptr && std::strcmp(v, "1") == 0;
+                        }();
+                        if (inject_c && r == 1)
+                            CUDA_CHECK(cudaMemsetAsync(e->d_tp2_err, 1, 1, e->stream));
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(ctl->errs[r], e->d_tp2_err,
+                                               2 * sizeof(unsigned long long),
+                                               cudaMemcpyDeviceToHost, e->stream));
+                    if (do_sync) CUDA_CHECK(cudaStreamSynchronize(e->stream));
+                };
+                for (;;) {
+                    int cmd = CMD_NONE;
+                    {
+                        std::unique_lock<std::mutex> lk(sync.m);
+                        sync.cv.wait(lk, [&]() { return sync.quit || sync.gen != seen; });
+                        if (sync.quit) break;
+                        seen = sync.gen;
+                        cmd = sync.cmd;
+                    }
+                    if (cmd == CMD_PREFILL) {
+                        // EXP-013 P1-5: defer the in-prefill err exit to the
+                        // controller; report both err slots and the exchange
+                        // seq so the main thread can adjudicate before issuing
+                        // the anchor (including EOS / max_new=1 early exits).
+                        run_prefill_body(false);
+                    } else if (cmd == CMD_RECOVER_PREFILL) {
+                        // EXP-013 P0-4: re-prefill the original prompt after
+                        // a partial commit (confirmed windows are replayed
+                        // by the main loop); err slot cleared first.
+                        run_prefill_body(true);
+                    } else if (cmd == CMD_DRAFT) {
+                        if (r == 1) run_draft_body();
+                    } else if (cmd == CMD_VERIFY) {
+                        int T = ctl->T_exec;
+                        bool sparse = (ctl->sparse != 0);
+                        bool tree = (ctl->tree != 0);
+                        CUDA_CHECK(cudaMemcpyAsync(e->d_pos, &ctl->base_pos, sizeof(int),
+                                                   cudaMemcpyHostToDevice, e->stream));
+                        CUDA_CHECK(cudaMemcpyAsync(e->d_tok_ids, ctl->tok, 8 * sizeof(int64_t),
+                                                   cudaMemcpyHostToDevice, e->stream));
+                        if (tree) {
+                            CUDA_CHECK(cudaMemcpyAsync(e->d_tree_spec, &ctl->tree_spec,
+                                                       sizeof(TreeSpecIQ), cudaMemcpyHostToDevice, e->stream));
+                        }
+                        cudaGraphExec_t g = nullptr;
+                        if (tree) {
+                            if      (T == 4) g = e->graph_t4_tree_dense;
+                            else if (T == 6) g = e->graph_t6_tree_dense;
+                            else if (T == 8) g = e->graph_t8_tree_dense;
+                        } else if (T == 1) {
+                            g = sparse ? e->graph_t1v_sparse : e->graph_t1v_dense;
+                        } else if (T == 2) {
+                            g = sparse ? e->graph_t2_sparse : e->graph_t2_dense;
+                        } else if (T == 4) {
+                            g = sparse ? e->graph_t4_sparse : e->graph_t4_dense;
+                        } else if (T == 6) {
+                            g = sparse ? e->graph_t6_sparse : e->graph_t6_dense;
+                        } else if (T == 8) {
+                            g = sparse ? e->graph_t8_sparse : e->graph_t8_dense;
+                        }
+                        if (e->sm75_eager_verify || g == nullptr)
+                            e->forward_target_body(T, true, sparse, e->d_pos, 0, true, tree);
+                        else
+                            CUDA_CHECK(cudaGraphLaunch(g, e->stream));
+                        CUDA_CHECK(cudaMemcpyAsync(ctl->verify_ids[r], e->d_out_ids,
+                                                   (size_t)T * sizeof(int64_t), cudaMemcpyDeviceToHost, e->stream));
+                        {
+                            // EXP-013 Part 3 fault injection (env-gated): corrupt
+                            // rank1 err after verify launch, before reporting.
+                            static const bool inject_v = []() {
+                                const char* v = std::getenv("Q4SM_TP2_INJECT_ERR_AFTER_VERIFY");
+                                return v != nullptr && std::strcmp(v, "1") == 0;
+                            }();
+                            if (inject_v && r == 1)
+                                CUDA_CHECK(cudaMemsetAsync(e->d_tp2_err, 1, 1, e->stream));
+                        }
+                        CUDA_CHECK(cudaMemcpyAsync(ctl->errs[r], e->d_tp2_err,
+                                                   2 * sizeof(unsigned long long),
+                                                   cudaMemcpyDeviceToHost, e->stream));
+                        CUDA_CHECK(cudaMemcpyAsync(&ctl->seq_after[r], e->d_tp2_cur_seq,
+                                                   sizeof(unsigned long long),
+                                                   cudaMemcpyDeviceToHost, e->stream));
+                        CUDA_CHECK(cudaStreamSynchronize(e->stream));
+                    } else if (cmd == CMD_COMMIT_DRAFT) {
+                        bool with_draft = (r == 1 && ctl->draft_next != 0);
+                        run_commit_body(!with_draft);
+                        if (with_draft) run_draft_body();
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(sync.m);
+                        sync.done[r] = seen;
+                        sync.cv.notify_all();
+                    }
+                }
+            });
+        }
+        // EXP-013 opt profiling (env-gated, off by default): wall time the
+        // main thread spends in each paired phase (worker execution + sync
+        // wakeups), verify split by T_exec. Used to size the COMMIT pause
+        // before fusing COMMIT with the next DRAFT.
+        const bool ph_timing = []() {
+            const char* v = std::getenv("Q4SM_TP2_PHASE_TIMING");
+            return v != nullptr && std::strcmp(v, "1") == 0;
+        }();
+        // EXP-013 P0-4 honest partial-commit recovery test (env-gated, off
+        // by default): at window Q4SM_TP2_INJECT_SKIP_COMMIT_WINDOW the
+        // rank Q4SM_TP2_INJECT_SKIP_COMMIT_RANK (default 1) skips its
+        // commit while the peer commits; the controller then discards the
+        // pending window and re-prefills both ranks from the confirmed
+        // prefix instead of exiting.
+        const int inject_skip_window = []() {
+            const char* v = std::getenv("Q4SM_TP2_INJECT_SKIP_COMMIT_WINDOW");
+            return v != nullptr ? std::atoi(v) : -1;
+        }();
+        const int inject_skip_rank = []() {
+            const char* v = std::getenv("Q4SM_TP2_INJECT_SKIP_COMMIT_RANK");
+            return v != nullptr ? std::atoi(v) : 1;
+        }();
+        bool inject_fired = false;
+        double ph_ms[6] = {0, 0, 0, 0, 0, 0};
+        long ph_n[6] = {0, 0, 0, 0, 0, 0};
+        double ph_verify_T_ms[9] = {0};
+        long ph_verify_T_n[9] = {0};
+        long ph_draft_next_n = 0;  // windows whose next draft was fused into commit
+        auto print_phase_timing = [&]() {
+            if (!ph_timing) return;
+            auto avg = [&](double s, long n) { return n > 0 ? s / (double)n : 0.0; };
+            std::fprintf(stderr,
+                "[TP2][PHASE] prefill=%.3fms draft=%.3fms/n=%ld verify=%.3fms/n=%ld commit_draft=%.3fms/n=%ld n_draft_next=%ld | verify by T:",
+                avg(ph_ms[CMD_PREFILL], ph_n[CMD_PREFILL]),
+                avg(ph_ms[CMD_DRAFT], ph_n[CMD_DRAFT]), ph_n[CMD_DRAFT],
+                avg(ph_ms[CMD_VERIFY], ph_n[CMD_VERIFY]), ph_n[CMD_VERIFY],
+                avg(ph_ms[CMD_COMMIT_DRAFT], ph_n[CMD_COMMIT_DRAFT]), ph_n[CMD_COMMIT_DRAFT],
+                ph_draft_next_n);
+            for (int T = 1; T <= 8; ++T)
+                if (ph_verify_T_n[T] > 0)
+                    std::fprintf(stderr, " T%d=%.3fms/n%ld", T, avg(ph_verify_T_ms[T], ph_verify_T_n[T]), ph_verify_T_n[T]);
+            std::fprintf(stderr, "\n");
+            std::fflush(stderr);
+        };
+        auto run_phase = [&](int cmd) -> bool {
+            double ph_t0 = ph_timing ? now_sec() : 0.0;
+            std::unique_lock<std::mutex> lk(sync.m);
+            if (sync.quit) return false;
+            sync.cmd = cmd;
+            uint64_t g = ++sync.gen;
+            sync.cv.notify_all();
+            sync.cv.wait(lk, [&]() { return sync.done[0] >= g && sync.done[1] >= g; });
+            if (ph_timing) {
+                double dt_ms = (now_sec() - ph_t0) * 1e3;
+                if (cmd >= 0 && cmd < 6) { ph_ms[cmd] += dt_ms; ph_n[cmd]++; }
+                if (cmd == CMD_VERIFY && ctl->T_exec >= 0 && ctl->T_exec < 9) {
+                    ph_verify_T_ms[ctl->T_exec] += dt_ms;
+                    ph_verify_T_n[ctl->T_exec]++;
+                }
+                if (cmd == CMD_COMMIT_DRAFT && ctl->draft_next != 0) ph_draft_next_n++;
+            }
+            return true;
+        };
+        auto quit_workers = [&]() {
+            {
+                std::lock_guard<std::mutex> lk(sync.m);
+                sync.quit = true;
+                sync.cv.notify_all();
+            }
+            for (int r = 0; r < 2; ++r) if (thr[r].joinable()) thr[r].join();
+        };
+        auto fail_abort = [&](const char* what) {
+            std::fprintf(stderr, "ERROR: [TP2] dflash transaction abort: %s (host state held at last confirmed prefix; process exits, no tokens published)\n", what);
+            std::fflush(stderr);
+            quit_workers();
+            std::exit(1);
+        };
+        auto check_errs = [&](const char* where) {
+            if (ctl->errs[0][0] || ctl->errs[0][1] || ctl->errs[1][0] || ctl->errs[1][1]) {
+                std::fprintf(stderr, "ERROR: [TP2] exchange failure/timeout at %s "
+                                     "(r0=%llu/%llu r1=%llu/%llu); aborting without advancing host state or publishing tokens\n",
+                             where, ctl->errs[0][0], ctl->errs[0][1],
+                             ctl->errs[1][0], ctl->errs[1][1]);
+                std::fflush(stderr);
+                fail_abort(where);
+            }
+        };
+
+        double t0 = now_sec();
+        run_phase(CMD_PREFILL);
+        pf_sec = now_sec() - t0;
+        // Adjudicate both ranks' prefill status before the anchor is issued.
+        check_errs("prefill");
+        if (ctl->seq_after[0] != ctl->seq_after[1]) {
+            std::fprintf(stderr, "ERROR: [TP2] prefill seq mismatch rank0=%llu rank1=%llu\n",
+                         (unsigned long long)ctl->seq_after[0],
+                         (unsigned long long)ctl->seq_after[1]);
+            fail_abort("prefill seq mismatch");
+        }
+        unsigned long long prefill_seq[2] = {ctl->seq_after[0], ctl->seq_after[1]};
+        int64_t anchor = ctl->anchor_out[0];
+        if (ctl->anchor_out[0] != ctl->anchor_out[1]) {
+            std::fprintf(stderr, "ERROR: [TP2] prefill rank0/rank1 anchor mismatch (%lld vs %lld)\n",
+                         (long long)ctl->anchor_out[0], (long long)ctl->anchor_out[1]);
+            fail_abort("prefill anchor mismatch");
+        }
+        int cur_pos = (int)prompt_ids.size();
+        if (r0->cur_pos != cur_pos || r1->cur_pos != cur_pos) {
+            std::fprintf(stderr, "ERROR: [TP2] prefill cur_pos mismatch (%d/%d expected %d)\n",
+                         r0->cur_pos, r1->cur_pos, cur_pos);
+            fail_abort("prefill cur_pos mismatch");
+        }
+        std::vector<int64_t> hist = prompt_ids;
+        std::vector<int64_t> out;
+        out.reserve(max_new);
+        auto is_stop = [&](int64_t t) {
+            return std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end();
+        };
+        out.push_back(anchor);
+        hist.push_back(anchor);
+        if (stream_tokens) { std::printf("T %lld\n", (long long)anchor); std::fflush(stdout); }
+        if (is_stop(anchor) || max_new <= 1) {
+            quit_workers();
+            print_phase_timing();
+            dec_sec = 1e-9; avg_accept = 1.0;
+            return out;
+        }
+
+        std::vector<int> df_extra_tiles;
+        std::unordered_set<int> df_extra_tile_set;
+        bool df_extra_dirty = true;
+        const bool df_extra_on = r1->has_dflash && r1->is_sm75 && r1->df_vocab_limit > 0 &&
+            r1->df_vocab_limit < VOCAB_SIZE && r1->d_df_extra_tiles != nullptr &&
+            r1->d_df_num_extra != nullptr;
+        auto add_df_extra = [&](int64_t tok) {
+            if (!df_extra_on || r1->sm75_no_extra_mode) return;
+            if (tok < r1->df_vocab_limit || tok >= VOCAB_SIZE) return;
+            if (tok >= 248032 && tok < 248096) return;
+            int tile = (int)(tok >> 4);
+            if (df_extra_tiles.size() < 512 && df_extra_tile_set.insert(tile).second) {
+                df_extra_tiles.push_back(tile);
+                df_extra_dirty = true;
+            }
+        };
+        auto flush_df_extra = [&]() {
+            if (!df_extra_on || !df_extra_dirty) return;
+            int n = (int)df_extra_tiles.size();
+            if (n > 0) std::memcpy(r1->h_df_extra_tiles, df_extra_tiles.data(), (size_t)n * sizeof(int));
+            *r1->h_df_num_extra = n;
+            ctl->extra_dirty = 1;
+            df_extra_dirty = false;
+        };
+        for (int64_t t : prompt_ids) add_df_extra(t);
+        add_df_extra(anchor);
+        // NOTE: do not flush here. flush_df_extra() clears df_extra_dirty and
+        // only stages the tiles in pinned host memory; the loop-top flush sets
+        // ctl->extra_dirty=1 for the CMD_DRAFT H2D. Flushing here and then
+        // zeroing extra_dirty at loop top silently dropped the initial
+        // prompt tiles on device (EXP-013 fix 1).
+        // EXP-013 P0-4 recovery snapshots the initial shortlist so a
+        // deterministic replay rewind restores it exactly.
+        const std::vector<int> init_df_extra_tiles = df_extra_tiles;
+        const std::unordered_set<int> init_df_extra_tile_set = df_extra_tile_set;
+        bool replaying = false;
+        std::vector<int64_t> replay_saved_out;
+
+        const bool use_sampling = false;
+        const bool use_prompt_lookup = false;
+        const bool leaf_bc = r1->is_sm75 && (r1->sm75_verify_T <= 0) && !r1->sm75_teach_mode &&
+                             (r1->sm75_leaf_mode >= 1) && r1->has_dflash &&
+                             !use_prompt_lookup && !use_sampling && r1->kv_mode == 1;
+        const char* trace = std::getenv("Q4SM_SM75_TRACE_VERIFY");
+        const bool trace_verify = trace && !std::strcmp(trace, "1");
+        const char* ctrace_env = std::getenv("Q4SM_TP2_DF_TRACE");
+        const bool ctl_trace = ctrace_env && !std::strcmp(ctrace_env, "1");
+        int steps = 0, total_acc = 0;
+        // P0-4 recovery rewinds steps/total_acc; snapshot the engine-side
+        // window counters too so TP2_DFLASH2_STATS stays on the same
+        // confirmed-steps basis (failed + replayed windows not double counted).
+        uint64_t stat_conf_T0[9];
+        for (int t = 0; t < 9; ++t) stat_conf_T0[t] = r1->sm75_conf_T_counts[t];
+        const uint64_t stat_leaf0 = r1->sm75_leaf_steps;
+        const uint64_t stat_tree0 = r1->sm75_leaf_tree_steps;
+        const uint64_t stat_side_sel0 = r1->sm75_leaf_side_selected;
+        const uint64_t stat_side_acc_s0 = r1->sm75_leaf_side_accepted_steps;
+        const uint64_t stat_side_acc_n0 = r1->sm75_leaf_side_accepted_nodes;
+        int sm75_cur_T = (r1->sm75_verify_T <= 0) ? 4 : 8;
+        double sm75_acc_ema = 0.0;
+        int sm75_adapt_steps = 0;
+        // EXP-013 P1-5: seed prev_seq from the prefill snapshot so the first
+        // verify window's +122 meeting delta is checked like every other.
+        unsigned long long prev_seq[2] = {prefill_seq[0], prefill_seq[1]};
+        double td0 = now_sec();
+        bool have_draft = false;  // draft already computed by fused CMD_COMMIT_DRAFT
+        while ((int)out.size() < max_new && cur_pos + 1 < max_seq) {
+            if (!have_draft) {
+                ctl->extra_dirty = 0;
+                flush_df_extra();
+                ctl->epoch = steps;
+                ctl->anchor = anchor;
+                ctl->base_pos = cur_pos;
+                ctl->leaf_sel_now = leaf_bc ? 1 : 0;
+                if (!run_phase(CMD_DRAFT)) break;
+            }
+            have_draft = false;
+            const int win_epoch = ctl->epoch;
+            const int win_base = ctl->base_pos;
+            const int64_t win_anchor = ctl->anchor;
+            int64_t host_block[8];
+            std::memcpy(host_block, ctl->draft_block, sizeof(host_block));
+            int Tsel_raw = ctl->verify_len[0];
+            int64_t draft_blk[8];
+            std::memcpy(draft_blk, host_block, sizeof(draft_blk));
+            bool leaf_tree_step = false;
+            bool leaf_node_is_side[8] = {false,false,false,false,false,false,false,false};
+            int leaf_side_selected_count = 0;
+            int T_exec = 0, T_use = 0, step_T = 0;
+            bool sparse_step = false;
+            TreeSpecIQ tree_h{};
+            auto prepare_linear = [&](int T_in) {
+                bool sp = (cur_pos >= 2051);
+                int Te = std::min(T_in, max_seq - cur_pos - 1);
+                if (Te < 1) Te = 1;
+                int Tu = sp ? Te : std::min(Te, 2051 - cur_pos);
+                Tu = std::min(Tu, max_new - (int)out.size());
+                if (Tu < 1) Tu = 1;
+                T_exec = Te; T_use = Tu; sparse_step = sp;
+            };
+            if (leaf_bc) {
+                int Tsel = Tsel_raw;
+                if (!(Tsel == 2 || Tsel == 4 || Tsel == 6 || Tsel == 8)) Tsel = 8;
+                int chosenT = 8;
+                TreeSpecIQ th{};
+                int64_t tree_tokens[8] = {0,0,0,0,0,0,0,0};
+                bool has_side = false;
+                bool node_is_side[8] = {false,false,false,false,false,false,false,false};
+                leaf_build_tree(ctl->verify_len, host_block, r1->sm75_leaf_mode,
+                                chosenT, th, tree_tokens, has_side, node_is_side);
+                bool safe_bounds = (cur_pos + 8 <= 2051) &&
+                                   (max_new - (int)out.size() >= 8) &&
+                                   (cur_pos + 8 < max_seq);
+                bool can_tree = has_side && (chosenT == 4 || chosenT == 6 || chosenT == 8) && safe_bounds;
+                bool can_linear_chosen = (!has_side) && safe_bounds &&
+                                          (chosenT == 2 || chosenT == 4 || chosenT == 6 || chosenT == 8);
+                step_T = Tsel;
+                if (can_tree) {
+                    T_exec = chosenT; T_use = chosenT; step_T = chosenT;
+                    sparse_step = false;
+                    leaf_tree_step = true;
+                    tree_h = th;
+                    for (int k = 0; k < T_exec; ++k) {
+                        draft_blk[k] = tree_tokens[k];
+                        leaf_node_is_side[k] = node_is_side[k];
+                        if (node_is_side[k]) leaf_side_selected_count++;
+                    }
+                } else if (can_linear_chosen) {
+                    step_T = chosenT;
+                    prepare_linear(chosenT);
+                } else {
+                    prepare_linear(Tsel);
+                }
+                r1->sm75_leaf_steps++;
+                r1->sm75_conf_T_counts[step_T]++;
+            } else {
+                int T_req = (r1->sm75_verify_T > 0) ? r1->sm75_verify_T : sm75_cur_T;
+                if (r1->sm75_conf_T_mode && r1->sm75_verify_T <= 0) {
+                    int Tsel = Tsel_raw;
+                    if (Tsel == 2 || Tsel == 4 || Tsel == 6 || Tsel == 8) {
+                        T_req = Tsel;
+                        r1->sm75_conf_T_counts[Tsel]++;
+                    }
+                }
+                step_T = T_req;
+                prepare_linear(T_req);
+            }
+            ctl->T_exec = T_exec;
+            ctl->T_use = T_use;
+            ctl->sparse = sparse_step ? 1 : 0;
+            ctl->tree = leaf_tree_step ? 1 : 0;
+            std::memcpy(ctl->tok, draft_blk, 8 * sizeof(int64_t));
+            ctl->tree_spec = tree_h;
+            if (!run_phase(CMD_VERIFY)) break;
+            check_errs("verify");
+            if (ctl->seq_after[0] != ctl->seq_after[1]) {
+                std::fprintf(stderr, "ERROR: [TP2] verify seq mismatch rank0=%llu rank1=%llu\n",
+                             (unsigned long long)ctl->seq_after[0],
+                             (unsigned long long)ctl->seq_after[1]);
+                fail_abort("verify seq mismatch");
+            }
+            {
+                // One verify forward performs exactly 122 exchange meetings on
+                // each rank (40 layers x O/GU/DN + PLE + LM); any other delta
+                // means the ranks executed different meeting sequences.
+                unsigned long long dsq0 = ctl->seq_after[0] - prev_seq[0];
+                unsigned long long dsq1 = ctl->seq_after[1] - prev_seq[1];
+                if (dsq0 != 122 || dsq1 != 122) {
+                    std::fprintf(stderr, "ERROR: [TP2] verify seq delta mismatch "
+                                         "rank0=%llu rank1=%llu (expected +122)\n", dsq0, dsq1);
+                    fail_abort("verify seq delta mismatch");
+                }
+            }
+            int64_t verify_ids[8] = {0,0,0,0,0,0,0,0};
+            for (int k = 0; k < T_exec; ++k) {
+                verify_ids[k] = ctl->verify_ids[0][k];
+                if (ctl->verify_ids[0][k] != ctl->verify_ids[1][k]) {
+                    std::fprintf(stderr, "ERROR: [TP2] verify ID mismatch row %d: rank0=%lld rank1=%lld\n",
+                                 k, (long long)ctl->verify_ids[0][k], (long long)ctl->verify_ids[1][k]);
+                    fail_abort("verify ID mismatch");
+                }
+            }
+            int8_t h_cpath[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+            int64_t emitted[8] = {0,0,0,0,0,0,0,0};
+            int n_acc = 0;
+            if (leaf_tree_step) {
+                int cur = 0;
+                while (n_acc < T_use) {
+                    h_cpath[n_acc] = (int8_t)cur;
+                    int64_t pred = verify_ids[cur];
+                    emitted[n_acc++] = pred;
+                    if (is_stop(pred)) break;
+                    int next_c = -1;
+                    for (int c = cur + 1; c < T_use; ++c) {
+                        if ((int)tree_h.parent[c] == cur && draft_blk[c] == pred) {
+                            next_c = c;
+                            break;
+                        }
+                    }
+                    if (next_c < 0) break;
+                    cur = next_c;
+                }
+                r1->sm75_leaf_tree_steps++;
+                r1->sm75_leaf_side_selected += (uint64_t)leaf_side_selected_count;
+                bool side_acc = false;
+                int side_nodes_acc = 0;
+                for (int k = 1; k < n_acc; ++k) {
+                    int node = (int)h_cpath[k];
+                    if (node >= 0 && node < 8 && leaf_node_is_side[node]) {
+                        side_acc = true;
+                        side_nodes_acc++;
+                    }
+                }
+                if (side_acc) r1->sm75_leaf_side_accepted_steps++;
+                r1->sm75_leaf_side_accepted_nodes += (uint64_t)side_nodes_acc;
+            } else {
+                n_acc = 1;
+                for (int k = 0; k < T_use; ++k) {
+                    emitted[k] = verify_ids[k];
+                    if (is_stop(emitted[k])) break;
+                    if (k + 1 < T_use && verify_ids[k] == draft_blk[k + 1]) n_acc++;
+                    else break;
+                }
+            }
+            bool stop_flag = is_stop(emitted[n_acc - 1]);
+            // trace_verify print moved below: it now reports only after
+            // check_errs("commit") confirmed the window (EXP-013 P1).
+            ctl->n_acc = n_acc;
+            ctl->stop = stop_flag ? 1 : 0;
+            std::memcpy(ctl->cpath, h_cpath, 8 * sizeof(int8_t));
+            std::memcpy(ctl->emitted, emitted, sizeof(emitted));
+            ctl->next_anchor = emitted[n_acc - 1];
+            // EXP-013 review P1 (Stage B.1): stage this window's host-state
+            // transition separately and publish it only AFTER
+            // check_errs("commit") confirms both ranks. out/hist, cur_pos,
+            // both ranks' cur_pos/df_ctx_len, steps, the anchor variable
+            // and the draft shortlist all stay at the last confirmed
+            // prefix while CMD_COMMIT_DRAFT (and any fused draft) runs.
+            // ctl->anchor/base_pos/epoch below are merely staged worker
+            // inputs for the fused draft; they become authoritative only
+            // when the staged transition is confirmed. On failure
+            // fail_abort exits with host state untouched; the P0-4
+            // skip-commit injection likewise discards the pending window.
+            bool stopped = false;
+            std::vector<int64_t> pending_out;
+            pending_out.reserve(n_acc);
+            std::vector<int> pending_tiles;
+            std::unordered_set<int> pending_tile_set;
+            for (int k = 0; k < n_acc && (int)(out.size() + pending_out.size()) < max_new; ++k) {
+                int64_t tok = emitted[k];
+                pending_out.push_back(tok);
+                if (df_extra_on && !r1->sm75_no_extra_mode &&
+                    tok >= r1->df_vocab_limit && tok < VOCAB_SIZE &&
+                    !(tok >= 248032 && tok < 248096)) {
+                    int tile = (int)(tok >> 4);
+                    if ((int)(df_extra_tiles.size() + pending_tiles.size()) < 512 &&
+                        df_extra_tile_set.find(tile) == df_extra_tile_set.end() &&
+                        pending_tile_set.insert(tile).second) {
+                        pending_tiles.push_back(tile);
+                    }
+                }
+                if (is_stop(tok)) { stopped = true; break; }
+            }
+            const int pending_next_pos = cur_pos + n_acc;
+            const int64_t pending_anchor = emitted[n_acc - 1];
+            const bool continue_after = !stopped && (int)(out.size() + pending_out.size()) < max_new &&
+                                        pending_next_pos + 1 < max_seq;
+            const bool inject_this_window = (inject_skip_window >= 0 && !inject_fired &&
+                                             steps == inject_skip_window &&
+                                             (inject_skip_rank == 0 || inject_skip_rank == 1));
+            ctl->inject_skip_commit = inject_this_window ? inject_skip_rank : -1;
+            ctl->draft_next = 0;
+            bool fused_flushed = false;
+            if (continue_after && !r1->tp2_no_fuse_draft && !inject_this_window) {
+                ctl->extra_dirty = 0;
+                if (df_extra_on && r1->h_df_extra_tiles != nullptr && r1->h_df_num_extra != nullptr &&
+                    (!pending_tiles.empty() || df_extra_dirty)) {
+                    // Stage the effective shortlist (authoritative + pending)
+                    // in pinned host memory for the fused draft WITHOUT
+                    // merging the pending tiles into host state yet.
+                    int n_tot = (int)(df_extra_tiles.size() + pending_tiles.size());
+                    if (!df_extra_tiles.empty())
+                        std::memcpy(r1->h_df_extra_tiles, df_extra_tiles.data(),
+                                    df_extra_tiles.size() * sizeof(int));
+                    if (!pending_tiles.empty())
+                        std::memcpy(r1->h_df_extra_tiles + df_extra_tiles.size(),
+                                    pending_tiles.data(), pending_tiles.size() * sizeof(int));
+                    *r1->h_df_num_extra = n_tot;
+                    ctl->extra_dirty = 1;
+                    fused_flushed = true;
+                }
+                ctl->epoch = steps + 1;
+                ctl->anchor = pending_anchor;
+                ctl->base_pos = pending_next_pos;
+                ctl->leaf_sel_now = leaf_bc ? 1 : 0;
+                ctl->draft_next = 1;
+            }
+            if (!run_phase(CMD_COMMIT_DRAFT)) break;
+            const bool commit_errs_bad = ctl->errs[0][0] || ctl->errs[0][1] || ctl->errs[1][0] || ctl->errs[1][1];
+            if (inject_this_window && commit_errs_bad) {
+                // EXP-013 P0-4 recovery: the peer rank already committed
+                // locally, the injected rank did not. Host state is still
+                // at the confirmed prefix (pending window discarded, no
+                // leaked step). Rebuild BOTH ranks by re-prefilling the
+                // confirmed prefix, then re-execute this window.
+                inject_fired = true;
+                std::fprintf(stderr, "[TP2][RECOVER] partial commit at window=%d: rank%d committed, rank%d skipped; discarding pending %zu token(s); rewinding both ranks to the confirmed prefix (confirmed_out=%zu cur_pos=%d)\n",
+                             steps, inject_skip_rank ^ 1, inject_skip_rank,
+                             pending_out.size(), out.size(), cur_pos);
+                std::fflush(stderr);
+                // Deterministic replay recovery: re-prefill the ORIGINAL
+                // prompt (bitwise the clean run's initial state — a
+                // re-prefill of the confirmed hist is NOT equivalent,
+                // prefill-shaped batches numerics differ from the
+                // verify-shaped incremental state), then let the main
+                // loop replay the confirmed windows through the identical
+                // draft/verify/commit path. Host state rewinds to
+                // just-after-initial-prefill; the saved confirmed prefix
+                // is compared token-for-token at replay catch-up.
+                replay_saved_out = out;
+                if (!run_phase(CMD_RECOVER_PREFILL)) break;
+                check_errs("recover-prefill");
+                if (ctl->seq_after[0] != ctl->seq_after[1]) {
+                    std::fprintf(stderr, "ERROR: [TP2] recover seq mismatch rank0=%llu rank1=%llu\n",
+                                 (unsigned long long)ctl->seq_after[0],
+                                 (unsigned long long)ctl->seq_after[1]);
+                    fail_abort("recover seq mismatch");
+                }
+                if (ctl->anchor_out[0] != ctl->anchor_out[1]) {
+                    std::fprintf(stderr, "ERROR: [TP2] recover anchor mismatch rank0=%lld rank1=%lld\n",
+                                 (long long)ctl->anchor_out[0], (long long)ctl->anchor_out[1]);
+                    fail_abort("recover anchor mismatch");
+                }
+                if (r0->cur_pos != (int)prompt_ids.size() || r1->cur_pos != (int)prompt_ids.size()) {
+                    std::fprintf(stderr, "ERROR: [TP2] recover cur_pos mismatch (%d/%d expected %zu)\n",
+                                 r0->cur_pos, r1->cur_pos, prompt_ids.size());
+                    fail_abort("recover cur_pos mismatch");
+                }
+                if (ctl->anchor_out[0] != replay_saved_out[0]) {
+                    std::fprintf(stderr, "ERROR: [TP2] recover anchor_out=%lld != initial anchor=%lld\n",
+                                 (long long)ctl->anchor_out[0], (long long)replay_saved_out[0]);
+                    fail_abort("recover anchor_out mismatch");
+                }
+                std::fprintf(stderr, "[TP2][RECOVER] both ranks restored from confirmed prefix; replay prefill anchor_out=%lld initial_anchor=%lld match=%d seq=[%llu,%llu]; deterministic replay of %zu confirmed token(s), then live generation\n",
+                             (long long)ctl->anchor_out[0], (long long)replay_saved_out[0],
+                             (int)(ctl->anchor_out[0] == replay_saved_out[0]),
+                             (unsigned long long)ctl->seq_after[0],
+                             (unsigned long long)ctl->seq_after[1],
+                             replay_saved_out.size());
+                std::fflush(stderr);
+                // Rewind host state to just-after-initial-prefill.
+                anchor = replay_saved_out[0];
+                out.clear();
+                out.push_back(anchor);
+                hist = prompt_ids;
+                hist.push_back(anchor);
+                cur_pos = (int)prompt_ids.size();
+                r0->cur_pos = r1->cur_pos = cur_pos;
+                r0->df_ctx_len = r1->df_ctx_len = cur_pos;
+                steps = 0;
+                total_acc = 0;
+                for (int t = 0; t < 9; ++t) r1->sm75_conf_T_counts[t] = stat_conf_T0[t];
+                r1->sm75_leaf_steps = stat_leaf0;
+                r1->sm75_leaf_tree_steps = stat_tree0;
+                r1->sm75_leaf_side_selected = stat_side_sel0;
+                r1->sm75_leaf_side_accepted_steps = stat_side_acc_s0;
+                r1->sm75_leaf_side_accepted_nodes = stat_side_acc_n0;
+                sm75_cur_T = (r1->sm75_verify_T <= 0) ? 4 : 8;
+                sm75_acc_ema = 0.0;
+                sm75_adapt_steps = 0;
+                df_extra_tiles = init_df_extra_tiles;
+                df_extra_tile_set = init_df_extra_tile_set;
+                df_extra_dirty = true;  // recovery prefill reset the device shortlist; loop-top flush restages host tiles
+                prev_seq[0] = ctl->seq_after[0];
+                prev_seq[1] = ctl->seq_after[1];
+                have_draft = false;
+                replaying = true;
+                if (out.size() >= replay_saved_out.size()) {
+                    // Injection at window 0: the confirmed prefix is just
+                    // the anchor, already rebuilt by the rewind; no replay
+                    // windows are needed (the in-loop catch-up check would
+                    // otherwise fire only after overshooting window 0).
+                    replaying = false;
+                    std::fprintf(stderr, "[TP2][RECOVER] replay catch-up: rebuilt prefix matches confirmed prefix (%zu tokens, window-0 injection, no replay windows needed); resuming live generation\n",
+                                 out.size());
+                    std::fflush(stderr);
+                }
+                continue;
+            }
+            check_errs("commit");
+            const bool was_replaying = replaying;
+            // CONFIRM: both ranks acknowledged the commit; publish the
+            // staged transition into host state.
+            for (int64_t tok : pending_out) {
+                out.push_back(tok);
+                hist.push_back(tok);
+            }
+            for (int tile : pending_tiles) {
+                df_extra_tile_set.insert(tile);
+                df_extra_tiles.push_back(tile);
+            }
+            df_extra_dirty = fused_flushed ? false : (df_extra_dirty || !pending_tiles.empty());
+            cur_pos = pending_next_pos;
+            r0->cur_pos = r1->cur_pos = cur_pos;
+            r0->df_ctx_len = r1->df_ctx_len = cur_pos;
+            steps++;
+            total_acc += n_acc;
+            anchor = pending_anchor;
+            if (trace_verify) {
+                printf("SM75_VERIFY source=draft pos=%d eligible=%d commit=%d stop=%d\n",
+                       win_base, T_exec, n_acc, (int)stop_flag);
+                fflush(stdout);
+            }
+            if (ctl->draft_next) have_draft = true;
+            if (ctl_trace) {
+                unsigned long long ds0 = ctl->seq_after[0] - prev_seq[0];
+                unsigned long long ds1 = ctl->seq_after[1] - prev_seq[1];
+                printf("TP2CTL {\"epoch\":%d,\"base_pos\":%d,\"anchor\":%lld,\"T_exec\":%d,\"T_use\":%d,"
+                       "\"sparse\":%d,\"tree\":%d,\"n_acc\":%d,\"stop\":%d,\"next_anchor\":%lld,"
+                       "\"path\":[%d,%d,%d,%d,%d,%d,%d,%d],\"emitted\":[%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld],"
+                       "\"seq\":[%llu,%llu],\"seq_delta\":[%llu,%llu]}\n",
+                       win_epoch, win_base, (long long)win_anchor, T_exec, T_use,
+                       ctl->sparse, ctl->tree, n_acc, ctl->stop, (long long)ctl->next_anchor,
+                       (int)ctl->cpath[0], (int)ctl->cpath[1], (int)ctl->cpath[2], (int)ctl->cpath[3],
+                       (int)ctl->cpath[4], (int)ctl->cpath[5], (int)ctl->cpath[6], (int)ctl->cpath[7],
+                       (long long)emitted[0], (long long)emitted[1], (long long)emitted[2], (long long)emitted[3],
+                       (long long)emitted[4], (long long)emitted[5], (long long)emitted[6], (long long)emitted[7],
+                       (unsigned long long)ctl->seq_after[0], (unsigned long long)ctl->seq_after[1],
+                       ds0, ds1);
+                fflush(stdout);
+            }
+            prev_seq[0] = ctl->seq_after[0];
+            prev_seq[1] = ctl->seq_after[1];
+            if (r1->sm75_verify_T <= 0 && !r1->sm75_conf_T_mode && !leaf_bc) {
+                if (n_acc >= sm75_cur_T && sm75_cur_T < 8) {
+                    sm75_acc_ema = (sm75_adapt_steps == 0) ? (double)n_acc
+                                                          : (0.75 * sm75_acc_ema + 0.25 * n_acc);
+                    sm75_cur_T = (sm75_cur_T == 4) ? 6 : 8;
+                } else {
+                    sm75_acc_ema = (sm75_adapt_steps == 0) ? (double)n_acc
+                                                          : (0.75 * sm75_acc_ema + 0.25 * n_acc);
+                    if (sm75_cur_T == 8) {
+                        if      (sm75_acc_ema < 2.45) sm75_cur_T = 4;
+                        else if (sm75_acc_ema < 3.15) sm75_cur_T = 6;
+                    } else if (sm75_cur_T == 6) {
+                        if      (sm75_acc_ema >= 3.0) sm75_cur_T = 8;
+                        else if (sm75_acc_ema < 2.45) sm75_cur_T = 4;
+                    } else {
+                        if (sm75_acc_ema >= 2.70) sm75_cur_T = 6;
+                    }
+                }
+                sm75_adapt_steps++;
+            }
+            if (replaying && out.size() >= replay_saved_out.size()) {
+                // EXP-013 P0-4: replayed prefix must reproduce the saved
+                // confirmed prefix token-for-token before resuming.
+                if (out != replay_saved_out) {
+                    std::fprintf(stderr, "ERROR: [TP2] recover replay prefix mismatch (rebuilt %zu tokens vs confirmed %zu)\n",
+                                 out.size(), replay_saved_out.size());
+                    fail_abort("recover replay prefix mismatch");
+                }
+                replaying = false;
+                std::fprintf(stderr, "[TP2][RECOVER] replay catch-up: rebuilt prefix matches confirmed prefix (%zu tokens); resuming live generation\n",
+                             out.size());
+                std::fflush(stderr);
+            }
+            if (stream_tokens && !was_replaying && !pending_out.empty()) {
+                printf("T ");
+                for (size_t k = 0; k < pending_out.size(); ++k)
+                    printf("%s%lld", (k > 0) ? "," : "", (long long)pending_out[k]);
+                printf("\n");
+                fflush(stdout);
+            }
+            if (stopped) break;
+        }
+        if (replaying && out != replay_saved_out) {
+            // Replay diverged and the loop ended (stop/max_new/max_seq)
+            // before catch-up: never return an unverified rebuilt prefix.
+            std::fprintf(stderr, "ERROR: [TP2] recover replay incomplete: loop ended before catch-up (rebuilt %zu vs confirmed %zu tokens)\n",
+                         out.size(), replay_saved_out.size());
+            fail_abort("recover replay incomplete");
+        }
+        double dec_end = now_sec();
+        quit_workers();
+        print_phase_timing();
+        dec_sec = dec_end - td0;
+        avg_accept = (steps > 0) ? ((double)total_acc / steps) : 1.0;
+        spec_steps += (uint64_t)steps;
+        spec_acc += (uint64_t)total_acc;
+        return out;
+    }
+
+    struct PromptRes {
+        double pf_sec = 0.0, dec_sec = 0.0;
+        std::vector<int64_t> out;
+    };
+
+    void run_prompt(const std::vector<int64_t>& prompt, int max_new,
+                    const std::vector<int64_t>& stop_ids, double& pf_sec, double& dec_sec,
+                    std::vector<int64_t>& out) {
+        PromptRes res[2];
+        std::thread thr[2];
+        for (int r = 0; r < 2; ++r) {
+            thr[r] = std::thread([&, r]() {
+                if (pp2_bind_thread_to_numa_node(nodes[r], r == 0 ? "tp2 rank0" : "tp2 rank1", false) < 0)
+                    std::exit(1);
+                CUDA_CHECK(cudaSetDevice(r));
+                res[r].out = ranks[r]->generate_nospec(prompt, max_new, stop_ids,
+                                                       res[r].pf_sec, res[r].dec_sec, false);
+            });
+        }
+        thr[0].join();
+        thr[1].join();
+        if (res[0].out != res[1].out) {
+            size_t n = std::min(res[0].out.size(), res[1].out.size());
+            size_t first = 0;
+            while (first < n && res[0].out[first] == res[1].out[first]) ++first;
+            std::fprintf(stderr, "ERROR: [TP2] rank0/rank1 output mismatch at index %zu "
+                                 "(len %zu/%zu)\n", first, res[0].out.size(), res[1].out.size());
+            std::fflush(stderr);
+            std::exit(1);
+        }
+        out = res[0].out;
+        pf_sec = res[0].pf_sec;
+        dec_sec = res[0].dec_sec;
+    }
+};
+
+// ============================================================================
 // CLI Driver
 // ============================================================================
 static std::vector<int64_t> parse_i64_csv(const std::string& s) {
@@ -5029,6 +8788,9 @@ int main(int argc, char** argv) {
     bool embed_uva = false;
     bool serve_stdin = false;
     bool allow_sampling = false;
+    bool pp2 = false;
+    bool tp2 = false;
+    bool pp2_overlap = false;
     q4_sample::SampleConfig sample_cfg;
 
     for (int i = 1; i < argc; ++i) {
@@ -5066,6 +8828,9 @@ int main(int argc, char** argv) {
         else if (a == "--embed-uva")       embed_uva    = true;
         else if (a == "--serve-stdin")     serve_stdin  = true;
         else if (a == "--allow-sampling")  allow_sampling = true;
+        else if (a == "--pp2")             pp2          = true;
+        else if (a == "--tp2")             tp2          = true;
+        else if (a == "--pp2-overlap")     pp2_overlap  = true;
         else if (a == "--temp")            { sample_cfg.temp = std::stof(next()); if (sample_cfg.temp > 0.0f) allow_sampling = true; }
         else if (a == "--top-p")           sample_cfg.top_p = std::stof(next());
         else if (a == "--top-k")           sample_cfg.top_k = cli_int("--top-k");
@@ -5087,6 +8852,15 @@ int main(int argc, char** argv) {
             else if (km == "int4") kv_mode = 2;
             else                   kv_mode = -1;
         }
+    }
+
+    if (pp2_overlap && !pp2) {
+        std::fprintf(stderr, "ERROR: --pp2-overlap requires --pp2\n");
+        return 1;
+    }
+    if (pp2 && tp2) {
+        std::fprintf(stderr, "ERROR: --pp2 and --tp2 are mutually exclusive\n");
+        return 1;
     }
 
     {
@@ -5116,6 +8890,385 @@ int main(int argc, char** argv) {
         }
         use_tree = false;
         df_conf = 0.0f;
+    }
+
+    if (pp2) {
+        auto pp2_fail = [](const std::string& msg) -> int {
+            std::fprintf(stderr, "ERROR: %s\n", msg.c_str());
+            return 1;
+        };
+        if (!(cli_prop.major == 7 && cli_prop.minor == 5))
+            return pp2_fail("--pp2 currently supports sm_75 only");
+        const bool pp2_dflash = (mode == "dflash2");
+        if (mode == "nospec") {
+            if (!dflash_path.empty())
+                return pp2_fail("--pp2 --mode nospec does not accept --dflash");
+        } else if (mode == "dflash2") {
+            if (dflash_path.empty())
+                return pp2_fail("--pp2 --mode dflash2 requires --dflash");
+        } else {
+            return pp2_fail("--pp2 supports --mode nospec or --mode dflash2 only (hybrid unsupported)");
+        }
+        if (!cvec_path.empty())
+            return pp2_fail("--pp2 prototype does not support --cvec");
+        if (serve_stdin)
+            return pp2_fail("--pp2 prototype does not support --serve-stdin (use --ids-file)");
+        if (profile_step || !dump_prof.empty() || !dump_logits.empty())
+            return pp2_fail("--pp2 prototype does not support profiling/logits dumps");
+        if (allow_sampling || sample_cfg.temp != 0.0f)
+            return pp2_fail("--pp2 prototype requires greedy temp=0 (sampling unsupported)");
+        if (kv_mode != 1)
+            return pp2_fail("--pp2 prototype requires --kv int8");
+        if (!embed_uva)
+            return pp2_fail("--pp2 prototype requires --embed-uva");
+        if (max_seq != 65536)
+            return pp2_fail("--pp2 prototype requires --max-seq 65536");
+        if (ids_file.empty())
+            return pp2_fail("--pp2 prototype requires --ids-file");
+        if (!ids_list_str.empty())
+            return pp2_fail("--pp2 prototype does not support --ids-list");
+        int pp2_dev_count = 0;
+        CUDA_CHECK(cudaGetDeviceCount(&pp2_dev_count));
+        if (pp2_dev_count < 2)
+            return pp2_fail("--pp2 requires two visible CUDA devices (CUDA_VISIBLE_DEVICES=0,1)");
+        const int node0 = gpu_numa_node_for_device(0);
+        const int node1 = gpu_numa_node_for_device(1);
+        if (node0 < 0 || node1 < 0)
+            return pp2_fail("--pp2 cannot resolve GPU NUMA nodes from PCI sysfs");
+        auto s0 = std::make_unique<Qwen4IQEngine>();
+        auto s1 = std::make_unique<Qwen4IQEngine>();
+        auto pp2_configure = [&](Qwen4IQEngine* e, int stage) {
+            e->serve_stdin_mode = false;
+            e->df_vocab_limit = df_vocab;
+            e->use_tree = false;
+            e->df_conf_thresh = 0.0f;
+            e->disable_wy = no_wy;
+            e->force_embed_uva = embed_uva;
+            e->enable_sampling = false;
+            e->sample_cfg = sample_cfg;
+            e->pp2_stage_mode = true;
+            e->pp2_stage = stage;
+            e->pp2_verify_only = (stage == 0 && pp2_dflash);
+            e->pp2_layer_begin = (stage == 0) ? 0 : Qwen4IQEngine::PP2_SPLIT_LAYER;
+            e->pp2_layer_end = (stage == 0) ? Qwen4IQEngine::PP2_SPLIT_LAYER : NUM_LAYERS;
+        };
+        std::thread init_stage0([&]() {
+            if (pp2_bind_thread_to_numa_node(node0, "stage0 init") < 0) std::exit(1);
+            CUDA_CHECK(cudaSetDevice(0));
+            pp2_configure(s0.get(), 0);
+            s0->init(model_path, ple_path, dflash_path, cvec_path, exp_prof,
+                     max_seq, kv_mode, vram_res, force_vram, cvec_scale);
+        });
+        init_stage0.join();
+        std::thread init_stage1([&]() {
+            if (pp2_bind_thread_to_numa_node(node1, "stage1 init") < 0) std::exit(1);
+            CUDA_CHECK(cudaSetDevice(1));
+            pp2_configure(s1.get(), 1);
+            s1->init(model_path, ple_path, dflash_path, cvec_path, exp_prof,
+                     max_seq, kv_mode, vram_res, force_vram, cvec_scale);
+        });
+        init_stage1.join();
+        if (pp2_bind_thread_to_numa_node(node0, "control thread") < 0)
+            return pp2_fail("--pp2 failed to bind control thread to GPU0 NUMA node");
+        for (int d = 0; d < 2; ++d) {
+            CUDA_CHECK(cudaSetDevice(d));
+            size_t free_b = 0, total_b = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+            std::printf("[PP2] VRAM after init device=%d used=%.2f/%.2f GiB free=%.2f GiB\n",
+                        d, (total_b - free_b) / 1073741824.0,
+                        total_b / 1073741824.0, free_b / 1073741824.0);
+        }
+        PP2Runner runner(s0.get(), s1.get(), pp2_overlap, pp2_dflash);
+        runner.init();
+        std::printf("PP2_ACTIVE split=20+20 %s sm75 overlap=%d p2p=%d\n",
+                    pp2_dflash ? "dflash2" : "nospec", (int)pp2_overlap, (int)runner.p2p_enabled);
+        std::fflush(stdout);
+
+        std::vector<int64_t> pp2_stop_ids = parse_i64_csv(stop_str);
+        std::ifstream pp2_ifs(ids_file);
+        if (!pp2_ifs)
+            return pp2_fail("--pp2 cannot open --ids-file " + ids_file);
+        std::vector<std::vector<int64_t>> pp2_prompts;
+        std::string pp2_line;
+        while (std::getline(pp2_ifs, pp2_line)) {
+            if (!pp2_line.empty()) pp2_prompts.push_back(parse_i64_csv(pp2_line));
+        }
+        if (pp2_prompts.empty())
+            return pp2_fail("--pp2 --ids-file is empty");
+        for (size_t pi = 0; pi < pp2_prompts.size(); ++pi) {
+            std::string verr;
+            if (!validate_prompt_ids(pp2_prompts[pi], max_seq, VOCAB_SIZE, verr)) {
+                std::fprintf(stderr, "ERROR: --pp2 prompt %zu: %s\n", pi, verr.c_str());
+                return 1;
+            }
+        }
+        for (size_t pi = 0; pi < pp2_prompts.size(); ++pi) {
+            const auto& pr = pp2_prompts[pi];
+            std::printf("=== PROMPT_IDX %zu (%zu tokens) ===\n", pi, pr.size());
+            if (pp2_dflash) {
+                double pf_s = 0.0, dec_s = 0.0, avg_acc = 1.0;
+                const uint64_t steps_before = runner.spec_steps;
+                const uint64_t acc_before = runner.spec_acc;
+                std::vector<int64_t> out = runner.generate_spec(
+                    pr, max_new, pp2_stop_ids, pf_s, dec_s, avg_acc, false);
+                const uint64_t psteps = runner.spec_steps - steps_before;
+                const uint64_t pacc = runner.spec_acc - acc_before;
+                const double dec_tps = (out.size() > 1) ? ((double)(out.size() - 1) / dec_s) : 0.0;
+                const double pf_tps = (pf_s > 0.0) ? ((double)pr.size() / pf_s) : 0.0;
+                std::printf("[PP2_DFLASH2_PROMPT] idx=%zu steps=%llu acc=%llu avg=%.4f\n",
+                            pi, (unsigned long long)psteps, (unsigned long long)pacc,
+                            psteps ? (double)pacc / (double)psteps : 1.0);
+                std::printf("[DFLASH2] %zu tokens | %.1f tok/s | avg_accept=%.3f | prefill=%.1f tok/s (ttft=%.3fs) | first 16 ids:",
+                            out.size(), dec_tps, avg_acc, pf_tps, pf_s);
+                for (size_t k = 0; k < std::min<size_t>(16, out.size()); ++k)
+                    std::printf(" %lld", (long long)out[k]);
+                std::printf("\nALL_DFLASH2_IDS:");
+                for (size_t k = 0; k < out.size(); ++k)
+                    std::printf("%s%lld", k ? "," : "", (long long)out[k]);
+                std::printf("\n");
+            } else {
+                double pf_s = 0.0, dec_s = 0.0;
+                std::vector<int64_t> out = runner.generate_nospec(
+                    pr, max_new, pp2_stop_ids, pf_s, dec_s, false);
+                const double dec_tps = (out.size() > 1) ? ((double)(out.size() - 1) / dec_s) : 0.0;
+                const double pf_tps = (pf_s > 0.0) ? ((double)pr.size() / pf_s) : 0.0;
+                std::printf("[NOSPEC]  %zu tokens | %.1f tok/s | prefill=%.1f tok/s (ttft=%.3fs) | first 16 ids:",
+                            out.size(), dec_tps, pf_tps, pf_s);
+                for (size_t k = 0; k < std::min<size_t>(16, out.size()); ++k)
+                    std::printf(" %lld", (long long)out[k]);
+                std::printf("\nALL_NOSPEC_IDS:");
+                for (size_t k = 0; k < out.size(); ++k)
+                    std::printf("%s%lld", k ? "," : "", (long long)out[k]);
+                std::printf("\n");
+            }
+            std::fflush(stdout);
+        }
+        if (pp2_dflash) {
+            unsigned long long tot = 0;
+            for (int t = 0; t < 9; ++t) tot += s1->sm75_conf_T_counts[t];
+            std::printf("[PP2_DFLASH2_STATS] steps=%llu total_acc=%llu avg_accept=%.4f "
+                        "leaf_steps=%llu tree_steps=%llu "
+                        "side_selected=%llu side_accepted_steps=%llu side_accepted_nodes=%llu "
+                        "T2=%llu T4=%llu T6=%llu T8=%llu T_total=%llu "
+                        "graphs=%d t2=%d t4=%d t6=%d t8=%d tree4=%d tree6=%d tree8=%d eager=%d "
+                        "stage0_drafter=%d stage1_drafter=%d\n",
+                        (unsigned long long)runner.spec_steps,
+                        (unsigned long long)runner.spec_acc,
+                        runner.spec_steps ? (double)runner.spec_acc / (double)runner.spec_steps : 1.0,
+                        (unsigned long long)s1->sm75_leaf_steps,
+                        (unsigned long long)s1->sm75_leaf_tree_steps,
+                        (unsigned long long)s1->sm75_leaf_side_selected,
+                        (unsigned long long)s1->sm75_leaf_side_accepted_steps,
+                        (unsigned long long)s1->sm75_leaf_side_accepted_nodes,
+                        (unsigned long long)s1->sm75_conf_T_counts[2],
+                        (unsigned long long)s1->sm75_conf_T_counts[4],
+                        (unsigned long long)s1->sm75_conf_T_counts[6],
+                        (unsigned long long)s1->sm75_conf_T_counts[8],
+                        tot,
+                        (int)!s1->sm75_eager_verify,
+                        (int)(s1->graph_t2_dense != nullptr),
+                        (int)(s1->graph_t4_dense != nullptr),
+                        (int)(s1->graph_t6_dense != nullptr),
+                        (int)(s1->graph_t8_dense != nullptr),
+                        (int)(s1->graph_t4_tree_dense != nullptr),
+                        (int)(s1->graph_t6_tree_dense != nullptr),
+                        (int)(s1->graph_t8_tree_dense != nullptr),
+                        (int)s1->sm75_eager_verify,
+                        (int)s0->has_dflash, (int)s1->has_dflash);
+            std::fflush(stdout);
+        }
+        return 0;
+    }
+
+    if (tp2) {
+        auto tp2_fail = [](const std::string& msg) -> int {
+            std::fprintf(stderr, "ERROR: %s\n", msg.c_str());
+            return 1;
+        };
+        if (!(cli_prop.major == 7 && cli_prop.minor == 5))
+            return tp2_fail("--tp2 supports sm_75 only");
+        const bool tp2_dflash = (mode == "dflash2");
+        if (mode == "nospec") {
+            if (!dflash_path.empty())
+                return tp2_fail("--tp2 --mode nospec does not accept --dflash");
+        } else if (mode == "dflash2") {
+            if (dflash_path.empty())
+                return tp2_fail("--tp2 --mode dflash2 requires --dflash");
+        } else {
+            return tp2_fail("--tp2 supports --mode nospec or --mode dflash2 only");
+        }
+        if (!cvec_path.empty())
+            return tp2_fail("--tp2 does not support --cvec");
+        if (serve_stdin)
+            return tp2_fail("--tp2 does not support --serve-stdin (use --ids-file)");
+        if (profile_step || !dump_prof.empty() || !dump_logits.empty())
+            return tp2_fail("--tp2 does not support profiling/logits dumps");
+        if (allow_sampling || sample_cfg.temp != 0.0f)
+            return tp2_fail("--tp2 requires greedy temp=0 (sampling unsupported)");
+        if (kv_mode != 1)
+            return tp2_fail("--tp2 requires --kv int8");
+        if (max_seq != 65536)
+            return tp2_fail("--tp2 requires --max-seq 65536");
+        int tp2_dev_count = 0;
+        CUDA_CHECK(cudaGetDeviceCount(&tp2_dev_count));
+        if (tp2_dev_count < 2)
+            return tp2_fail("--tp2 requires two visible CUDA devices (CUDA_VISIBLE_DEVICES=0,1)");
+        const int node0 = gpu_numa_node_for_device(0);
+        const int node1 = gpu_numa_node_for_device(1);
+        if (node0 < 0 || node1 < 0)
+            return tp2_fail("--tp2 cannot resolve GPU NUMA nodes from PCI sysfs");
+
+        auto s0 = std::make_unique<Qwen4IQEngine>();
+        auto s1 = std::make_unique<Qwen4IQEngine>();
+        auto tp2_configure = [&](Qwen4IQEngine* e, int rank) {
+            e->serve_stdin_mode = false;
+            e->df_vocab_limit = df_vocab;
+            e->use_tree = false;
+            e->df_conf_thresh = 0.0f;
+            e->disable_wy = no_wy;
+            e->force_embed_uva = embed_uva;
+            e->enable_sampling = false;
+            e->sample_cfg = sample_cfg;
+            e->tp2_mode = true;
+            e->tp2_rank = rank;
+            e->tp2_verify_only = (rank == 0 && tp2_dflash);
+        };
+        std::thread init_r0([&]() {
+            if (pp2_bind_thread_to_numa_node(node0, "tp2 rank0 init") < 0) std::exit(1);
+            CUDA_CHECK(cudaSetDevice(0));
+            tp2_configure(s0.get(), 0);
+            s0->init(model_path, ple_path, dflash_path, cvec_path, exp_prof,
+                     max_seq, kv_mode, vram_res, force_vram, cvec_scale);
+        });
+        std::thread init_r1([&]() {
+            if (pp2_bind_thread_to_numa_node(node1, "tp2 rank1 init") < 0) std::exit(1);
+            CUDA_CHECK(cudaSetDevice(1));
+            tp2_configure(s1.get(), 1);
+            s1->init(model_path, ple_path, dflash_path, cvec_path, exp_prof,
+                     max_seq, kv_mode, vram_res, force_vram, cvec_scale);
+        });
+        init_r0.join();
+        init_r1.join();
+        for (int d = 0; d < 2; ++d) {
+            CUDA_CHECK(cudaSetDevice(d));
+            size_t free_b = 0, total_b = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+            std::printf("[TP2] VRAM after init device=%d used=%.2f/%.2f GiB free=%.2f GiB\n",
+                        d, (total_b - free_b) / 1073741824.0,
+                        total_b / 1073741824.0, free_b / 1073741824.0);
+        }
+        TP2Runner runner(s0.get(), s1.get());
+        runner.init();
+        std::printf("TP2_ACTIVE ranks=2 %s p2p=%d kv=int8 max_seq=65536\n",
+                    tp2_dflash ? "dflash2" : "nospec", (int)runner.p2p_enabled);
+        std::fflush(stdout);
+
+        std::vector<std::vector<int64_t>> tp2_prompts;
+        if (!ids_file.empty()) {
+            std::ifstream ifs(ids_file);
+            if (!ifs)
+                return tp2_fail("--tp2 cannot open --ids-file " + ids_file);
+            std::string line;
+            while (std::getline(ifs, line)) {
+                if (!line.empty()) tp2_prompts.push_back(parse_i64_csv(line));
+            }
+        } else if (!ids_list_str.empty()) {
+            std::stringstream ss(ids_list_str);
+            std::string item;
+            while (std::getline(ss, item, ';')) {
+                if (!item.empty()) tp2_prompts.push_back(parse_i64_csv(item));
+            }
+        } else {
+            tp2_prompts.push_back(parse_i64_csv(ids_str));
+        }
+        if (tp2_prompts.empty())
+            return tp2_fail("--tp2 prompt list is empty");
+        for (size_t pi = 0; pi < tp2_prompts.size(); ++pi) {
+            std::string verr;
+            if (!validate_prompt_ids(tp2_prompts[pi], max_seq, VOCAB_SIZE, verr)) {
+                std::fprintf(stderr, "ERROR: --tp2 prompt %zu: %s\n", pi, verr.c_str());
+                return 1;
+            }
+        }
+        std::vector<int64_t> tp2_stop_ids = parse_i64_csv(stop_str);
+        for (size_t pi = 0; pi < tp2_prompts.size(); ++pi) {
+            const auto& pr = tp2_prompts[pi];
+            std::printf("=== PROMPT_IDX %zu (%zu tokens) ===\n", pi, pr.size());
+            double pf_s = 0.0, dec_s = 0.0;
+            std::vector<int64_t> out;
+            if (tp2_dflash) {
+                double avg_acc = 1.0;
+                const uint64_t psteps = runner.spec_steps;
+                const uint64_t pacc = runner.spec_acc;
+                out = runner.generate_spec(pr, max_new, tp2_stop_ids, pf_s, dec_s, avg_acc, false);
+                const double dec_tps = (out.size() > 1) ? ((double)(out.size() - 1) / dec_s) : 0.0;
+                const double pf_tps = (pf_s > 0.0) ? ((double)pr.size() / pf_s) : 0.0;
+                const uint64_t steps = runner.spec_steps - psteps;
+                const uint64_t acc = runner.spec_acc - pacc;
+                std::printf("[TP2_DFLASH2_PROMPT] idx=%zu steps=%llu acc=%llu avg=%.4f\n",
+                            pi, (unsigned long long)steps, (unsigned long long)acc,
+                            steps ? (double)acc / (double)steps : 1.0);
+                std::printf("[DFLASH2] %zu tokens | %.1f tok/s | avg_accept=%.3f | prefill=%.1f tok/s (ttft=%.3fs) | first 16 ids:",
+                            out.size(), dec_tps, avg_acc, pf_tps, pf_s);
+                for (size_t k = 0; k < std::min<size_t>(16, out.size()); ++k)
+                    std::printf(" %lld", (long long)out[k]);
+                std::printf("\nALL_DFLASH2_IDS:");
+                for (size_t k = 0; k < out.size(); ++k)
+                    std::printf("%s%lld", k ? "," : "", (long long)out[k]);
+                std::printf("\n");
+            } else {
+                runner.run_prompt(pr, max_new, tp2_stop_ids, pf_s, dec_s, out);
+                const double dec_tps = (out.size() > 1) ? ((double)(out.size() - 1) / dec_s) : 0.0;
+                const double pf_tps = (pf_s > 0.0) ? ((double)pr.size() / pf_s) : 0.0;
+                std::printf("[NOSPEC]  %zu tokens | %.1f tok/s | prefill=%.1f tok/s (ttft=%.3fs) | first 16 ids:",
+                            out.size(), dec_tps, pf_tps, pf_s);
+                for (size_t k = 0; k < std::min<size_t>(16, out.size()); ++k)
+                    std::printf(" %lld", (long long)out[k]);
+                std::printf("\nALL_NOSPEC_IDS:");
+                for (size_t k = 0; k < out.size(); ++k)
+                    std::printf("%s%lld", k ? "," : "", (long long)out[k]);
+                std::printf("\n");
+            }
+            std::fflush(stdout);
+        }
+        if (tp2_dflash) {
+            Qwen4IQEngine* e1 = s1.get();
+            unsigned long long tot = 0;
+            for (int t = 0; t < 9; ++t) tot += e1->sm75_conf_T_counts[t];
+            std::printf("[TP2_DFLASH2_STATS] steps=%llu total_acc=%llu avg_accept=%.4f "
+                        "leaf_steps=%llu tree_steps=%llu "
+                        "side_selected=%llu side_accepted_steps=%llu side_accepted_nodes=%llu "
+                        "T2=%llu T4=%llu T6=%llu T8=%llu T_total=%llu "
+                        "graphs=%d t1v=%d t2=%d t4=%d t6=%d t8=%d tree4=%d tree6=%d tree8=%d eager=%d "
+                        "rank0_drafter=%d rank1_drafter=%d df_lm_q4=%d\n",
+                        (unsigned long long)runner.spec_steps,
+                        (unsigned long long)runner.spec_acc,
+                        runner.spec_steps ? (double)runner.spec_acc / (double)runner.spec_steps : 1.0,
+                        (unsigned long long)e1->sm75_leaf_steps,
+                        (unsigned long long)e1->sm75_leaf_tree_steps,
+                        (unsigned long long)e1->sm75_leaf_side_selected,
+                        (unsigned long long)e1->sm75_leaf_side_accepted_steps,
+                        (unsigned long long)e1->sm75_leaf_side_accepted_nodes,
+                        (unsigned long long)e1->sm75_conf_T_counts[2],
+                        (unsigned long long)e1->sm75_conf_T_counts[4],
+                        (unsigned long long)e1->sm75_conf_T_counts[6],
+                        (unsigned long long)e1->sm75_conf_T_counts[8],
+                        tot,
+                        (int)!e1->sm75_eager_verify,
+                        (int)(e1->graph_t1v_dense != nullptr),
+                        (int)(e1->graph_t2_dense != nullptr),
+                        (int)(e1->graph_t4_dense != nullptr),
+                        (int)(e1->graph_t6_dense != nullptr),
+                        (int)(e1->graph_t8_dense != nullptr),
+                        (int)(e1->graph_t4_tree_dense != nullptr),
+                        (int)(e1->graph_t6_tree_dense != nullptr),
+                        (int)(e1->graph_t8_tree_dense != nullptr),
+                        (int)e1->sm75_eager_verify,
+                        (int)s0->has_dflash, (int)s1->has_dflash,
+                        (int)(e1->d_df_lm_q4 != nullptr));
+            std::fflush(stdout);
+        }
+        return 0;
     }
 
     Qwen4IQEngine eng;

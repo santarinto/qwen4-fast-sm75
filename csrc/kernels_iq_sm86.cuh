@@ -3218,8 +3218,10 @@ __global__ void __launch_bounds__(128, 4) k_gdn_recurrence_iq(
     const float* __restrict__ ba_raw,        // [B, 64] F32 (0..31=beta, 32..63=alpha)
     const float* __restrict__ ssm_a,         // [32] F32 (-exp(A_log))
     const float* __restrict__ dt_bias,       // [32] F32
-    const float* __restrict__ state_in,      // [32, V=128, K=128] F32
-    float* __restrict__ state_out,           // [32, V=128, K=128] F32 (may alias state_in)
+    // No __restrict__ on state_in/out: non-verify calls alias them in place
+    // (EXP-013 P1-6 common-path recheck). Load precedes the final store.
+    const float* state_in,      // [32, V=128, K=128] F32
+    float* state_out,           // [32, V=128, K=128] F32 (may alias state_in)
     float* __restrict__ state_backup,        // optional snapshot of state_in (nullable)
     __nv_bfloat16* __restrict__ out_bf16,    // [B, 4096] (nullable during rollback replay!)
     int B,
@@ -3899,9 +3901,12 @@ __global__ void __launch_bounds__(256) k_lm_head_argmax_stage2_iq(
 // 11. Compact DFlash2 (Q4_0 / Q8_0) Drafter Support Kernels (sm_86/sm_89!)
 // ============================================================================
 __global__ void __launch_bounds__(256) k_df_plain_rmsnorm_q8(
-    const __nv_bfloat16* __restrict__ x,      // [B, 2048]
+    // x/out intentionally carry no __restrict__: dflash2_commit_ctx calls
+    // this kernel in place (out == x). Each thread loads its uint4 tile into
+    // registers before the single store, so in-place use is safe (EXP-013 P1-6).
+    const __nv_bfloat16* x,      // [B, 2048]
     const __nv_bfloat16* __restrict__ weight, // [2048]
-    __nv_bfloat16* __restrict__ out,          // [B, 2048]
+    __nv_bfloat16* out,          // [B, 2048]
     block_q8_1* __restrict__ out_q8           // [B, 64]
 ) {
     int b = blockIdx.x;
@@ -4305,7 +4310,9 @@ __global__ void __launch_bounds__(128) k_df_lmhead_topk16_stage1_ggml(
     const block_q8_1* __restrict__ X_q8,  // [7, 64] (slots 1..7 of DFlash2 output!)
     float* __restrict__ part_vals,        // [7, DF_TOPK_BLOCKS_IQ, 16]
     int* __restrict__ part_ids,           // [7, DF_TOPK_BLOCKS_IQ, 16]
-    size_t row_bytes, int vocab_limit = VOCAB_SIZE
+    size_t row_bytes, int vocab_limit = VOCAB_SIZE,
+    const int* __restrict__ extra_tiles = nullptr,
+    const int* __restrict__ d_num_extra = nullptr
 ) {
     __shared__ block_q8_1 sX[7][64];
     for (int i = threadIdx.x; i < 7 * 64; i += 128) {
@@ -4361,8 +4368,20 @@ __global__ void __launch_bounds__(128) k_df_lmhead_topk16_stage1_ggml(
     for (int row = global_warp; row < vocab_limit; row += total_warps) {
         score_row(row);
     }
-    if (vocab_limit < 248096 && global_warp < 64) {
+    if (vocab_limit < 248096 && global_warp < 64 && 248032 + global_warp >= vocab_limit) {
         score_row(248032 + global_warp);
+    }
+    if (extra_tiles != nullptr && d_num_extra != nullptr) {
+        const int n_extra = d_num_extra[0];
+        for (int e = global_warp; e < n_extra; e += total_warps) {
+            const int t = extra_tiles[e];
+            if (t >= 0 && t < (VOCAB_SIZE >> 4)) {
+                for (int r = 0; r < 16; ++r) {
+                    const int row = t * 16 + r;
+                    if (row < VOCAB_SIZE) score_row(row);
+                }
+            }
+        }
     }
     __syncthreads();
     if (threadIdx.x < 7) {
@@ -4467,8 +4486,10 @@ __global__ void __launch_bounds__(128) k_df_lmhead_topk16_stage1_s8tc(
     for (int row0 = global_warp * 16; row0 < vocab_limit; row0 += total_warps * 16) {
         process_tile(row0);
     }
-    // Always include Qwen4 special tokens [248032..248096) (4 tiles of 16 -> warps 0..3!)
-    if (vocab_limit < 248096 && global_warp < 4) {
+    // Always include Qwen4 special tokens [248032..248096) (4 tiles of 16 -> warps 0..3!),
+    // except tiles the base sweep already covered (tile start < vocab_limit).
+    if (vocab_limit < 248096 && global_warp < 4 &&
+        248032 + global_warp * 16 >= vocab_limit) {
         process_tile(248032 + global_warp * 16);
     }
 
@@ -4555,7 +4576,7 @@ __global__ void __launch_bounds__(512) k_df_selector_greedy_iq(
     const __nv_bfloat16* __restrict__ pred_cb,  // [248320, 256] (zero-copy UVA pinned host RAM!)
     const __nv_bfloat16* __restrict__ succ_cb,  // [248320, 256] (zero-copy UVA pinned host RAM!)
     int64_t* __restrict__ out_block,            // [8] = [anchor, d1..d7]
-    int* __restrict__ out_verify_len = nullptr, // [0]=selected T∈{2,4,6,8}; TEACH mode 22 ints: [1..7]=p_j, [8..14]=second id, [15..21]=p_alt
+    int* __restrict__ out_verify_len = nullptr, // [0]=selected T (negative thresh: {2,4,6,8}; positive: {2,3,4,5,6,8}); TEACH (conf_thresh < -1.5f only) extra 21 ints: [1..7]=p_j, [8..14]=second id, [15..21]=p_alt
     float conf_thresh = 0.0f
 ) {
     int tid = threadIdx.x, c = tid >> 5, lane = tid & 31;

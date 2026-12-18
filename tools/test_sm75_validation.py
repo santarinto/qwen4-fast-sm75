@@ -142,5 +142,61 @@ class S3DumpIndexingTests(unittest.TestCase):
         self.assertIn('if pos != dump_total:', dump_loop)
 
 
+class Sm75RangePlanningTests(unittest.TestCase):
+    """CPU-only checks for sm_75 verify window range planning (max_seq/2051 bounds)."""
+    MAX_SEQ = 65536
+
+    @staticmethod
+    def plan_linear(cur_pos, T, max_new, out_size):
+        sparse = cur_pos >= 2051
+        T = min(T, Sm75RangePlanningTests.MAX_SEQ - cur_pos - 1)
+        if T < 1:
+            return None
+        launched = T
+        if not sparse:
+            T = min(T, 2051 - cur_pos)
+        consumed = min(T, max_new - out_size)
+        return launched, consumed, sparse
+
+    def test_max_seq_boundary_no_overflow(self):
+        for cur_pos in range(self.MAX_SEQ - 12, self.MAX_SEQ + 1):
+            for T in (1, 2, 4, 6, 8):
+                p = self.plan_linear(cur_pos, T, 128, 0)
+                if p is None:
+                    continue
+                launched, consumed, sparse = p
+                self.assertGreaterEqual(launched, 1)
+                self.assertLessEqual(consumed, launched)
+                self.assertLessEqual(cur_pos + launched, self.MAX_SEQ - 1)
+                self.assertLess(cur_pos + launched, self.MAX_SEQ)
+                self.assertLessEqual(cur_pos + consumed, self.MAX_SEQ - 1)
+                self.assertTrue(sparse == (cur_pos >= 2051))
+
+    def test_dense_sparse_boundary_and_leaf_safe_bounds(self):
+        for cur_pos in (2040, 2047, 2048, 2049, 2050, 2051, 2052, 2113):
+            for T in (1, 2, 4, 6, 8):
+                p = self.plan_linear(cur_pos, T, 128, 0)
+                if p is None:
+                    continue
+                launched, consumed, sparse = p
+                if not sparse:
+                    self.assertLessEqual(cur_pos + consumed, 2051)
+                self.assertGreaterEqual(consumed, 1)
+                self.assertLessEqual(consumed, launched)
+            leaf_safe = (cur_pos + 8 <= 2051) and (cur_pos + 8 < self.MAX_SEQ)
+            if cur_pos >= 2044:
+                self.assertFalse(leaf_safe if cur_pos + 8 > 2051 else False)
+            if cur_pos <= 2043:
+                self.assertTrue(leaf_safe)
+
+    def test_final_window_trim_remaining_max_new(self):
+        for rem in range(1, 10):
+            for T in (2, 4, 6, 8):
+                launched, consumed, sparse = self.plan_linear(100, T, 128, 128 - rem)
+                self.assertLessEqual(consumed, rem)
+                self.assertGreaterEqual(consumed, 1)
+                self.assertLessEqual(consumed, launched)
+
+
 if __name__ == '__main__':
     unittest.main()
