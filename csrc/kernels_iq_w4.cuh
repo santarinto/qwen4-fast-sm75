@@ -4560,8 +4560,8 @@ __global__ void __launch_bounds__(256) k_pf_gdn_wy_state_and_out_iq(
     const __nv_bfloat16* __restrict__ K_scaled,
     const __nv_bfloat16* __restrict__ M_qk,
     const float* __restrict__ G_last,
-    const float* __restrict__ state_in,
-    float* __restrict__ state_out,
+    const float* state_in,   // no __restrict__: prefill aliases state_out==state_in (EXP-013 P1-6 recheck)
+    float* state_out,
     __nv_bfloat16* __restrict__ core_out,
     int C, int C_pad, int n_chunks
 ) {

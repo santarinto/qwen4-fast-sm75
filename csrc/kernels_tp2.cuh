@@ -226,8 +226,12 @@ __global__ void __launch_bounds__(128, 4) k_tp2_gdn_recurrence_iq(
     const float* __restrict__ ba_raw,        // [B, 32] beta[0..15], alpha[16..31]
     const float* __restrict__ ssm_a,         // [16] local
     const float* __restrict__ dt_bias,       // [16] local
-    const float* __restrict__ state_in,      // [16, V=128, K=128]
-    float* __restrict__ state_out,
+    // state_in/state_out intentionally carry no __restrict__: prefill calls
+    // this kernel in place (state_out == state_in). The state tile is loaded
+    // into registers before the loop and stored back only at the end, so the
+    // in-place use is safe (EXP-013 P1-6).
+    const float* state_in,      // [16, V=128, K=128]
+    float* state_out,
     __nv_bfloat16* __restrict__ out_bf16,    // [B, 4096] local heads in first 2048
     int B
 ) {

@@ -3218,8 +3218,10 @@ __global__ void __launch_bounds__(128, 4) k_gdn_recurrence_iq(
     const float* __restrict__ ba_raw,        // [B, 64] F32 (0..31=beta, 32..63=alpha)
     const float* __restrict__ ssm_a,         // [32] F32 (-exp(A_log))
     const float* __restrict__ dt_bias,       // [32] F32
-    const float* __restrict__ state_in,      // [32, V=128, K=128] F32
-    float* __restrict__ state_out,           // [32, V=128, K=128] F32 (may alias state_in)
+    // No __restrict__ on state_in/out: non-verify calls alias them in place
+    // (EXP-013 P1-6 common-path recheck). Load precedes the final store.
+    const float* state_in,      // [32, V=128, K=128] F32
+    float* state_out,           // [32, V=128, K=128] F32 (may alias state_in)
     float* __restrict__ state_backup,        // optional snapshot of state_in (nullable)
     __nv_bfloat16* __restrict__ out_bf16,    // [B, 4096] (nullable during rollback replay!)
     int B,
@@ -3899,9 +3901,12 @@ __global__ void __launch_bounds__(256) k_lm_head_argmax_stage2_iq(
 // 11. Compact DFlash2 (Q4_0 / Q8_0) Drafter Support Kernels (sm_86/sm_89!)
 // ============================================================================
 __global__ void __launch_bounds__(256) k_df_plain_rmsnorm_q8(
-    const __nv_bfloat16* __restrict__ x,      // [B, 2048]
+    // x/out intentionally carry no __restrict__: dflash2_commit_ctx calls
+    // this kernel in place (out == x). Each thread loads its uint4 tile into
+    // registers before the single store, so in-place use is safe (EXP-013 P1-6).
+    const __nv_bfloat16* x,      // [B, 2048]
     const __nv_bfloat16* __restrict__ weight, // [2048]
-    __nv_bfloat16* __restrict__ out,          // [B, 2048]
+    __nv_bfloat16* out,          // [B, 2048]
     block_q8_1* __restrict__ out_q8           // [B, 64]
 ) {
     int b = blockIdx.x;
