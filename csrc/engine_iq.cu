@@ -7807,6 +7807,7 @@ struct TP2Runner {
         Qwen4IQEngine* r1 = ranks[1];
         Tp2DfControl* ctl = h_ctl;
         std::memset(ctl, 0, sizeof(*ctl));
+        ctl->inject_skip_commit = -1;  // memset would leave rank0; -1 = none
         const int max_seq = r0->max_seq;
         const int max_verify_T = r0->max_verify_T;
 
@@ -8437,7 +8438,8 @@ struct TP2Runner {
             bool fused_flushed = false;
             if (continue_after && !r1->tp2_no_fuse_draft && !inject_this_window) {
                 ctl->extra_dirty = 0;
-                if (!pending_tiles.empty() || df_extra_dirty) {
+                if (df_extra_on && r1->h_df_extra_tiles != nullptr && r1->h_df_num_extra != nullptr &&
+                    (!pending_tiles.empty() || df_extra_dirty)) {
                     // Stage the effective shortlist (authoritative + pending)
                     // in pinned host memory for the fused draft WITHOUT
                     // merging the pending tiles into host state yet.
@@ -8499,6 +8501,11 @@ struct TP2Runner {
                                  r0->cur_pos, r1->cur_pos, prompt_ids.size());
                     fail_abort("recover cur_pos mismatch");
                 }
+                if (ctl->anchor_out[0] != replay_saved_out[0]) {
+                    std::fprintf(stderr, "ERROR: [TP2] recover anchor_out=%lld != initial anchor=%lld\n",
+                                 (long long)ctl->anchor_out[0], (long long)replay_saved_out[0]);
+                    fail_abort("recover anchor_out mismatch");
+                }
                 std::fprintf(stderr, "[TP2][RECOVER] both ranks restored from confirmed prefix; replay prefill anchor_out=%lld initial_anchor=%lld match=%d seq=[%llu,%llu]; deterministic replay of %zu confirmed token(s), then live generation\n",
                              (long long)ctl->anchor_out[0], (long long)replay_saved_out[0],
                              (int)(ctl->anchor_out[0] == replay_saved_out[0]),
@@ -8527,6 +8534,16 @@ struct TP2Runner {
                 prev_seq[1] = ctl->seq_after[1];
                 have_draft = false;
                 replaying = true;
+                if (out.size() >= replay_saved_out.size()) {
+                    // Injection at window 0: the confirmed prefix is just
+                    // the anchor, already rebuilt by the rewind; no replay
+                    // windows are needed (the in-loop catch-up check would
+                    // otherwise fire only after overshooting window 0).
+                    replaying = false;
+                    std::fprintf(stderr, "[TP2][RECOVER] replay catch-up: rebuilt prefix matches confirmed prefix (%zu tokens, window-0 injection, no replay windows needed); resuming live generation\n",
+                                 out.size());
+                    std::fflush(stderr);
+                }
                 continue;
             }
             check_errs("commit");
@@ -8614,6 +8631,13 @@ struct TP2Runner {
                 fflush(stdout);
             }
             if (stopped) break;
+        }
+        if (replaying && out != replay_saved_out) {
+            // Replay diverged and the loop ended (stop/max_new/max_seq)
+            // before catch-up: never return an unverified rebuilt prefix.
+            std::fprintf(stderr, "ERROR: [TP2] recover replay incomplete: loop ended before catch-up (rebuilt %zu vs confirmed %zu tokens)\n",
+                         out.size(), replay_saved_out.size());
+            fail_abort("recover replay incomplete");
         }
         double dec_end = now_sec();
         quit_workers();
