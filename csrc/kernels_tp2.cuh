@@ -1023,9 +1023,9 @@ __global__ void __launch_bounds__(128) k_tp2_qsa_gqa8_f16tc_iq(
     const int64_t i0 = (int64_t)sp * chunk;
     const int64_t i1 = (i0 + chunk < (int64_t)n_items) ? (i0 + chunk) : (int64_t)n_items;
 
-    __shared__ half  sQ[8][264];
-    __shared__ half  sK[16][264];
-    __shared__ half  sV[16][264];
+    __shared__ alignas(16) half  sQ[8][264];
+    __shared__ alignas(16) half  sK[16][264];
+    __shared__ alignas(16) half  sV[16][264];
     __shared__ float sS_part[4][16][8];
     __shared__ float sS[16][8];
     __shared__ half  sP[8][24];
@@ -1038,7 +1038,7 @@ __global__ void __launch_bounds__(128) k_tp2_qsa_gqa8_f16tc_iq(
         int qh_l = idx >> 5, c = (idx & 31) * 8;
         uint4 qv = *reinterpret_cast<const uint4*>(Q + ((size_t)b * 8 + qh_l) * 256 + c);
         const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&qv);
-        half2 h[4];
+        alignas(16) half2 h[4];
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             float2 f = __bfloat1622float2(q2[j]);
@@ -1077,7 +1077,7 @@ __global__ void __launch_bounds__(128) k_tp2_qsa_gqa8_f16tc_iq(
             int pos = s_pos[kt];
             if (pos >= 0) {
                 size_t kv_base = (size_t)pos;
-                half2 hk[4], hv[4];
+                alignas(16) half2 hk[4], hv[4];
                 if constexpr (KV_MODE == 0) {
                     uint4 ku = *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(K_cache) + kv_base * 256 + c);
                     uint4 vu = *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(V_cache) + kv_base * 256 + c);

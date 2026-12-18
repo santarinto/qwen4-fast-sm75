@@ -1375,7 +1375,9 @@ __global__ void __launch_bounds__(256) k_df_lmhead_topk16_stage1_packed(
     }
     if (vocab_limit < 248096 && gw < 4) {
         int src_tile = compact_specials ? (n_tiles + gw) : ((248032 / 16) + gw);
-        process_tile(src_tile, 248032 + gw * 16);
+        // Full-layout path: skip specials the base shortlist already covers
+        // (src_tile < n_tiles) so a token cannot enter the top-16 twice.
+        if (compact_specials || src_tile >= n_tiles) process_tile(src_tile, 248032 + gw * 16);
     }
     if (extra_tiles != nullptr && d_num_extra != nullptr) {
         int n_extra = d_num_extra[0];
