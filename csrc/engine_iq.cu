@@ -1974,8 +1974,9 @@ struct Qwen4IQEngine {
                     continue;
                 }
                 if (tp2_ends(name, ".gdn.ba")) {
-                    // Non-s8tc (e.g. BF16/F16) beta/alpha: rank-local dense
-                    // 32-row slice, exact matmul path (same as single-GPU).
+                    // Non-s8tc (e.g. BF16/F16) beta/alpha [64, 2048] = 32 beta
+                    // rows + 32 alpha rows: rank-local dense slice of its
+                    // 16 beta + 16 alpha rows, exact matmul path.
                     if (e.ndim < 2 || e.shape[0] != 64 || e.shape[1] != 2048) {
                         std::fprintf(stderr, "ERROR: [TP2] unsupported gdn.ba shape for tensor %s\n",
                                      name.c_str());
@@ -2031,10 +2032,21 @@ struct Qwen4IQEngine {
                     std::memcpy(tmp, hbuf.data() + (size_t)tp2_rank * 16 * sizeof(float), 16 * sizeof(float));
                     CUDA_CHECK(cudaMemcpy(d_dense_slab + cur, tmp, out_bytes, cudaMemcpyHostToDevice));
                 } else if (tp2_mode && tp2_ends(name, ".gdn.ba") && !gtype_supports_s8tc(e.ggml_type)) {
+                    // Full tensor is [32 beta rows; 32 alpha rows]; each rank
+                    // needs its 16 beta + 16 alpha rows (same layout the
+                    // packed s8tc path builds below), not a contiguous slice.
                     const size_t rb = e.shape[0] > 0 ? (e.nbytes / (size_t)e.shape[0]) : 0;
-                    CUDA_CHECK(cudaMemcpy(d_dense_slab + cur,
-                                          hbuf.data() + (size_t)32 * tp2_rank * rb,
-                                          out_bytes, cudaMemcpyHostToDevice));
+                    if (rb == 0 || e.nbytes != (size_t)64 * rb || out_bytes != (size_t)32 * rb) {
+                        std::fprintf(stderr, "ERROR: [TP2] invalid gdn.ba dense slice size for %s\n",
+                                     name.c_str());
+                        std::exit(1);
+                    }
+                    std::vector<uint8_t> lbuf(out_bytes);
+                    std::memcpy(lbuf.data(), hbuf.data() + (size_t)(16 * tp2_rank) * rb,
+                                (size_t)16 * rb);
+                    std::memcpy(lbuf.data() + (size_t)16 * rb,
+                                hbuf.data() + (size_t)(32 + 16 * tp2_rank) * rb, (size_t)16 * rb);
+                    CUDA_CHECK(cudaMemcpy(d_dense_slab + cur, lbuf.data(), out_bytes, cudaMemcpyHostToDevice));
                 } else {
                     CUDA_CHECK(cudaMemcpy(d_dense_slab + cur, hbuf.data(), e.nbytes, cudaMemcpyHostToDevice));
                 }
