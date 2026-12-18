@@ -97,13 +97,15 @@ def build_niah_prompt_ids(tok, target_len, passkey, depth=0.5, task="code"):
     return full_ids
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("--lengths", default="4096,8192,32768,131072,261632",
                     help="Comma-separated target prompt lengths in tokens")
     ap.add_argument("--max-new", type=int, default=256)
     ap.add_argument("--max-seq", type=int, default=262144)
-    ap.add_argument("--kv", default="auto", choices=["auto", "bf16", "fp8", "int4"])
-    ap.add_argument("--mode", default="both", choices=["nospec", "dflash2", "both", "all"])
+    ap.add_argument("--kv", default="auto", choices=["auto", "bf16", "fp8", "int8", "int4"],
+                    help="int8 for IQ/Metal engines; fp8 for Blackwell")
+    ap.add_argument("--mode", default="both",
+                    choices=["nospec", "dflash2", "hybrid", "both", "hybrid-both", "all"])
     ap.add_argument("--task", default="code", choices=["code", "prose"])
     ap.add_argument("--depth", type=float, default=0.5)
     ap.add_argument("--bin", default="/root/qwen4_engine/qwen4_fast")
@@ -169,7 +171,10 @@ def main():
         elif line.startswith("ALL_NOSPEC_IDS:"):
             ids_out[cur_idx]["nospec"] = [int(x) for x in line.split(":", 1)[1].split(",") if x]
         elif line.startswith("ALL_DFLASH2_IDS:"):
-            ids_out[cur_idx]["dflash2"] = [int(x) for x in line.split(":", 1)[1].split(",") if x]
+            # IQ/Metal print [HYBRID] but still ALL_DFLASH2_IDS:; Blackwell
+            # hybrid prints ALL_HYBRID_IDS:. Map by the stat tag seen above.
+            key = "hybrid" if "hybrid" in results[cur_idx] else "dflash2"
+            ids_out[cur_idx][key] = [int(x) for x in line.split(":", 1)[1].split(",") if x]
         elif line.startswith("ALL_HYBRID_IDS:"):
             ids_out[cur_idx]["hybrid"] = [int(x) for x in line.split(":", 1)[1].split(",") if x]
         else:
@@ -180,34 +185,58 @@ def main():
     if ret != 0:
         sys.exit(ret)
 
+    # Spec arms that must 0-diff match nospec. `all` (Blackwell) runs both
+    # dflash2 and hybrid; either missing/differing fails. Single modes: N/A.
+    spec_keys = {"nospec": [], "dflash2": ["dflash2"], "hybrid": ["hybrid"],
+                 "both": ["dflash2"], "hybrid-both": ["hybrid"],
+                 "all": ["dflash2", "hybrid"]}[args.mode]
+    check_parity = bool(spec_keys) and args.mode not in ("dflash2", "hybrid")
+    spec_key = spec_keys[-1] if spec_keys else "dflash2"  # displayed spec arm
+    spec_label = "Hybrid" if spec_key == "hybrid" else "DFlash2"
     print("\n" + "=" * 108)
     print(f"LONG-CONTEXT SUMMARY ({vram_line})")
     print("=" * 108)
-    print(f"{'Ctx':>9} | {'Prefill':>12} | {'TTFT':>7} | {'NoSpec Dec':>11} | {'DFlash2 Dec':>12} | {'Accept':>6} | {'Parity':>8} | {'Needle':>6}")
+    print(f"{'Ctx':>9} | {'Prefill':>12} | {'TTFT':>7} | {'NoSpec Dec':>11} | {spec_label + ' Dec':>12} | {'Accept':>6} | {'Parity':>8} | {'Needle':>6}")
     print("-" * 108)
+    parity_ok = needle_ok_count = 0
     for idx, (L, pk, ids) in enumerate(prompts):
         r = results[idx]
         o = ids_out[idx]
         ns = r.get("nospec", {})
-        df = r.get("dflash2", {})
+        df = r.get(spec_key, {})
         pf_tps = df.get("pf_tps") or ns.get("pf_tps", 0.0)
         ttft_s = df.get("ttft_s") or ns.get("ttft_s", 0.0)
         ns_tps = ns.get("dec_tps", 0.0)
         df_tps = df.get("dec_tps", 0.0)
         acc    = df.get("avg_acc", 0.0)
-        parity = "N/A"
-        if "nospec" in o and "dflash2" in o:
-            n = min(len(o["nospec"]), len(o["dflash2"]))
-            diffs = sum(1 for a, b in zip(o["nospec"][:n], o["dflash2"][:n]) if a != b)
-            parity = f"{n - diffs}/{n}"
-        ref_ids = o.get("dflash2") or o.get("nospec") or []
+        if check_parity:
+            a = o.get("nospec")
+            bad = [k for k in spec_keys if not o.get(k) or o[k] != a]
+            ok = bool(a) and not bad
+            parity_ok += ok
+            parity = "PASS" if ok else "FAIL"
+        else:
+            ok, parity = True, "N/A"
+        ref_ids = o.get(spec_key) or o.get("nospec") or []
         text = tok.decode(ref_ids)
         hit = pk in text[:120]
+        needle_ok_count += hit
         print(f"{len(ids):>9,} | {pf_tps:>8.1f} t/s | {ttft_s:>6.3f}s | {ns_tps:>7.1f} t/s | {df_tps:>8.1f} t/s | {acc:>6.2f} | {parity:>8} | {'PASS' if hit else 'FAIL':>6}")
+        if check_parity and not ok:
+            lens = {k: (None if k not in o else len(o[k])) for k in ["nospec"] + spec_keys}
+            print(f"    [PARITY FAIL] token counts {lens} (every arm non-empty and == nospec)")
         if not hit:
             print(f"    [NEEDLE MISS] expected {pk}, got head: {text[:160]!r}")
     print("=" * 108)
     print(f"Total benchmark wall time: {time.time() - t0:.1f}s")
+    n_prompts = len(prompts)
+    print(f"Parity: {parity_ok}/{n_prompts}" if check_parity else "Parity: N/A (single mode)")
+    print(f"Needle: {needle_ok_count}/{n_prompts}")
+    failed = needle_ok_count != n_prompts or (check_parity and parity_ok != n_prompts)
+    if failed:
+        print("RESULT: FAIL")
+        sys.exit(1)
+    print("RESULT: PASS")
 
 if __name__ == "__main__":
     main()

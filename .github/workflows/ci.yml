@@ -184,3 +184,8 @@ jobs:
 
           print("All download_weights.py & serve.py helper unit tests passed.")
           PY
+
+      - name: Unit-test Python test suite
+        run: |
+          python3 -m unittest discover -s tests -v
+          python3 tools/test_thinking_budget.py

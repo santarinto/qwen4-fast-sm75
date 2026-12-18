@@ -162,6 +162,7 @@ __global__ void __launch_bounds__(256) k_logits_topk64_stage1(
             if (w < wid) woff += (int)s_wtot[w];
         }
         int tot_add = woff + wcnt;
+        __syncthreads(); // all read s_cnt before its update below
         if (wid == 7 && lane == 0) s_cnt = min(SAMPLE_TOPK, cur_base + tot_add);
         if (eq) {
             int rank_in_warp = __popc(m & ((1u << lane) - 1u));
@@ -231,8 +232,10 @@ __global__ void __launch_bounds__(256) k_logits_topk64_stage2(
     }
     __syncthreads();
 
-    if (s_cnt < SAMPLE_TOPK) {
-        if (s_cnt + s_eq_cnt <= SAMPLE_TOPK) {
+    const int count = s_cnt;
+    __syncthreads(); // uniform branch: sort barrier below stays reachable by all
+    if (count < SAMPLE_TOPK) {
+        if (count + s_eq_cnt <= SAMPLE_TOPK) {
             // Common case: all ties fit directly!
             for (int i = tid; i < M; i += 256) {
                 if (sk[i] == T64) {
@@ -251,7 +254,7 @@ __global__ void __launch_bounds__(256) k_logits_topk64_stage2(
             __shared__ int sw_id[8];
             __shared__ int sw_pos[8];
             const int wid = tid >> 5, lane = tid & 31;
-            int need = SAMPLE_TOPK - s_cnt;
+            int need = SAMPLE_TOPK - count;
             for (int r = 0; r < need; ++r) {
                 int bid = SAMPLE_VOCAB_SIZE + 1, bpos = M;
                 for (int i = tid; i < M; i += 256) {

@@ -4336,13 +4336,18 @@
       const g = (v) => cs.getPropertyValue(v).trim();
       return { bg: g('--bg'), surface: g('--surface'), elev: g('--elev'), border: g('--border-hi'), text: g('--text'), muted: g('--muted'), accent: g('--accent'), dark: ui.theme === 'dark' };
     }
-    const CSP = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' https:; style-src 'unsafe-inline' https:; img-src data: blob: https:; font-src data: https:; media-src data: blob:; connect-src 'none'; form-action 'none'">`;
+    const CSP = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'">`;
+    // CSP must precede all author markup: never regex-insert after a <head>-looking
+    // string, which may sit inside a script/comment/text node before the real head.
+    function withCsp(code) {
+      const dt = code.match(/^\s*<!doctype[^>]*>/i);
+      return dt ? dt[0] + CSP + code.slice(dt[0].length) : '<!doctype html>' + CSP + code;
+    }
     function buildSrcdoc(kind, code) {
       const t = themeColors();
       const baseStyle = `<style>html{color-scheme:${t.dark ? 'dark' : 'light'}}html,body{margin:0;height:100%}body{background:${t.bg};color:${t.text};font-family:system-ui,-apple-system,"Segoe UI",sans-serif}</style>`;
       if (kind === 'html') {
-        if (/<head[^>]*>/i.test(code)) return code.replace(/<head[^>]*>/i, (m) => m + CSP);
-        if (/<html[^>]*>/i.test(code)) return code.replace(/<html[^>]*>/i, (m) => m + '<head>' + CSP + '</head>');
+        if (/<html[\s>]/i.test(code)) return withCsp(code);
         return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">${CSP}${baseStyle}</head><body>${code}</body></html>`;
       }
       const center = `<style>html,body{margin:0;height:100%}body{display:grid;place-items:center;background:${t.bg};color:${t.text};font-family:system-ui,sans-serif}svg{max-width:92vw;max-height:92vh;height:auto}.mm-note{position:fixed;left:12px;bottom:10px;font:11px ui-monospace,monospace;color:${t.muted}}pre{max-width:90vw;overflow:auto;font:13px/1.55 ui-monospace,monospace;color:${t.text};background:${t.surface};border:1px solid ${t.border};border-radius:10px;padding:16px}</style>`;
