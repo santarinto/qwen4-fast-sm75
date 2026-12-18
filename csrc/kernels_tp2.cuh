@@ -58,6 +58,13 @@ __device__ __forceinline__ uint64_t tp2_dev_acquire_u64(const uint64_t* ptr) {
     return r.load(cuda::memory_order_acquire);
 }
 
+// EXP-013 review hygiene: d_tp2_err is unsigned long long; read it through
+// atomic_ref<unsigned long long, ...> instead of reclaiming it as uint64_t.
+__device__ __forceinline__ unsigned long long tp2_dev_acquire_ull(const unsigned long long* ptr) {
+    cuda::atomic_ref<unsigned long long, cuda::thread_scope_device> r(*const_cast<unsigned long long*>(ptr));
+    return r.load(cuda::memory_order_acquire);
+}
+
 __device__ __forceinline__ unsigned int tp2_dev_load_u32(const unsigned int* ptr) {
     cuda::atomic_ref<unsigned int, cuda::thread_scope_device> r(*const_cast<unsigned int*>(ptr));
     return r.load(cuda::memory_order_acquire);
@@ -122,7 +129,7 @@ __global__ void __launch_bounds__(256) k_tp2_exchange(
         uint64_t seq = sr.fetch_add(1ULL, cuda::memory_order_acq_rel) + 1ULL;
         tp2_dev_release_u64(d_cur_seq, seq);
         __threadfence();
-        if (tp2_dev_acquire_u64(reinterpret_cast<const uint64_t*>(d_err)) == 0ULL) {
+        if (tp2_dev_acquire_ull(d_err) == 0ULL) {
             if (seq > 1ULL) {
                 tp2_sys_release_u64(own_consumed + ((seq - 1ULL) & (TP2_INBOX_SLOTS - 1)),
                                     seq - 1ULL);
@@ -141,7 +148,7 @@ __global__ void __launch_bounds__(256) k_tp2_exchange(
     __syncthreads();
     if (tid == 0) s_seq = tp2_dev_acquire_u64(d_cur_seq);
     __syncthreads();
-    if (tp2_dev_acquire_u64(reinterpret_cast<const uint64_t*>(d_err)) != 0ULL) return;
+    if (tp2_dev_acquire_ull(d_err) != 0ULL) return;
     const uint64_t seq = s_seq;
     const int slot = (int)(seq & (uint64_t)(TP2_INBOX_SLOTS - 1));
 

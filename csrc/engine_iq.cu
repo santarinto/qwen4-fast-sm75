@@ -7510,6 +7510,7 @@ struct TP2Runner {
         int leaf_sel_now;
         int extra_dirty;
         int draft_next;  // EXP-013 opt: fuse next draft into CMD_COMMIT_DRAFT (rank1)
+        int inject_skip_commit;  // EXP-013 P0-4 test: rank skipping this window's commit, -1 = none
         int64_t tok[8];
         TreeSpecIQ tree_spec;
         int8_t cpath[8];
@@ -7664,6 +7665,7 @@ struct TP2Runner {
         if (!h_ctl) {
             CUDA_CHECK(cudaHostAlloc(&h_ctl, sizeof(Tp2DfControl), cudaHostAllocDefault));
             std::memset(h_ctl, 0, sizeof(Tp2DfControl));
+            h_ctl->inject_skip_commit = -1;
         }
         // Paired eager warmup with both ranks executing the same sequence, so
         // every exchange rendezvous has a peer and no capture-time warmup ever
@@ -7816,7 +7818,7 @@ struct TP2Runner {
             int cmd = 0;
             bool quit = false;
         };
-        enum { CMD_NONE = 0, CMD_PREFILL = 1, CMD_DRAFT = 2, CMD_VERIFY = 3, CMD_COMMIT_DRAFT = 4 };
+        enum { CMD_NONE = 0, CMD_PREFILL = 1, CMD_DRAFT = 2, CMD_VERIFY = 3, CMD_COMMIT_DRAFT = 4, CMD_RECOVER_PREFILL = 5 };
         PairSync sync;
         const std::vector<int64_t>* prompt_ptr = &prompt_ids;
         std::thread thr[2];
@@ -7882,11 +7884,55 @@ struct TP2Runner {
                                                    22 * sizeof(int), cudaMemcpyDeviceToHost, e->stream));
                         CUDA_CHECK(cudaStreamSynchronize(e->stream));
                 };
+                // EXP-013 P0-4 recovery: prefill body shared by CMD_PREFILL
+                // and CMD_RECOVER_PREFILL (re-prefill of the original
+                // prompt; the main loop then deterministically replays
+                // the confirmed windows). Recovery clears the rank err
+                // slot first so the
+                // controller adjudicates only errors from the recovery
+                // prefill itself, not the injected skip-commit error.
+                auto run_prefill_body = [&](bool clear_err) {
+                        if (clear_err)
+                            CUDA_CHECK(cudaMemsetAsync(e->d_tp2_err, 0,
+                                                       2 * sizeof(unsigned long long), e->stream));
+                        e->tp2_prefill_defer_err = true;
+                        int64_t a = e->prefill(*prompt_ptr, nullptr);
+                        e->tp2_prefill_defer_err = false;
+                        ctl->anchor_out[r] = a;
+                        CUDA_CHECK(cudaMemcpy(ctl->errs[r], e->d_tp2_err,
+                                              2 * sizeof(unsigned long long),
+                                              cudaMemcpyDeviceToHost));
+                        CUDA_CHECK(cudaMemcpy(&ctl->seq_after[r], e->d_tp2_cur_seq,
+                                              sizeof(unsigned long long),
+                                              cudaMemcpyDeviceToHost));
+                    };
                 // EXP-013 opt: commit body. do_sync=false when the next
                 // draft is fused on the same stream (single sync at draft end).
                 auto run_commit_body = [&](bool do_sync) {
                     int n = ctl->n_acc;
                     bool tree = (ctl->tree != 0);
+                    if (ctl->inject_skip_commit == r) {
+                        // EXP-013 P0-4 fault injection (env-gated): this rank
+                        // skips the commit its peer launches for the same
+                        // window and reports a synthetic exchange error. The
+                        // controller discards the pending window (host state
+                        // was never advanced) and recovers both ranks from
+                        // the last confirmed prefix.
+                        std::fprintf(stderr, "[TP2][INJECT] rank%d SKIPPED commit (epoch=%d n_acc=%d); peer commit launched\n",
+                                     r, ctl->epoch, n);
+                        std::fflush(stderr);
+                        CUDA_CHECK(cudaMemsetAsync(e->d_tp2_err, 1, 1, e->stream));
+                        CUDA_CHECK(cudaMemcpyAsync(ctl->errs[r], e->d_tp2_err,
+                                                   2 * sizeof(unsigned long long),
+                                                   cudaMemcpyDeviceToHost, e->stream));
+                        if (do_sync) CUDA_CHECK(cudaStreamSynchronize(e->stream));
+                        return;
+                    }
+                    if (ctl->inject_skip_commit >= 0 && ctl->inject_skip_commit != r) {
+                        std::fprintf(stderr, "[TP2][INJECT] rank%d commit launched (epoch=%d n_acc=%d); peer skipped; controller will roll both ranks back to the confirmed prefix\n",
+                                     r, ctl->epoch, n);
+                        std::fflush(stderr);
+                    }
                     if (tree) {
                         CUDA_CHECK(cudaMemcpyAsync(e->d_commit_path, ctl->cpath,
                                                    8 * sizeof(int8_t), cudaMemcpyHostToDevice, e->stream));
@@ -7926,16 +7972,12 @@ struct TP2Runner {
                         // controller; report both err slots and the exchange
                         // seq so the main thread can adjudicate before issuing
                         // the anchor (including EOS / max_new=1 early exits).
-                        e->tp2_prefill_defer_err = true;
-                        int64_t a = e->prefill(*prompt_ptr, nullptr);
-                        e->tp2_prefill_defer_err = false;
-                        ctl->anchor_out[r] = a;
-                        CUDA_CHECK(cudaMemcpy(ctl->errs[r], e->d_tp2_err,
-                                              2 * sizeof(unsigned long long),
-                                              cudaMemcpyDeviceToHost));
-                        CUDA_CHECK(cudaMemcpy(&ctl->seq_after[r], e->d_tp2_cur_seq,
-                                              sizeof(unsigned long long),
-                                              cudaMemcpyDeviceToHost));
+                        run_prefill_body(false);
+                    } else if (cmd == CMD_RECOVER_PREFILL) {
+                        // EXP-013 P0-4: re-prefill the original prompt after
+                        // a partial commit (confirmed windows are replayed
+                        // by the main loop); err slot cleared first.
+                        run_prefill_body(true);
                     } else if (cmd == CMD_DRAFT) {
                         if (r == 1) run_draft_body();
                     } else if (cmd == CMD_VERIFY) {
@@ -8010,6 +8052,21 @@ struct TP2Runner {
             const char* v = std::getenv("Q4SM_TP2_PHASE_TIMING");
             return v != nullptr && std::strcmp(v, "1") == 0;
         }();
+        // EXP-013 P0-4 honest partial-commit recovery test (env-gated, off
+        // by default): at window Q4SM_TP2_INJECT_SKIP_COMMIT_WINDOW the
+        // rank Q4SM_TP2_INJECT_SKIP_COMMIT_RANK (default 1) skips its
+        // commit while the peer commits; the controller then discards the
+        // pending window and re-prefills both ranks from the confirmed
+        // prefix instead of exiting.
+        const int inject_skip_window = []() {
+            const char* v = std::getenv("Q4SM_TP2_INJECT_SKIP_COMMIT_WINDOW");
+            return v != nullptr ? std::atoi(v) : -1;
+        }();
+        const int inject_skip_rank = []() {
+            const char* v = std::getenv("Q4SM_TP2_INJECT_SKIP_COMMIT_RANK");
+            return v != nullptr ? std::atoi(v) : 1;
+        }();
+        bool inject_fired = false;
         double ph_ms[6] = {0, 0, 0, 0, 0, 0};
         long ph_n[6] = {0, 0, 0, 0, 0, 0};
         double ph_verify_T_ms[9] = {0};
@@ -8059,7 +8116,7 @@ struct TP2Runner {
             for (int r = 0; r < 2; ++r) if (thr[r].joinable()) thr[r].join();
         };
         auto fail_abort = [&](const char* what) {
-            std::fprintf(stderr, "ERROR: [TP2] dflash transaction abort: %s (no commit, no tokens)\n", what);
+            std::fprintf(stderr, "ERROR: [TP2] dflash transaction abort: %s (host state held at last confirmed prefix; process exits, no tokens published)\n", what);
             std::fflush(stderr);
             quit_workers();
             std::exit(1);
@@ -8067,7 +8124,7 @@ struct TP2Runner {
         auto check_errs = [&](const char* where) {
             if (ctl->errs[0][0] || ctl->errs[0][1] || ctl->errs[1][0] || ctl->errs[1][1]) {
                 std::fprintf(stderr, "ERROR: [TP2] exchange failure/timeout at %s "
-                                     "(r0=%llu/%llu r1=%llu/%llu); refusing commit/tokens\n",
+                                     "(r0=%llu/%llu r1=%llu/%llu); aborting without advancing host state or publishing tokens\n",
                              where, ctl->errs[0][0], ctl->errs[0][1],
                              ctl->errs[1][0], ctl->errs[1][1]);
                 std::fflush(stderr);
@@ -8146,6 +8203,12 @@ struct TP2Runner {
         // ctl->extra_dirty=1 for the CMD_DRAFT H2D. Flushing here and then
         // zeroing extra_dirty at loop top silently dropped the initial
         // prompt tiles on device (EXP-013 fix 1).
+        // EXP-013 P0-4 recovery snapshots the initial shortlist so a
+        // deterministic replay rewind restores it exactly.
+        const std::vector<int> init_df_extra_tiles = df_extra_tiles;
+        const std::unordered_set<int> init_df_extra_tile_set = df_extra_tile_set;
+        bool replaying = false;
+        std::vector<int64_t> replay_saved_out;
 
         const bool use_sampling = false;
         const bool use_prompt_lookup = false;
@@ -8324,48 +8387,172 @@ struct TP2Runner {
                 }
             }
             bool stop_flag = is_stop(emitted[n_acc - 1]);
-            if (trace_verify) {
-                printf("SM75_VERIFY source=draft pos=%d eligible=%d commit=%d stop=%d\n",
-                       cur_pos, T_exec, n_acc, (int)stop_flag);
-                fflush(stdout);
-            }
+            // trace_verify print moved below: it now reports only after
+            // check_errs("commit") confirmed the window (EXP-013 P1).
             ctl->n_acc = n_acc;
             ctl->stop = stop_flag ? 1 : 0;
             std::memcpy(ctl->cpath, h_cpath, 8 * sizeof(int8_t));
             std::memcpy(ctl->emitted, emitted, sizeof(emitted));
             ctl->next_anchor = emitted[n_acc - 1];
-            // EXP-013 opt: publish host bookkeeping first, then fuse this
-            // window's commit with the next draft on rank1 (CMD_COMMIT_DRAFT).
-            // Rank0 commits and idles behind rank1 commit+draft instead of
-            // both ranks round-tripping through the main thread twice. On
-            // failure fail_abort exits without returning any tokens.
+            // EXP-013 review P1 (Stage B.1): stage this window's host-state
+            // transition separately and publish it only AFTER
+            // check_errs("commit") confirms both ranks. out/hist, cur_pos,
+            // both ranks' cur_pos/df_ctx_len, steps, the anchor variable
+            // and the draft shortlist all stay at the last confirmed
+            // prefix while CMD_COMMIT_DRAFT (and any fused draft) runs.
+            // ctl->anchor/base_pos/epoch below are merely staged worker
+            // inputs for the fused draft; they become authoritative only
+            // when the staged transition is confirmed. On failure
+            // fail_abort exits with host state untouched; the P0-4
+            // skip-commit injection likewise discards the pending window.
             bool stopped = false;
-            size_t prev_sz = out.size();
-            for (int k = 0; k < n_acc && (int)out.size() < max_new; ++k) {
+            std::vector<int64_t> pending_out;
+            pending_out.reserve(n_acc);
+            std::vector<int> pending_tiles;
+            std::unordered_set<int> pending_tile_set;
+            for (int k = 0; k < n_acc && (int)(out.size() + pending_out.size()) < max_new; ++k) {
                 int64_t tok = emitted[k];
-                out.push_back(tok);
-                hist.push_back(tok);
-                add_df_extra(tok);
+                pending_out.push_back(tok);
+                if (df_extra_on && !r1->sm75_no_extra_mode &&
+                    tok >= r1->df_vocab_limit && tok < VOCAB_SIZE &&
+                    !(tok >= 248032 && tok < 248096)) {
+                    int tile = (int)(tok >> 4);
+                    if ((int)(df_extra_tiles.size() + pending_tiles.size()) < 512 &&
+                        df_extra_tile_set.find(tile) == df_extra_tile_set.end() &&
+                        pending_tile_set.insert(tile).second) {
+                        pending_tiles.push_back(tile);
+                    }
+                }
                 if (is_stop(tok)) { stopped = true; break; }
             }
-            cur_pos += n_acc;
-            r0->cur_pos = r1->cur_pos = cur_pos;
-            r0->df_ctx_len = r1->df_ctx_len = cur_pos;
-            steps++;
-            total_acc += n_acc;
-            const bool continue_after = !stopped && (int)out.size() < max_new && cur_pos + 1 < max_seq;
+            const int pending_next_pos = cur_pos + n_acc;
+            const int64_t pending_anchor = emitted[n_acc - 1];
+            const bool continue_after = !stopped && (int)(out.size() + pending_out.size()) < max_new &&
+                                        pending_next_pos + 1 < max_seq;
+            const bool inject_this_window = (inject_skip_window >= 0 && !inject_fired &&
+                                             steps == inject_skip_window &&
+                                             (inject_skip_rank == 0 || inject_skip_rank == 1));
+            ctl->inject_skip_commit = inject_this_window ? inject_skip_rank : -1;
             ctl->draft_next = 0;
-            if (continue_after && !r1->tp2_no_fuse_draft) {
+            bool fused_flushed = false;
+            if (continue_after && !r1->tp2_no_fuse_draft && !inject_this_window) {
                 ctl->extra_dirty = 0;
-                flush_df_extra();
-                ctl->epoch = steps;
-                ctl->anchor = emitted[n_acc - 1];
-                ctl->base_pos = cur_pos;
+                if (!pending_tiles.empty() || df_extra_dirty) {
+                    // Stage the effective shortlist (authoritative + pending)
+                    // in pinned host memory for the fused draft WITHOUT
+                    // merging the pending tiles into host state yet.
+                    int n_tot = (int)(df_extra_tiles.size() + pending_tiles.size());
+                    if (!df_extra_tiles.empty())
+                        std::memcpy(r1->h_df_extra_tiles, df_extra_tiles.data(),
+                                    df_extra_tiles.size() * sizeof(int));
+                    if (!pending_tiles.empty())
+                        std::memcpy(r1->h_df_extra_tiles + df_extra_tiles.size(),
+                                    pending_tiles.data(), pending_tiles.size() * sizeof(int));
+                    *r1->h_df_num_extra = n_tot;
+                    ctl->extra_dirty = 1;
+                    fused_flushed = true;
+                }
+                ctl->epoch = steps + 1;
+                ctl->anchor = pending_anchor;
+                ctl->base_pos = pending_next_pos;
                 ctl->leaf_sel_now = leaf_bc ? 1 : 0;
                 ctl->draft_next = 1;
             }
             if (!run_phase(CMD_COMMIT_DRAFT)) break;
+            const bool commit_errs_bad = ctl->errs[0][0] || ctl->errs[0][1] || ctl->errs[1][0] || ctl->errs[1][1];
+            if (inject_this_window && commit_errs_bad) {
+                // EXP-013 P0-4 recovery: the peer rank already committed
+                // locally, the injected rank did not. Host state is still
+                // at the confirmed prefix (pending window discarded, no
+                // leaked step). Rebuild BOTH ranks by re-prefilling the
+                // confirmed prefix, then re-execute this window.
+                inject_fired = true;
+                std::fprintf(stderr, "[TP2][RECOVER] partial commit at window=%d: rank%d committed, rank%d skipped; discarding pending %zu token(s); rewinding both ranks to the confirmed prefix (confirmed_out=%zu cur_pos=%d)\n",
+                             steps, inject_skip_rank ^ 1, inject_skip_rank,
+                             pending_out.size(), out.size(), cur_pos);
+                std::fflush(stderr);
+                // Deterministic replay recovery: re-prefill the ORIGINAL
+                // prompt (bitwise the clean run's initial state — a
+                // re-prefill of the confirmed hist is NOT equivalent,
+                // prefill-shaped batches numerics differ from the
+                // verify-shaped incremental state), then let the main
+                // loop replay the confirmed windows through the identical
+                // draft/verify/commit path. Host state rewinds to
+                // just-after-initial-prefill; the saved confirmed prefix
+                // is compared token-for-token at replay catch-up.
+                replay_saved_out = out;
+                if (!run_phase(CMD_RECOVER_PREFILL)) break;
+                check_errs("recover-prefill");
+                if (ctl->seq_after[0] != ctl->seq_after[1]) {
+                    std::fprintf(stderr, "ERROR: [TP2] recover seq mismatch rank0=%llu rank1=%llu\n",
+                                 (unsigned long long)ctl->seq_after[0],
+                                 (unsigned long long)ctl->seq_after[1]);
+                    fail_abort("recover seq mismatch");
+                }
+                if (ctl->anchor_out[0] != ctl->anchor_out[1]) {
+                    std::fprintf(stderr, "ERROR: [TP2] recover anchor mismatch rank0=%lld rank1=%lld\n",
+                                 (long long)ctl->anchor_out[0], (long long)ctl->anchor_out[1]);
+                    fail_abort("recover anchor mismatch");
+                }
+                if (r0->cur_pos != (int)prompt_ids.size() || r1->cur_pos != (int)prompt_ids.size()) {
+                    std::fprintf(stderr, "ERROR: [TP2] recover cur_pos mismatch (%d/%d expected %zu)\n",
+                                 r0->cur_pos, r1->cur_pos, prompt_ids.size());
+                    fail_abort("recover cur_pos mismatch");
+                }
+                std::fprintf(stderr, "[TP2][RECOVER] both ranks restored from confirmed prefix; replay prefill anchor_out=%lld initial_anchor=%lld match=%d seq=[%llu,%llu]; deterministic replay of %zu confirmed token(s), then live generation\n",
+                             (long long)ctl->anchor_out[0], (long long)replay_saved_out[0],
+                             (int)(ctl->anchor_out[0] == replay_saved_out[0]),
+                             (unsigned long long)ctl->seq_after[0],
+                             (unsigned long long)ctl->seq_after[1],
+                             replay_saved_out.size());
+                std::fflush(stderr);
+                // Rewind host state to just-after-initial-prefill.
+                anchor = replay_saved_out[0];
+                out.clear();
+                out.push_back(anchor);
+                hist = prompt_ids;
+                hist.push_back(anchor);
+                cur_pos = (int)prompt_ids.size();
+                r0->cur_pos = r1->cur_pos = cur_pos;
+                r0->df_ctx_len = r1->df_ctx_len = cur_pos;
+                steps = 0;
+                total_acc = 0;
+                sm75_cur_T = (r1->sm75_verify_T <= 0) ? 4 : 8;
+                sm75_acc_ema = 0.0;
+                sm75_adapt_steps = 0;
+                df_extra_tiles = init_df_extra_tiles;
+                df_extra_tile_set = init_df_extra_tile_set;
+                df_extra_dirty = true;  // recovery prefill reset the device shortlist; loop-top flush restages host tiles
+                prev_seq[0] = ctl->seq_after[0];
+                prev_seq[1] = ctl->seq_after[1];
+                have_draft = false;
+                replaying = true;
+                continue;
+            }
             check_errs("commit");
+            const bool was_replaying = replaying;
+            // CONFIRM: both ranks acknowledged the commit; publish the
+            // staged transition into host state.
+            for (int64_t tok : pending_out) {
+                out.push_back(tok);
+                hist.push_back(tok);
+            }
+            for (int tile : pending_tiles) {
+                df_extra_tile_set.insert(tile);
+                df_extra_tiles.push_back(tile);
+            }
+            df_extra_dirty = fused_flushed ? false : (df_extra_dirty || !pending_tiles.empty());
+            cur_pos = pending_next_pos;
+            r0->cur_pos = r1->cur_pos = cur_pos;
+            r0->df_ctx_len = r1->df_ctx_len = cur_pos;
+            steps++;
+            total_acc += n_acc;
+            anchor = pending_anchor;
+            if (trace_verify) {
+                printf("SM75_VERIFY source=draft pos=%d eligible=%d commit=%d stop=%d\n",
+                       win_base, T_exec, n_acc, (int)stop_flag);
+                fflush(stdout);
+            }
             if (ctl->draft_next) have_draft = true;
             if (ctl_trace) {
                 unsigned long long ds0 = ctl->seq_after[0] - prev_seq[0];
@@ -8406,15 +8593,27 @@ struct TP2Runner {
                 }
                 sm75_adapt_steps++;
             }
-            if (stream_tokens && out.size() > prev_sz) {
+            if (replaying && out.size() >= replay_saved_out.size()) {
+                // EXP-013 P0-4: replayed prefix must reproduce the saved
+                // confirmed prefix token-for-token before resuming.
+                if (out != replay_saved_out) {
+                    std::fprintf(stderr, "ERROR: [TP2] recover replay prefix mismatch (rebuilt %zu tokens vs confirmed %zu)\n",
+                                 out.size(), replay_saved_out.size());
+                    fail_abort("recover replay prefix mismatch");
+                }
+                replaying = false;
+                std::fprintf(stderr, "[TP2][RECOVER] replay catch-up: rebuilt prefix matches confirmed prefix (%zu tokens); resuming live generation\n",
+                             out.size());
+                std::fflush(stderr);
+            }
+            if (stream_tokens && !was_replaying && !pending_out.empty()) {
                 printf("T ");
-                for (size_t k = prev_sz; k < out.size(); ++k)
-                    printf("%s%lld", (k > prev_sz) ? "," : "", (long long)out[k]);
+                for (size_t k = 0; k < pending_out.size(); ++k)
+                    printf("%s%lld", (k > 0) ? "," : "", (long long)pending_out[k]);
                 printf("\n");
                 fflush(stdout);
             }
             if (stopped) break;
-            anchor = emitted[n_acc - 1];
         }
         double dec_end = now_sec();
         quit_workers();
