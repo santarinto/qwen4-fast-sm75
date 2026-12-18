@@ -962,10 +962,6 @@ struct Qwen4IQEngine {
     uint64_t* d_tp2_consumed = nullptr;
     uint64_t* d_tp2_seq = nullptr;
     uint64_t* d_tp2_cur_seq = nullptr;
-    unsigned int* d_tp2_cta_done = nullptr;
-    uint64_t* d_tp2_cta_xfer_done = nullptr;
-    unsigned int* d_tp2_barr_cnt = nullptr;
-    unsigned int* d_tp2_barr_gen = nullptr;
     unsigned long long* d_tp2_err = nullptr;
     unsigned long long* h_tp2_err_pin = nullptr;
     uint8_t* tp2_peer_inbox = nullptr;
@@ -3233,19 +3229,11 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMalloc(&d_tp2_consumed, TP2_INBOX_SLOTS * sizeof(uint64_t)));
             CUDA_CHECK(cudaMalloc(&d_tp2_seq, sizeof(uint64_t)));
             CUDA_CHECK(cudaMalloc(&d_tp2_cur_seq, sizeof(uint64_t)));
-            CUDA_CHECK(cudaMalloc(&d_tp2_cta_done, TP2_INBOX_SLOTS * sizeof(unsigned int)));
-            CUDA_CHECK(cudaMalloc(&d_tp2_cta_xfer_done, TP2_INBOX_SLOTS * sizeof(uint64_t)));
-            CUDA_CHECK(cudaMalloc(&d_tp2_barr_cnt, sizeof(unsigned int)));
-            CUDA_CHECK(cudaMalloc(&d_tp2_barr_gen, sizeof(unsigned int)));
             CUDA_CHECK(cudaMalloc(&d_tp2_err, 2 * sizeof(unsigned long long)));
             CUDA_CHECK(cudaMemset(d_tp2_ready, 0, TP2_INBOX_SLOTS * sizeof(uint64_t)));
             CUDA_CHECK(cudaMemset(d_tp2_consumed, 0, TP2_INBOX_SLOTS * sizeof(uint64_t)));
             CUDA_CHECK(cudaMemset(d_tp2_seq, 0, sizeof(uint64_t)));
             CUDA_CHECK(cudaMemset(d_tp2_cur_seq, 0, sizeof(uint64_t)));
-            CUDA_CHECK(cudaMemset(d_tp2_cta_done, 0, TP2_INBOX_SLOTS * sizeof(unsigned int)));
-            CUDA_CHECK(cudaMemset(d_tp2_cta_xfer_done, 0, TP2_INBOX_SLOTS * sizeof(uint64_t)));
-            CUDA_CHECK(cudaMemset(d_tp2_barr_cnt, 0, sizeof(unsigned int)));
-            CUDA_CHECK(cudaMemset(d_tp2_barr_gen, 0, sizeof(unsigned int)));
             CUDA_CHECK(cudaMemset(d_tp2_err, 0, 2 * sizeof(unsigned long long)));
             CUDA_CHECK(cudaHostAlloc(&h_tp2_err_pin, 2 * sizeof(unsigned long long), cudaHostAllocDefault));
             h_tp2_err_pin[0] = 0; h_tp2_err_pin[1] = 0;
@@ -3683,14 +3671,9 @@ struct Qwen4IQEngine {
         auto do_xfer = [&](const void* src, int send_rows, int row_bytes,
                            int src_stride, int src_off, int dst_stride, int dst_off,
                            void* peer_direct_dst) {
-            size_t total = (send_rows > 0 && row_bytes > 0)
-                ? (size_t)send_rows * (size_t)row_bytes : 0;
-            int grid = 1;
-            if (B > 1 && total > 0) {
-                size_t g = (total + 4095) / 4096;
-                grid = (int)std::max<size_t>(1, std::min<size_t>(16, g));
-            }
-            k_tp2_exchange<<<grid, 256, 0, stream>>>(
+            // EXP-013 P1-2: single-CTA exchange everywhere (see k_tp2_exchange).
+            // The old multi-CTA launch relied on unbounded cross-CTA spins.
+            k_tp2_exchange<<<1, 256, 0, stream>>>(
                 reinterpret_cast<const uint8_t*>(src), send_rows, row_bytes,
                 src_stride, src_off, dst_stride, dst_off,
                 reinterpret_cast<uint8_t*>(peer_direct_dst),
@@ -3698,8 +3681,6 @@ struct Qwen4IQEngine {
                 d_tp2_ready, tp2_peer_ready,
                 d_tp2_consumed, tp2_peer_consumed,
                 d_tp2_seq, d_tp2_cur_seq,
-                d_tp2_cta_done, d_tp2_cta_xfer_done,
-                d_tp2_barr_cnt, d_tp2_barr_gen,
                 d_tp2_err);
         };
 
@@ -7589,10 +7570,6 @@ struct TP2Runner {
             CUDA_CHECK(cudaMemsetAsync(ranks[r]->d_tp2_consumed, 0, TP2_INBOX_SLOTS * sizeof(uint64_t), ranks[r]->stream));
             CUDA_CHECK(cudaMemsetAsync(ranks[r]->d_tp2_seq, 0, sizeof(uint64_t), ranks[r]->stream));
             CUDA_CHECK(cudaMemsetAsync(ranks[r]->d_tp2_cur_seq, 0, sizeof(uint64_t), ranks[r]->stream));
-            CUDA_CHECK(cudaMemsetAsync(ranks[r]->d_tp2_cta_done, 0, TP2_INBOX_SLOTS * sizeof(unsigned int), ranks[r]->stream));
-            CUDA_CHECK(cudaMemsetAsync(ranks[r]->d_tp2_cta_xfer_done, 0, TP2_INBOX_SLOTS * sizeof(uint64_t), ranks[r]->stream));
-            CUDA_CHECK(cudaMemsetAsync(ranks[r]->d_tp2_barr_cnt, 0, sizeof(unsigned int), ranks[r]->stream));
-            CUDA_CHECK(cudaMemsetAsync(ranks[r]->d_tp2_barr_gen, 0, sizeof(unsigned int), ranks[r]->stream));
             CUDA_CHECK(cudaMemsetAsync(ranks[r]->d_tp2_err, 0, 2 * sizeof(unsigned long long), ranks[r]->stream));
             CUDA_CHECK(cudaStreamSynchronize(ranks[r]->stream));
         }

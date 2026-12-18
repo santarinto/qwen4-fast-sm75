@@ -63,27 +63,6 @@ __device__ __forceinline__ unsigned int tp2_dev_load_u32(const unsigned int* ptr
     return r.load(cuda::memory_order_acquire);
 }
 
-// Reusable software grid barrier for grid <= 16 co-resident CTAs (sm75 has 72 SMs).
-__device__ __forceinline__ void tp2_grid_barrier(unsigned int* cnt, unsigned int* gen) {
-    if (gridDim.x <= 1) return;
-    if (threadIdx.x == 0) {
-        cuda::atomic_ref<unsigned int, cuda::thread_scope_device> cr(*cnt);
-        cuda::atomic_ref<unsigned int, cuda::thread_scope_device> gr(*gen);
-        unsigned int g = gr.load(cuda::memory_order_acquire);
-        __threadfence();
-        unsigned int arrived = cr.fetch_add(1u, cuda::memory_order_acq_rel) + 1u;
-        if (arrived == gridDim.x) {
-            cr.store(0u, cuda::memory_order_relaxed);
-            __threadfence();
-            gr.store(g + 1u, cuda::memory_order_release);
-        } else {
-            while (gr.load(cuda::memory_order_acquire) == g) {}
-            __threadfence();
-        }
-    }
-    __syncthreads();
-}
-
 __device__ __forceinline__ void tp2_copy_payload_global(
     uint8_t* dst_base, int dst_off, int dst_stride,
     const uint8_t* src, int src_off, int src_stride,
@@ -114,11 +93,17 @@ __device__ __forceinline__ void tp2_copy_payload_global(
 }
 
 // Universal monotonic-sequence direct-push exchange for one TP2 meeting.
-// seq is incremented exactly once per call on the leader CTA; payload is pushed
-// either directly into a peer's static target buffer (peer_direct_dst != nullptr)
-// or into the peer's ring inbox slot for merge-style meetings (GU/LM).
-// gridDim.x > 1 copies the payload cooperatively and uses a seq-tied CTA
-// completion counter; only the last CTA publishes peer_ready/waits own_ready.
+// seq is incremented exactly once per call on the leader thread; payload is
+// pushed either directly into a peer's static target buffer
+// (peer_direct_dst != nullptr) or into the peer's ring inbox slot for
+// merge-style meetings (GU/LM).
+// EXP-013 P1-2: single-CTA only. The previous multi-CTA path used two
+// unbounded cross-CTA spin waits (grid barrier + cta_xfer_done) with no
+// timeout; a CTA may legitimately never be resident while stream_aux runs
+// the shared expert on the same SMs, so grid > 1 could hang. All launches
+// now use grid = 1. A safe multi-CTA split (leader seq -> copy grid ->
+// leader ready/wait in one stream, one seq per meeting) is deferred until
+// long-prefill measurements show it is needed.
 __global__ void __launch_bounds__(256) k_tp2_exchange(
     const uint8_t* src,
     int send_rows, int row_bytes,
@@ -128,18 +113,16 @@ __global__ void __launch_bounds__(256) k_tp2_exchange(
     uint64_t* own_ready, uint64_t* peer_ready,
     uint64_t* own_consumed, uint64_t* peer_consumed,
     uint64_t* d_seq, uint64_t* d_cur_seq,
-    unsigned int* cta_done, uint64_t* cta_xfer_done,
-    unsigned int* barr_cnt, unsigned int* barr_gen,
     unsigned long long* d_err
 ) {
     int tid = threadIdx.x;
     __shared__ uint64_t s_seq;
-    if (blockIdx.x == 0 && tid == 0) {
+    if (tid == 0) {
         cuda::atomic_ref<uint64_t, cuda::thread_scope_device> sr(*d_seq);
         uint64_t seq = sr.fetch_add(1ULL, cuda::memory_order_acq_rel) + 1ULL;
         tp2_dev_release_u64(d_cur_seq, seq);
         __threadfence();
-        if (d_err[0] == 0ULL) {
+        if (tp2_dev_acquire_u64(reinterpret_cast<const uint64_t*>(d_err)) == 0ULL) {
             if (seq > 1ULL) {
                 tp2_sys_release_u64(own_consumed + ((seq - 1ULL) & (TP2_INBOX_SLOTS - 1)),
                                     seq - 1ULL);
@@ -156,10 +139,9 @@ __global__ void __launch_bounds__(256) k_tp2_exchange(
         __threadfence();
     }
     __syncthreads();
-    if (gridDim.x > 1) tp2_grid_barrier(barr_cnt, barr_gen);
     if (tid == 0) s_seq = tp2_dev_acquire_u64(d_cur_seq);
     __syncthreads();
-    if (d_err[0] != 0ULL) return;
+    if (tp2_dev_acquire_u64(reinterpret_cast<const uint64_t*>(d_err)) != 0ULL) return;
     const uint64_t seq = s_seq;
     const int slot = (int)(seq & (uint64_t)(TP2_INBOX_SLOTS - 1));
 
@@ -167,40 +149,18 @@ __global__ void __launch_bounds__(256) k_tp2_exchange(
         uint8_t* dst_base = (peer_direct_dst != nullptr)
             ? peer_direct_dst
             : (peer_inbox + (size_t)slot * TP2_INBOX_SLOT_BYTES);
-        size_t g = (size_t)blockIdx.x * blockDim.x + (size_t)tid;
-        size_t stride = (size_t)gridDim.x * blockDim.x;
         tp2_copy_payload_global(dst_base, dst_off, dst_stride,
                                 src, src_off, src_stride,
-                                send_rows, row_bytes, g, stride);
+                                send_rows, row_bytes,
+                                (size_t)tid, (size_t)blockDim.x);
     }
     __syncthreads();
     __threadfence_system();
 
-    if (gridDim.x <= 1) {
-        if (tid == 0) {
-            tp2_sys_release_u64(peer_ready + slot, seq);
-            if (!tp2_sys_wait_eq_u64(own_ready + slot, seq, TP2_WAIT_TIMEOUT_CYCLES)) {
-                atomicAdd(d_err, 1ULL);
-            }
-        }
-        __syncthreads();
-        return;
-    }
-
     if (tid == 0) {
-        cuda::atomic_ref<unsigned int, cuda::thread_scope_device> cr(cta_done[slot]);
-        unsigned int arrived = cr.fetch_add(1u, cuda::memory_order_acq_rel) + 1u;
-        if (arrived == gridDim.x) {
-            cr.store(0u, cuda::memory_order_relaxed);
-            __threadfence_system();
-            tp2_sys_release_u64(peer_ready + slot, seq);
-            if (!tp2_sys_wait_eq_u64(own_ready + slot, seq, TP2_WAIT_TIMEOUT_CYCLES)) {
-                atomicAdd(d_err, 1ULL);
-            }
-            __threadfence_system();
-            tp2_dev_release_u64(cta_xfer_done + slot, seq);
-        } else {
-            while (tp2_dev_acquire_u64(cta_xfer_done + slot) != seq) {}
+        tp2_sys_release_u64(peer_ready + slot, seq);
+        if (!tp2_sys_wait_eq_u64(own_ready + slot, seq, TP2_WAIT_TIMEOUT_CYCLES)) {
+            atomicAdd(d_err, 1ULL);
         }
     }
     __syncthreads();
