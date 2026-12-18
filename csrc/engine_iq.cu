@@ -7742,7 +7742,7 @@ struct TP2Runner {
         if (dflash_mode) {
             // EXP-013 P1-3: with Q4SM_SM75_EAGER_VERIFY=1 capture_graphs()
             // deliberately skips verify/tree/commit graphs and CMD_VERIFY /
-            // CMD_COMMIT fall back to eager bodies on both ranks. Only the
+            // CMD_COMMIT_DRAFT fall back to eager bodies on both ranks. Only the
             // T1 ns graphs (checked above) and the rank1 draft graph are
             // mandatory then. Rank policies are enforced equal above.
             if (!ranks[0]->sm75_eager_verify) {
