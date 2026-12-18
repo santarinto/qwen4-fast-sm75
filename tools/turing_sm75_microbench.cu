@@ -56,37 +56,35 @@
 //     warmup_steps); `control_p50_cycles` matches chain_iters loop iterations
 //     of control_iadd (for indep8 it is not 8x PTX ops).
 //
-// Future build with CUDA 12.8 (PREFLIGHT; do not run in TASK-002):
-//   mkdir -p ~/exp/q4sm/2gpu-research/code/build-turing
-//   ~/work/q4sm/q4sm-32/nvcc-wrap.sh -O3 -std=c++17 -arch=sm_75 \
-//     ~/exp/q4sm/2gpu-research/code/tools/turing_sm75_microbench.cu \
-//     -o ~/exp/q4sm/2gpu-research/code/build-turing/turing_sm75_microbench
+// Build with nvcc (CUDA 12.8 or newer) for sm_75:
+//   mkdir -p build-turing
+//   nvcc -O3 -std=c++17 -arch=sm_75 \
+//     tools/turing_sm75_microbench.cu \
+//     -o build-turing/turing_sm75_microbench
 // Optional CUDA 12.8 cubin for SASS/CuAssembler:
-//   ~/work/q4sm/q4sm-32/nvcc-wrap.sh -O3 -std=c++17 -arch=sm_75 -cubin \
-//     ~/exp/q4sm/2gpu-research/code/tools/turing_sm75_microbench.cu \
-//     -o ~/exp/q4sm/2gpu-research/code/build-turing/turing_sm75_microbench.sm75.cubin
-// Future run through gpu_run.sh (not now), one GPU:
+//   nvcc -O3 -std=c++17 -arch=sm_75 -cubin \
+//     tools/turing_sm75_microbench.cu \
+//     -o build-turing/turing_sm75_microbench.sm75.cubin
+// Run on one GPU:
 //   CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 \
-//   ~/work/q4sm/gpu_run.sh start <run_id> \
 //   numactl --cpunodebind=0 --preferred=0 \
-//   ~/exp/q4sm/2gpu-research/code/build-turing/turing_sm75_microbench \
-//   --out-dir /home/santarinto/exp/q4sm/2gpu-research/logs/exp-002
+//   ./build-turing/turing_sm75_microbench \
+//   --out-dir ./logs/exp-002
 // SASS analysis commands (CUDA 12.8 tools):
-//   ~/work/q4sm/toolchain12.8/cuda/bin/cuobjdump --dump-sass \
-//     ~/exp/q4sm/2gpu-research/code/build-turing/turing_sm75_microbench > /tmp/sm75.sass
-//   ~/work/q4sm/toolchain12.8/cuda/bin/cuobjdump --dump-ptx \
-//     ~/exp/q4sm/2gpu-research/code/build-turing/turing_sm75_microbench > /tmp/sm75.ptx
-//   ~/work/q4sm/toolchain12.8/cuda/bin/nvdisasm -c \
-//     ~/exp/q4sm/2gpu-research/code/build-turing/turing_sm75_microbench.sm75.cubin > /tmp/sm75.nvdisasm
+//   cuobjdump --dump-sass \
+//     ./build-turing/turing_sm75_microbench > /tmp/sm75.sass
+//   cuobjdump --dump-ptx \
+//     ./build-turing/turing_sm75_microbench > /tmp/sm75.ptx
+//   nvdisasm -c \
+//     ./build-turing/turing_sm75_microbench.sm75.cubin > /tmp/sm75.nvdisasm
 //   grep -nE 'HMMA|IMMA|LDSM|CS2R|SR_CLOCK|LDG|LDS|BRA|TRAP' /tmp/sm75.sass
 // Check: loop bodies retain HMMA/IMMA/LDSM/LDG/LDS, clock CS2R reads sit before
 // and after each chain, and dependent consumer/trap check precedes end clock.
-// Optional CuAssembler disassembly (new persistent venv, CUDA 12.8 cubin only):
-//   PATH=~/work/q4sm/toolchain12.8/cuda/bin:$PATH \
-//   PYTHONPATH=~/exp/q4sm/2gpu-research/refs/CuAssembler \
-//   ~/exp/q4sm/2gpu-research/tools/cuasm-venv/bin/python \
-//   ~/exp/q4sm/2gpu-research/refs/CuAssembler/bin/cuasm.py \
-//   ~/exp/q4sm/2gpu-research/code/build-turing/turing_sm75_microbench.sm75.cubin \
+// Optional CuAssembler disassembly (CUDA 12.8 cubin only; clone CuAssembler
+// separately and adjust the paths):
+//   PYTHONPATH=<cuassembler-checkout> \
+//   python3 <cuassembler-checkout>/bin/cuasm.py \
+//   ./build-turing/turing_sm75_microbench.sm75.cubin \
 //   -o /tmp/sm75.cuasm
 
 #include <cuda_runtime.h>

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """E2E panel runner for the two-GPU study (TASK-003 item 3).
 
-Runs INSIDE an already-held gpu_run.sh lock (does not take flock).  Supports:
+Runs INSIDE an already-held run lock provided by the caller's GPU-run
+wrapper (does not take flock): the wrapper sets Q4SM_RUN_DIR and owns the
+process group.  Supports:
   * layout single: one engine on GPU0 or GPU1;
   * layout replicas: two engines (GPU0+GPU1), full 14-prompt panel per round,
     with round barriers after the warmup round and before each measured round;
@@ -52,7 +54,9 @@ from pathlib import Path
 
 PROMPTS_TSV_SHA = "72301b3a8998298da6bf6b908f4434b1811adbf3b31a6d23228afa84d42a4a66"
 IDS_ROUNDS_SHA = "40e6cfb3fb39aec362e0fffdd71993855fd0b1dadebec2b200ed772e81a817b6"
-DEFAULT_PROMPTS_DIR = Path.home() / "work/q4sm/bg/q4opt/prompts"
+DEFAULT_PROMPTS_DIR = Path(os.environ.get(
+    "Q4SM_PROMPTS_DIR",
+    str(Path(__file__).resolve().parent.parent / "benchmarks" / "panel-prompts")))
 ROUNDS = 4
 MEASURED_ROUNDS = (1, 2, 3)
 SPEED_RE = re.compile(
@@ -990,7 +994,7 @@ def run_soak_replicas(args, commands, envs, out_dir, prompts, id_lists, manifest
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description="Two-GPU E2E panel runner inside gpu_run.sh lock")
+    p = argparse.ArgumentParser(description="Two-GPU E2E panel runner inside a held GPU-run lock (Q4SM_RUN_DIR set)")
     p.add_argument("--mode", required=True, choices=("nospec", "dflash2"))
     p.add_argument("--layout", choices=("single", "replicas", "pp2", "tp2"), default="single")
     p.add_argument("--gpu", type=int, choices=(0, 1), default=0, help="GPU for --layout single")
@@ -1082,22 +1086,25 @@ def main():
     args = parse_args()
     run_dir_raw = os.environ.get("Q4SM_RUN_DIR")
     if not run_dir_raw:
-        print("error: invoke inside gpu_run.sh (Q4SM_RUN_DIR missing; no flock taken here)",
+        print("error: invoke inside a held GPU-run lock (Q4SM_RUN_DIR missing; no flock taken here)",
               file=sys.stderr)
         return 2
     run_dir = Path(run_dir_raw).resolve(strict=True)
     meta_path = run_dir / "meta.json"
     if not meta_path.is_file():
-        print(f"error: {meta_path} missing (invoke inside gpu_run.sh)", file=sys.stderr)
+        print(f"error: {meta_path} missing (invoke inside a held GPU-run lock)", file=sys.stderr)
         return 2
     meta = json.loads(meta_path.read_text())
     if meta.get("status") != "running" or ("pgid" in meta and meta["pgid"] != os.getpgid(0)):
-        print("error: gpu_run.sh metadata does not own this running process group", file=sys.stderr)
+        print("error: run metadata does not own this running process group", file=sys.stderr)
         return 2
-    for forbidden in (Path.home() / "work/q4sm/bg/q4opt", Path.home() / "exp/q4sm/q4opt"):
+    forbidden_dirs = [Path(p) for p in
+                      os.environ.get("Q4SM_FORBIDDEN_RUN_DIRS", "").split(":") if p]
+    for forbidden in forbidden_dirs:
         try:
             run_dir.relative_to(forbidden.resolve())
-            print(f"error: refusing Q4SM_RUN_DIR under q4opt: {run_dir}", file=sys.stderr)
+            print(f"error: refusing Q4SM_RUN_DIR under a forbidden directory: {run_dir}",
+                  file=sys.stderr)
             return 2
         except ValueError:
             pass

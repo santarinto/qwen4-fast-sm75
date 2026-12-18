@@ -62,14 +62,12 @@
 // Sizes: 2304, 4096, 8192, 16384, 32768, 65536, 262144, 1048576, 16777216 bytes.
 // Warmup defaults to 20 iterations; samples default to 300.
 //
-// Future build (do not build/run in TASK-001; reviewed next):
-//   mkdir -p ~/exp/q4sm/2gpu-research/code/build-exp001
+// Build:
+//   mkdir -p build-exp001
 //   /opt/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_75 \
-//     ~/exp/q4sm/2gpu-research/code/tools/bench_two_gpu_memcpy.cu \
-//     -o ~/exp/q4sm/2gpu-research/code/build-exp001/bench_two_gpu_memcpy
-// Alternative CUDA 12.8 toolchain wrapper:
-//   ~/work/q4sm/q4sm-32/nvcc-wrap.sh -O3 -std=c++17 -arch=sm_75 ... -o ...
-// Run through ~/work/q4sm/gpu_run.sh with:
+//     tools/bench_two_gpu_memcpy.cu \
+//     -o build-exp001/bench_two_gpu_memcpy
+// Run with both GPUs visible:
 //   CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1 \
 //   numactl --cpunodebind=N --preferred=N <binary> ... --buffer-node N
 
