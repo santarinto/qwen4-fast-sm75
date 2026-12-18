@@ -63,6 +63,7 @@ READY_RE = re.compile(r"Ready! max_seq=(\d+) \((\w+) KV")
 RESIDENT_RE = re.compile(r"Experts resident: .*")
 DONE_RE = re.compile(r"^DONE (\d+) ([\d.]+) ([\d.]+) ([\d.]+)$")
 PP2_CONFIRM_RE = re.compile(r"^PP2_ACTIVE(?:\s|$)", re.M)
+TP2_CONFIRM_RE = re.compile(r"^TP2_ACTIVE(?:\s|$)", re.M)
 
 
 def protocol_name(ple_path, transport, rounds=ROUNDS):
@@ -213,6 +214,8 @@ def engine_command(args, transport, ids_path=None):
     cmd = engine_base_args(args)
     if args.layout == "pp2":
         cmd += ["--pp2"]
+    elif args.layout == "tp2":
+        cmd += ["--tp2"]
     if transport == "ids-file":
         cmd += ["--max-new", str(args.max_new), "--ids-file", str(ids_path)]
     else:
@@ -553,10 +556,12 @@ def run_ids_file(args, proc_id, gpu, visible, command, env, out_dir, prompts, id
         errors.append(f"{proc_id}: engine exited rc={rc}")
     if rc != 0:
         return []
-    if args.layout == "pp2":
+    if args.layout in ("pp2", "tp2"):
         raw_text = raw_path.read_text(errors="replace")
-        if not PP2_CONFIRM_RE.search(raw_text):
-            errors.append(f"{proc_id}: missing explicit PP2_ACTIVE confirmation in engine log")
+        confirm_re = TP2_CONFIRM_RE if args.layout == "tp2" else PP2_CONFIRM_RE
+        tag = "TP2_ACTIVE" if args.layout == "tp2" else "PP2_ACTIVE"
+        if not confirm_re.search(raw_text):
+            errors.append(f"{proc_id}: missing explicit {tag} confirmation in engine log")
             return []
     return parse_ids_file_log(raw_path, args.layout, args.mode, args.max_new, args.max_seq,
                               prompts, id_lists, proc_id, gpu, progress, errors, args.rounds)
@@ -987,7 +992,7 @@ def run_soak_replicas(args, commands, envs, out_dir, prompts, id_lists, manifest
 def parse_args():
     p = argparse.ArgumentParser(description="Two-GPU E2E panel runner inside gpu_run.sh lock")
     p.add_argument("--mode", required=True, choices=("nospec", "dflash2"))
-    p.add_argument("--layout", choices=("single", "replicas", "pp2"), default="single")
+    p.add_argument("--layout", choices=("single", "replicas", "pp2", "tp2"), default="single")
     p.add_argument("--gpu", type=int, choices=(0, 1), default=0, help="GPU for --layout single")
     p.add_argument("--engine", required=True)
     p.add_argument("--model", required=True)
@@ -1041,11 +1046,14 @@ def parse_args():
     if args.rounds == 3 and args.soak_seconds > 0:
         raise SystemExit("--rounds 3 is not supported with --soak-seconds")
     if args.topology == "auto":
-        args.topology = "1gpu" if args.layout == "single" else "2gpu-pcie-nop2p"
+        args.topology = ("1gpu" if args.layout == "single" else
+                         ("2gpu-nvlink" if args.layout == "tp2" else "2gpu-pcie-nop2p"))
     if args.topology == "1gpu" and args.layout != "single":
         raise SystemExit("--topology 1gpu requires --layout single")
-    if args.topology.startswith("2gpu") and args.layout not in ("pp2", "replicas"):
-        raise SystemExit(f"--topology {args.topology} requires --layout pp2/replicas")
+    if args.topology.startswith("2gpu") and args.layout not in ("pp2", "replicas", "tp2"):
+        raise SystemExit(f"--topology {args.topology} requires --layout pp2/replicas/tp2")
+    if args.layout == "tp2" and args.transport == "serve-stdin":
+        raise SystemExit("--layout tp2 supports --transport ids-file only")
     if args.layout == "replicas":
         if args.transport not in (None, "serve-stdin"):
             raise SystemExit("--layout replicas requires --transport serve-stdin")
@@ -1204,21 +1212,26 @@ def main():
             soak_ref_map = load_soak_reference(args.reference_responses, prompts, max_new, args.mode)
         deadline = time.monotonic() + args.timeout
         nodes = {}
-        if args.numa == "auto" and args.layout != "pp2":
+        if args.numa == "auto" and args.layout not in ("pp2", "tp2"):
             nodes = gpu_numa_nodes()
             manifest["gpu_numa_nodes"] = nodes
 
-        if args.layout in ("single", "pp2"):
+        if args.layout in ("single", "pp2", "tp2"):
             if args.layout == "single":
                 proc_id = f"gpu{args.gpu}"
                 gpus = [args.gpu]
                 visible = str(args.gpu)
                 numa_desc = numa_prefix(args.gpu, args.numa, nodes) if args.numa == "auto" else "none"
-            else:
+            elif args.layout == "pp2":
                 proc_id = "pp2"
                 gpus = [0, 1]
                 visible = "0,1"
                 numa_desc = "none (pp2 process sees 0,1; external numactl if needed)"
+            else:
+                proc_id = "tp2"
+                gpus = [0, 1]
+                visible = "0,1"
+                numa_desc = "none (tp2 process sees 0,1; per-rank NUMA binding inside engine)"
             base_cmd = engine_command(args, args.transport, ids_rounds)
             command = (numa_desc + base_cmd) if isinstance(numa_desc, list) else base_cmd
             numa_text = " ".join(numa_desc) if isinstance(numa_desc, list) else numa_desc
