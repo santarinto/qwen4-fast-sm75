@@ -7833,6 +7833,32 @@ struct TP2Runner {
                                 CUDA_CHECK(cudaMemcpyAsync(e->d_df_num_extra, e->h_df_num_extra,
                                                            sizeof(int), cudaMemcpyHostToDevice, e->stream));
                             }
+                            {
+                                // EXP-013 fix-1 verification aid (env-gated, off by
+                                // default): print the device-side shortlist staged
+                                // for the first draft of a prompt.
+                                static const bool dbg_extra = []() {
+                                    const char* v = std::getenv("Q4SM_TP2_DEBUG_EXTRA");
+                                    return v != nullptr && std::strcmp(v, "1") == 0;
+                                }();
+                                if (dbg_extra && ctl->epoch == 0 && e->d_df_num_extra != nullptr) {
+                                    CUDA_CHECK(cudaStreamSynchronize(e->stream));
+                                    int ndev = -1;
+                                    CUDA_CHECK(cudaMemcpy(&ndev, e->d_df_num_extra, sizeof(int),
+                                                          cudaMemcpyDeviceToHost));
+                                    int tiles_dev[512];
+                                    int nt = (ndev > 0 && ndev <= 512) ? ndev : 0;
+                                    if (nt > 0)
+                                        CUDA_CHECK(cudaMemcpy(tiles_dev, e->d_df_extra_tiles,
+                                                              (size_t)nt * sizeof(int),
+                                                              cudaMemcpyDeviceToHost));
+                                    std::printf("[TP2][EXTRA] epoch=0 device_num_extra=%d host_num_extra=%d tiles:",
+                                                ndev, e->h_df_num_extra ? *e->h_df_num_extra : -1);
+                                    for (int i = 0; i < nt; ++i) std::printf(" %d", tiles_dev[i]);
+                                    std::printf("\n");
+                                    std::fflush(stdout);
+                                }
+                            }
                             bool want_leaf = (ctl->leaf_sel_now != 0);
                             bool use_graph = (e->graph_df_draft != nullptr &&
                                               e->graph_df_draft_leaf_ok == want_leaf);
@@ -8003,8 +8029,11 @@ struct TP2Runner {
         };
         for (int64_t t : prompt_ids) add_df_extra(t);
         add_df_extra(anchor);
-        ctl->extra_dirty = 0;
-        flush_df_extra();
+        // NOTE: do not flush here. flush_df_extra() clears df_extra_dirty and
+        // only stages the tiles in pinned host memory; the loop-top flush sets
+        // ctl->extra_dirty=1 for the CMD_DRAFT H2D. Flushing here and then
+        // zeroing extra_dirty at loop top silently dropped the initial
+        // prompt tiles on device (EXP-013 fix 1).
 
         const bool use_sampling = false;
         const bool use_prompt_lookup = false;
