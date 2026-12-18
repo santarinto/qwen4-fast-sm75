@@ -6,7 +6,9 @@
 // stored type (IQ4_NL control, Q8_0 Variant A, BF16, F16) the production
 // launch_ple_lookup is run from both a VRAM-resident table and a pinned
 // (zero-copy UVA) table and compared bit-for-bit against the independent
-// host oracle: every row index and all 2048 BF16 outputs per token. The
+// host oracle: all 2048 BF16 outputs per token (the oracle row index is
+// reported in any mismatch message; row selection itself is verified
+// indirectly through the compared embeddings). The
 // B=64 device outputs are also hashed and checked against the blueprint
 // control constants. Exits nonzero on the first mismatch class (all
 // mismatches are reported with b/h/row/d before exiting).
@@ -18,6 +20,7 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -97,8 +100,19 @@ int main() {
                 {d_table_vram, "vram"},
                 {reinterpret_cast<const uint8_t*>(d_table_pin), "uva-pin"},
             };
+            // Sentinel prefill (byte-repeated u16 absent from expected) so a
+            // missed store of an expected-zero element cannot pass silently.
+            uint16_t sentinel = 0xFFFF;
+            for (int cand = 0x1111; cand <= 0xFFFF; cand += 0x1111) {
+                if (std::find(expected.begin(), expected.end(),
+                              static_cast<uint16_t>(cand)) == expected.end()) {
+                    sentinel = static_cast<uint16_t>(cand);
+                    break;
+                }
+            }
             for (const auto& m : maps) {
-                CUDA_CHECK(cudaMemset(d_out, 0, static_cast<size_t>(B) * PLE_IN_DIM * 2));
+                CUDA_CHECK(cudaMemset(d_out, static_cast<int>(sentinel & 0xFF),
+                                      static_cast<size_t>(B) * PLE_IN_DIM * 2));
                 launch_ple_lookup(B, d_ids, d_prev, d_mult, d_offs, d_vsz, c.type, m.base,
                                   reinterpret_cast<__nv_bfloat16*>(d_out), nullptr, nullptr);
                 CUDA_CHECK(cudaDeviceSynchronize());

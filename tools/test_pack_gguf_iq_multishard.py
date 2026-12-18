@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Synthetic tests for multi-shard GGUF reading/packing in pack_gguf_iq.py.
 
-Fixtures and outputs are written only under code/build-exp013/.
+Fixtures and outputs live in a per-run temporary directory (registered for
+cleanup even on failure); no fixed path in the tree is touched.
 """
 import hashlib
 import os
-import shutil
 import struct
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -15,9 +16,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pack_gguf_iq as P
 
 ROOT = Path(__file__).resolve().parent.parent
-BUILD_DIR = ROOT / "build-exp013"
-FIX = BUILD_DIR / "fixtures"
-OUT = BUILD_DIR / "out"
+# Rebound to a per-run TemporaryDirectory in setUpClass before any use.
+FIX = None
+OUT = None
 
 ALIGN = 32
 
@@ -107,8 +108,8 @@ def make_tensors():
             add(b + "attn_q_norm.weight", (8,), P.GGML_F32)
             add(b + "attn_k_norm.weight", (8,), P.GGML_F32)
             add(b + "attn_output.weight", (32, 8), P.GGML_Q8_0)
-            add(b + "indexer.q_proj.weight", (8, 4), P.GGML_BF16)
-            add(b + "indexer.k_proj.weight", (8, 4), P.GGML_BF16)
+            add(b + "indexer.q_proj.weight", (2048, 512), P.GGML_BF16)
+            add(b + "indexer.k_proj.weight", (2048, 128), P.GGML_BF16)
             add(b + "indexer.q_norm.weight", (8,), P.GGML_F32)
             add(b + "indexer.k_norm.weight", (8,), P.GGML_F32)
         add(b + "ffn_gate_inp.weight", (8, 8), P.GGML_F32)
@@ -191,35 +192,34 @@ def sha256(path: Path) -> str:
 class MultiShardTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if BUILD_DIR.exists():
-            shutil.rmtree(BUILD_DIR)
+        global FIX, OUT
+        cls._tmp = tempfile.TemporaryDirectory(prefix="pack-gguf-multishard-")
+        cls.addClassCleanup(cls._tmp.cleanup)
+        root = Path(cls._tmp.name)
+        FIX = root / "fixtures"
+        OUT = root / "out"
         FIX.mkdir(parents=True)
         OUT.mkdir(parents=True)
         cls.items = make_tensors()
         cls.kvs = base_kvs()
         cls.single = write_gguf(FIX / "single.gguf", cls.items, cls.kvs)
+        cls._single_q4iq = None
+        cls._split2 = None
 
-    def _pack(self, shards, out_name):
-        out = OUT / out_name
-        P.pack_target_gguf(shards, str(out))
-        return out
+    def _single_pack(self):
+        """Reference single-shard pack, built on demand so tests 02-04 do
+        not depend on test_01 having run first."""
+        if self._single_q4iq is None or not self._single_q4iq.exists():
+            self._single_q4iq = self._pack([self.single], "single.q4iq")
+        return self._single_q4iq
 
-    def test_01_single_packs_ok(self):
-        out = self._pack([self.single], "single.q4iq")
-        self.assertGreater(out.stat().st_size, 512 * 1024)
-        self.assertEqual(sha256(out), sha256(self._pack([self.single], "single2.q4iq")))
-
-    def test_02_full_split_matches_single_and_tensor_table(self):
-        two = []
-        for i, (name, dims, tt, raw) in enumerate(self.items):
-            two.append([])
+    def _make_split2(self):
+        """The canonical 2-shard split (also used by tests 10-11)."""
+        if self._split2 is not None and all(p.exists() for p in self._split2):
+            return self._split2
         shard0, shard1 = [], []
         for name, dims, tt, raw in self.items:
-            # Put layers 0..17 + part of layer 18 in shard0; rest (starting with
-            # blk.18.ffn_up_exps and blk.18.hc_attn_norm) in shard1.
-            l = None
-            if name.startswith("blk."):
-                l = int(name.split(".")[1])
+            l = int(name.split(".")[1]) if name.startswith("blk.") else None
             if l is None or l < 18:
                 shard0.append((name, dims, tt, raw))
             elif l == 18:
@@ -235,6 +235,24 @@ class MultiShardTests(unittest.TestCase):
                         split_no=0, split_count=2, split_tensors_count=total)
         p1 = write_gguf(FIX / "split2-1.gguf", shard1, [],
                         split_no=1, split_count=2, split_tensors_count=total)
+        self._split2 = (p0, p1)
+        return self._split2
+
+    def _pack(self, shards, out_name):
+        out = OUT / out_name
+        P.pack_target_gguf(shards, str(out))
+        return out
+
+    def test_01_single_packs_ok(self):
+        out = self._pack([self.single], "single.q4iq")
+        self.assertGreater(out.stat().st_size, 512 * 1024)
+        self.assertEqual(sha256(out), sha256(self._pack([self.single], "single2.q4iq")))
+
+    def test_02_full_split_matches_single_and_tensor_table(self):
+        # Layers 0..17 + part of layer 18 in shard0; rest (starting with
+        # blk.18.ffn_up_exps and blk.18.hc_attn_norm) in shard1.
+        p0, p1 = self._make_split2()
+        total = len(self.items)
         with P.GGUFMultiReader([str(p0), str(p1)]) as r:
             self.assertEqual(set(r.tensors), {x[0] for x in self.items})
             self.assertEqual(len(r.tensor_table), total)
@@ -244,7 +262,7 @@ class MultiShardTests(unittest.TestCase):
                 self.assertEqual(dstart, owner.data_start)
                 self.assertEqual(nbytes, len(r.get_view(name)))
                 self.assertIn(name, owner.tensors)
-        out_single = OUT / "single.q4iq"
+        out_single = self._single_pack()
         out_split = self._pack([p0, p1], "split2.q4iq")
         self.assertEqual(sha256(out_split), sha256(out_single))
         # reversed input shard order must produce identical result
@@ -279,7 +297,7 @@ class MultiShardTests(unittest.TestCase):
                                     split_no=i, split_count=3,
                                     split_tensors_count=total))
         out = self._pack(paths, "split3.q4iq")
-        self.assertEqual(sha256(out), sha256(OUT / "single.q4iq"))
+        self.assertEqual(sha256(out), sha256(self._single_pack()))
 
     def test_04_moving_part_of_layer18_between_shards_is_equivalent(self):
         # Same 2-shard size but move blk.18.hc_attn_norm.weight and
@@ -303,14 +321,14 @@ class MultiShardTests(unittest.TestCase):
         p1 = write_gguf(FIX / "split3-1-moved.gguf", s1, [],
                         split_no=1, split_count=2, split_tensors_count=total)
         out = self._pack([p0, p1], "split2-moved.q4iq")
-        self.assertEqual(sha256(out), sha256(OUT / "single.q4iq"))
+        self.assertEqual(sha256(out), sha256(self._single_pack()))
 
     # ---- negative tests ----
     def test_10_empty_and_incomplete_sets(self):
         with self.assertRaises(ValueError):
             P.GGUFMultiReader([])
-        p0 = FIX / "split2-0.gguf"
-        with self.assertRaises(ValueError):
+        p0, _ = self._make_split2()
+        with self.assertRaisesRegex(ValueError, "incomplete GGUF split set"):
             P.GGUFMultiReader([str(p0)])
         with self.assertRaises(ValueError):
             P.GGUFMultiReader([str(p0), str(p0)])
@@ -325,12 +343,11 @@ class MultiShardTests(unittest.TestCase):
             P.GGUFMultiReader([str(p0), str(dupno)])
 
     def test_11_split_counts_validation(self):
-        p0 = FIX / "split2-0.gguf"
-        p1 = FIX / "split2-1.gguf"
+        p0, p1 = self._make_split2()
         # inconsistent split.tensors.count across shards
         bad = write_gguf(FIX / "bad-tcount.gguf", [], [],
                          split_no=1, split_count=2, split_tensors_count=len(self.items) + 1)
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "split.tensors.count mismatch"):
             P.GGUFMultiReader([str(p0), str(bad)])
         # same tensor count but wrong total
         b0 = write_gguf(FIX / "bad-total0.gguf", self.items[:1], self.kvs,

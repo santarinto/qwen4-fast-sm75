@@ -51,20 +51,19 @@ static double percentile(std::vector<float> v, double q) {
 
 int main(int argc, char** argv) {
     std::string only;
+    // Validate each --type value as parsed (both forms): an unknown value
+    // must error even if a later --type would overwrite it, and the empty
+    // value means "all" in both forms.
+    auto accept_type = [&](const std::string& s) -> bool {
+        if (s.empty() || s == "all") { only.clear(); return true; }
+        if (s == "iq4_nl" || s == "q8_0" || s == "bf16" || s == "f16") { only = s; return true; }
+        return false;
+    };
     for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) == "--type" && i + 1 < argc) only = argv[++i];
-        else if (std::string(argv[i]).rfind("--type=", 0) == 0) {
-            only = argv[i] + 7;
-            if (only.empty()) { std::fprintf(stderr, "usage: ple_bench [--type all|iq4_nl|q8_0|bf16|f16]\n"); return 2; }
-        }
-        else { std::fprintf(stderr, "usage: ple_bench [--type all|iq4_nl|q8_0|bf16|f16]\n"); return 2; }
-    }
-    // Reject unknown types before any CUDA allocation (review #9): an
-    // unrecognized --type must error, not silently skip every case.
-    if (!only.empty() && only != "all" && only != "iq4_nl" && only != "q8_0" &&
-        only != "bf16" && only != "f16") {
-        std::fprintf(stderr, "usage: ple_bench [--type all|iq4_nl|q8_0|bf16|f16]\n");
-        return 2;
+        bool ok = false;
+        if (std::string(argv[i]) == "--type" && i + 1 < argc) ok = accept_type(argv[++i]);
+        else if (std::string(argv[i]).rfind("--type=", 0) == 0) ok = accept_type(argv[i] + 7);
+        if (!ok) { std::fprintf(stderr, "usage: ple_bench [--type all|iq4_nl|q8_0|bf16|f16]\n"); return 2; }
     }
     int64_t offs[16], vsz[16];
     fixture_dict(offs, vsz);
@@ -115,7 +114,9 @@ int main(int argc, char** argv) {
                         launch_ple_lookup(B, ids, d_prev, d_mult, d_offs, d_vsz, c.type,
                                           m.base, d_out, nullptr, nullptr);
                     };
-                    for (int w = 0; w < kWarmup; ++w) launch(mode == 0 ? d_rep : d_rot);
+                    for (int w = 0; w < kWarmup; ++w)
+                        launch(mode == 0 ? d_rep
+                                         : d_rot + static_cast<size_t>(w % (kGroup + 1)) * static_cast<size_t>(B));
                     CUDA_CHECK(cudaDeviceSynchronize());
                     cudaEvent_t ev0, ev1;
                     CUDA_CHECK(cudaEventCreate(&ev0));

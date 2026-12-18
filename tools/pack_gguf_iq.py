@@ -227,7 +227,11 @@ class GGUFReaderFast:
         if self.file_size < 24:
             raise ValueError(f"GGUF file too small: {self.path}")
         self.f = open(self.path, "rb")
-        self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ)
+        except Exception:
+            self.f.close()
+            raise
         self.kv = {}
         self.tensors = {}
         self.tensor_table = {}
@@ -339,7 +343,7 @@ class GGUFReaderFast:
             numel = 1
             for d in dims:
                 numel *= int(d)
-            if bs <= 0 or numel % bs != 0:
+            if bs <= 0 or numel % bs != 0 or int(dims[0]) % bs != 0 or any(int(d) <= 0 for d in dims):
                 raise ValueError(f"invalid numel {numel} for block size {bs}: {name} in {self.path}")
             nbytes = (numel // bs) * nb
             abs_off = self.data_start + int(toff)
@@ -351,6 +355,15 @@ class GGUFReaderFast:
                 raise ValueError(f"duplicate tensor {name} in {self.path}")
             self.tensors[name] = (dims, tt, abs_off, nbytes)
             self.tensor_table[name] = (self.shard_index, self.data_start, int(toff), nbytes, dims, tt)
+        # Reject overlapping nonempty tensor ranges within this shard
+        # (adjacent ranges and zero-byte tensors are fine).
+        intervals = sorted((abs_off, abs_off + nbytes, name)
+                             for name, (_, _, abs_off, nbytes) in self.tensors.items() if nbytes > 0)
+        for (s0, e0, n0), (s1, e1, n1) in zip(intervals, intervals[1:]):
+            if s1 < e0:
+                raise ValueError(
+                    f"overlapping tensor ranges in {self.path}: {n0} [{s0},{e0}) "
+                    f"overlaps {n1} [{s1},{e1})")
 
     def get_view(self, name: str) -> memoryview:
         _, _, abs_off, nbytes = self.tensors[name]
@@ -361,8 +374,10 @@ class GGUFReaderFast:
         return self.mm[abs_off:abs_off + nbytes]
 
     def close(self):
-        self.mm.close()
-        self.f.close()
+        try:
+            self.mm.close()
+        finally:
+            self.f.close()
 
 
 class GGUFMultiReader:
@@ -413,6 +428,8 @@ class GGUFMultiReader:
                 ordered = sorted(readers, key=lambda r: r.split_no)
                 for idx, r in enumerate(ordered):
                     r.shard_index = idx
+                    for tname, row in r.tensor_table.items():
+                        r.tensor_table[tname] = (idx,) + row[1:]
             merged_kv = {}
             for r in ordered:
                 for k, v in r.kv.items():
@@ -463,11 +480,18 @@ class GGUFMultiReader:
         return self._owner[name].get_bytes(name)
 
     def close(self):
+        """Close every shard, then surface the first cleanup failure (e.g. a
+        BufferError from a still-live tensor view). Callers must release
+        views before closing; cleanup can be retried after releasing them."""
+        first_exc = None
         for r in self.readers:
             try:
                 r.close()
-            except Exception:
-                pass
+            except Exception as exc:  # keep closing the remaining shards
+                if first_exc is None:
+                    first_exc = exc
+        if first_exc is not None:
+            raise first_exc
 
     def __enter__(self):
         return self
@@ -554,6 +578,46 @@ def required_target_tensors():
     return req
 
 
+def _target_preflight_errors(r, out_path=None):
+    """Shared read-only checks run before any output file is opened:
+    expert gate/up type agreement and indexer projection shapes.
+    Returns (type_mismatches, indexer_errors) as lists of strings."""
+    type_mismatches = []
+    indexer_errors = []
+    for l in range(40):
+        b = f"blk.{l}."
+        g_name, u_name = b + "ffn_gate_exps.weight", b + "ffn_up_exps.weight"
+        if g_name in r.tensors and u_name in r.tensors:
+            gt, ut = r.tensors[g_name][1], r.tensors[u_name][1]
+            if gt != ut:
+                type_mismatches.append(
+                    f"layer {l}: expert gate/up type mismatch ({gt} vs {ut})")
+        if l % 4 == 3:
+            for suffix, want in (("indexer.q_proj.weight", (2048, 512)),
+                                 ("indexer.k_proj.weight", (2048, 128))):
+                name = b + suffix
+                if name in r.tensors:
+                    got = tuple(int(d) for d in r.tensors[name][0])
+                    if got != want:
+                        indexer_errors.append(
+                            f"layer {l}: {suffix} dims {got} != expected {want} "
+                            f"(cannot form the [640, 2048] idx_qk concat)")
+    return type_mismatches, indexer_errors
+
+
+def _check_out_not_input(r, out_path):
+    """Reject an output path that aliases an input shard (samefile covers
+    symlinks and hardlinks; realpath covers a dangling symlink)."""
+    out_real = os.path.realpath(out_path)
+    for p in r.paths:
+        if os.path.realpath(p) == out_real or (
+                os.path.exists(out_path) and os.path.exists(p)
+                and os.path.samefile(out_path, p)):
+            raise ValueError(
+                f"output path {out_path} aliases input shard {p}; "
+                f"refusing to overwrite the input")
+
+
 def pack_target_gguf(gguf_path, out_path: str):
     t0 = time.perf_counter()
     r = GGUFMultiReader(gguf_path)
@@ -567,6 +631,17 @@ def pack_target_gguf(gguf_path, out_path: str):
             f"incomplete target GGUF set: missing {len(missing_kv)} metadata keys "
             f"{missing_kv[:3]} and {len(missing_tensors)} tensors "
             f"{missing_tensors[:5]}")
+    type_mismatches, indexer_errors = _target_preflight_errors(r)
+    try:
+        _check_out_not_input(r, out_path)
+    except ValueError as exc:
+        r.close()
+        raise ValueError(f"target GGUF preflight failed: {exc}") from exc
+    if type_mismatches or indexer_errors:
+        r.close()
+        raise ValueError(
+            "target GGUF preflight failed: "
+            + "; ".join((type_mismatches + indexer_errors)[:5]))
     w = Q4IQWriter(out_path)
 
     def copy_gguf(src_name: str, dst_name: str):
@@ -832,11 +907,18 @@ def validate_target_gguf_set(gguf_paths):
                      "blk.1.ple_norm_conv.weight", "blk.1.ple_conv1d.weight"]:
             if name in r.tensors:
                 global_target += tensor_target_bytes(name)
+        required_set = set(required_target_tensors())
+        # blk.1 PLE tensors are already counted in global_target above.
+        ple_global = {"blk.1.ple_key.weight", "blk.1.ple_value.weight",
+                      "blk.1.ple_norm_key.weight", "blk.1.ple_norm_query.weight",
+                      "blk.1.ple_norm_conv.weight", "blk.1.ple_conv1d.weight"}
         for l in range(40):
             b = f"blk.{l}."
             dense = 0
             for name in r.tensors:
                 if not name.startswith(b):
+                    continue
+                if name not in required_set or name in ple_global:
                     continue
                 if name in (b + "ffn_gate_exps.weight", b + "ffn_up_exps.weight",
                             b + "ffn_down_exps.weight"):
@@ -865,10 +947,14 @@ def validate_target_gguf_set(gguf_paths):
             layers.append({"layer": l, "dense_target_bytes": dense,
                            "expert_target_bytes": exp_bytes,
                            "total_target_bytes": dense + exp_bytes})
-        extra = sorted(set(r.tensors) - set(required_target_tensors()))
+        extra = sorted(set(r.tensors) - required_set)
         ple_suspects = sorted(n for n in r.tensors if ("ple" in n.lower() or "per_layer" in n.lower()))
+        type_mismatches, indexer_errors = _target_preflight_errors(r)
         return {
-            "status": "complete" if not (missing_kv or missing_tensors) else "incomplete",
+            "status": "complete" if not (missing_kv or missing_tensors
+                                          or type_mismatches or indexer_errors) else "incomplete",
+            "expert_type_mismatches": type_mismatches,
+            "indexer_dim_errors": indexer_errors,
             "shard_count": len(r.paths),
             "shards": [{"path": p, "size": os.path.getsize(p)} for p in r.paths],
             "tensor_count": len(r.tensors),
@@ -907,11 +993,13 @@ def main():
     ap.add_argument("--cvec-out",   default="/root/models/cvec.q4iq")
     args = ap.parse_args()
 
+    if args.validate_only:
+        if not args.gguf:
+            ap.error("--validate-only requires --gguf")
+        print(json.dumps(validate_target_gguf_set(args.gguf), indent=2))
+        return
     if args.gguf:
-        if args.validate_only:
-            print(json.dumps(validate_target_gguf_set(args.gguf), indent=2))
-        else:
-            pack_target_gguf(args.gguf, args.out)
+        pack_target_gguf(args.gguf, args.out)
     if args.dflash_dir:
         pack_dflash2_iq(args.dflash_dir, args.dflash_out, use_q8=args.df_q8)
     if args.cvec_gguf:
