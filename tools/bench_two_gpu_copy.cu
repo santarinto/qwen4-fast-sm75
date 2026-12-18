@@ -123,6 +123,13 @@ void measure(Endpoint& src, Endpoint& dst, void* staging, int node, int samples)
         CUDA(cudaMemsetAsync(dst.data, 0, size, dst.stream));
         CUDA(cudaStreamSynchronize(dst.stream));
         for (int i = 0; i < warmups; ++i) copy(src, dst, staging, size);
+        // Reset destination (and host staging) after warmup: the readback
+        // below then verifies a timed transfer, not warmup leftovers. For
+        // the host route, poisoning staging also catches a missing D2H leg.
+        dst.select();
+        CUDA(cudaMemsetAsync(dst.data, 0, size, dst.stream));
+        CUDA(cudaStreamSynchronize(dst.stream));
+        if (staging) std::memset(staging, 0, size);
         std::vector<double> times;
         times.reserve(samples);
         for (int i = 0; i < samples; ++i) {
@@ -159,8 +166,14 @@ int main(int argc, char** argv) {
         if (argc != 4 || (std::strcmp(argv[1], "peer") && std::strcmp(argv[1], "host")))
             throw std::runtime_error("usage: bench_two_gpu_copy --probe | {host NODE|peer -1} SAMPLES");
         const bool direct = std::strcmp(argv[1], "peer") == 0;
-        const int node = std::stoi(argv[2]);
-        const int samples = std::stoi(argv[3]);
+        auto parse_int = [](const char* s) {
+            size_t pos = 0;
+            const int v = std::stoi(s, &pos);
+            if (pos != std::strlen(s)) throw std::runtime_error("trailing text in numeric argument");
+            return v;
+        };
+        const int node = parse_int(argv[2]);
+        const int samples = parse_int(argv[3]);
         if (samples < 1 || samples > 10000 || (direct ? node != -1 : node < 0))
             throw std::runtime_error("invalid NUMA node or sample count");
 

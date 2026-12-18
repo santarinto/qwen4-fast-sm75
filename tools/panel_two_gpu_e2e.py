@@ -12,9 +12,10 @@ Modes: nospec / dflash2.  Paths to engine, model, PLE and drafter are user
 supplied.  Output is written only inside $Q4SM_RUN_DIR (own run directory).
 
 Transport:
-  * single/pp2 default --transport ids-file (rc5 native panel, --ids-file).
-  * single/pp2 --transport serve-stdin is available so single-GPU controls use
-    the same serve-stdin transport as replica runs.
+  * single/pp2/tp2 default --transport ids-file (rc5 native panel, --ids-file).
+  * single --transport serve-stdin is available so single-GPU controls use
+    the same serve-stdin transport as replica runs; pp2/tp2 reject it
+    (ids-file only, enforced by the engine and by this runner).
   * replicas always use --serve-stdin: both processes are started, READY is
     awaited, round 0 (warmup) is completed, then a barrier synchronizes before
     measured rounds 1-3.  A round wall window is measured from the actual first
@@ -444,6 +445,24 @@ class EngineProcess:
                 return rec
             # Other engine diagnostic lines stay in raw log.
 
+    def _wait_with_drain(self, budget_s):
+        """Wait for exit while archiving any further stdout (post-QUIT
+        diagnostics such as HIST_TOTAL) into the raw log. Bounded."""
+        fd = self.proc.stdout.fileno()
+        end = time.monotonic() + budget_s
+        while time.monotonic() < end:
+            ready, _, _ = select.select([self.proc.stdout], [], [], 0.1)
+            if ready:
+                block = os.read(fd, 65536)
+                if block:
+                    self.raw.write(block)
+                    self.raw.flush()
+                else:
+                    break
+            if self.proc.poll() is not None:
+                break
+        return self.proc.poll() is not None
+
     def close(self):
         if self.proc.poll() is None:
             try:
@@ -451,15 +470,12 @@ class EngineProcess:
                 self.proc.stdin.flush()
             except (BrokenPipeError, OSError):
                 pass
-            try:
-                self.proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
+            if not self._wait_with_drain(10):
                 self.proc.terminate()
-                try:
-                    self.proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
+                if not self._wait_with_drain(5):
                     self.proc.kill()
                     self.proc.wait()
+        self._wait_with_drain(2)
         if self.rc is None:
             self.rc = self.proc.returncode
         for stream in (self.proc.stdin, self.proc.stdout):
@@ -759,10 +775,9 @@ def load_soak_reference(path, prompts, max_new, mode):
         ids = rec.get("output_ids")
         if not isinstance(ids, list) or len(ids) != max_new or rec.get("ntokens") != max_new:
             raise RuntimeError(f"soak reference {p}:{lineno}: expected {max_new} output IDs")
-        try:
-            ids = [int(x) for x in ids]
-        except (TypeError, ValueError) as e:
-            raise RuntimeError(f"soak reference {p}:{lineno}: non-integer output IDs") from e
+        if any(isinstance(x, bool) or not isinstance(x, int) for x in ids):
+            raise RuntimeError(f"soak reference {p}:{lineno}: non-integer output IDs")
+        ids = list(ids)
         if pi in ref and ref[pi] != ids:
             raise RuntimeError(f"soak reference {p}: inconsistent IDs across rows for prompt {pi}")
         ref[pi] = ids
@@ -1056,8 +1071,11 @@ def parse_args():
         raise SystemExit("--topology 1gpu requires --layout single")
     if args.topology.startswith("2gpu") and args.layout not in ("pp2", "replicas", "tp2"):
         raise SystemExit(f"--topology {args.topology} requires --layout pp2/replicas/tp2")
-    if args.layout == "tp2" and args.transport == "serve-stdin":
-        raise SystemExit("--layout tp2 supports --transport ids-file only")
+    if args.layout == "tp2" and args.topology == "2gpu-pcie-nop2p":
+        raise SystemExit("--layout tp2 requires --topology 2gpu-nvlink "
+                         "(bidirectional peer access + native peer atomics)")
+    if args.layout in ("tp2", "pp2") and args.transport == "serve-stdin":
+        raise SystemExit(f"--layout {args.layout} supports --transport ids-file only")
     if args.layout == "replicas":
         if args.transport not in (None, "serve-stdin"):
             raise SystemExit("--layout replicas requires --transport serve-stdin")
@@ -1066,10 +1084,18 @@ def parse_args():
         args.transport = "ids-file"
     if args.mode == "dflash2" and not args.dflash:
         raise SystemExit("--mode dflash2 requires --dflash")
-    if args.max_new < 1 or args.timeout <= 0:
-        raise SystemExit("invalid max-new/timeout")
-    if args.soak_seconds < 0:
-        raise SystemExit("--soak-seconds must be >= 0")
+    owned_flags = ("--model", "--ple-gguf", "--dflash")
+    for tok in args.engine_arg or []:
+        if tok in owned_flags or any(tok.startswith(f + "=") for f in owned_flags):
+            raise SystemExit(
+                f"--engine-arg may not override runner-owned flag {tok!r} "
+                "(use --model/--ple/--dflash instead)")
+    if args.max_new < 2:
+        raise SystemExit("--max-new must be >= 2 (one-token panels have no decode interval)")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        raise SystemExit("invalid --timeout (must be finite and > 0)")
+    if not math.isfinite(args.soak_seconds) or args.soak_seconds < 0:
+        raise SystemExit("--soak-seconds must be finite and >= 0")
     if args.soak_seconds > 0:
         if args.layout != "replicas":
             raise SystemExit("--soak-seconds is supported only with --layout replicas")
@@ -1100,14 +1126,20 @@ def main():
         return 2
     forbidden_dirs = [Path(p) for p in
                       os.environ.get("Q4SM_FORBIDDEN_RUN_DIRS", "").split(":") if p]
-    for forbidden in forbidden_dirs:
-        try:
-            run_dir.relative_to(forbidden.resolve())
-            print(f"error: refusing Q4SM_RUN_DIR under a forbidden directory: {run_dir}",
-                  file=sys.stderr)
-            return 2
-        except ValueError:
-            pass
+
+    def under_forbidden(path):
+        for forbidden in forbidden_dirs:
+            try:
+                path.relative_to(forbidden.resolve())
+                return True
+            except ValueError:
+                pass
+        return False
+
+    if under_forbidden(run_dir):
+        print(f"error: refusing Q4SM_RUN_DIR under a forbidden directory: {run_dir}",
+              file=sys.stderr)
+        return 2
     if args.out_dir:
         out_dir = (Path(args.out_dir) if Path(args.out_dir).is_absolute()
                    else run_dir / args.out_dir).resolve()
@@ -1118,6 +1150,23 @@ def main():
     except ValueError:
         print("error: --out-dir must be inside $Q4SM_RUN_DIR (own run directory)", file=sys.stderr)
         return 2
+    if under_forbidden(out_dir):
+        print(f"error: refusing --out-dir under a forbidden directory: {out_dir}",
+              file=sys.stderr)
+        return 2
+    hist_out = args.engine_env_map.get("Q4SM_HIST_OUT")
+    if hist_out:
+        hist_path = Path(hist_out).resolve()
+        try:
+            hist_path.relative_to(run_dir)
+        except ValueError:
+            print(f"error: Q4SM_HIST_OUT must be inside $Q4SM_RUN_DIR: {hist_path}",
+                  file=sys.stderr)
+            return 2
+        if under_forbidden(hist_path):
+            print(f"error: refusing Q4SM_HIST_OUT under a forbidden directory: {hist_path}",
+                  file=sys.stderr)
+            return 2
     try:
         out_dir.mkdir(parents=True, exist_ok=False)
     except FileExistsError:
@@ -1286,20 +1335,20 @@ def main():
                 numa_descs.append(prefix)
                 texts.append(" ".join(prefix) if prefix else "none")
             manifest["gpu_numa_nodes"] = nodes
-            manifest_procs = []
+            # Pass the manifest list directly so process entries survive a
+            # spawn failure in the second replica (no post-hoc extend).
+            manifest_procs = manifest["processes"]
             summary["gpus"] = [0, 1]
             summary["visible_devices"] = ["0", "1"]
             if args.soak_seconds > 0:
                 soak_metrics = run_soak_replicas(
                     args, commands, envs, out_dir, prompts, id_lists, manifest_procs,
                     progress, errors, texts, soak_ref_map, soak_ref_info)
-                manifest["processes"].extend(manifest_procs)
                 summary["metrics"] = {"replicas": soak_metrics}
                 summary["records"] = soak_metrics.get("requests_total", 0)
             else:
                 records = run_replicas(args, commands, envs, out_dir, prompts, id_lists,
                                        manifest_procs, progress, errors, texts)
-                manifest["processes"].extend(manifest_procs)
                 if records:
                     summary["metrics"] = {"replicas": summarize_replicas(
                         records, prompts, max_new, args.mode, args.measured_rounds)}

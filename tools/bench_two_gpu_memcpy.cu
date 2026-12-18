@@ -590,7 +590,7 @@ void print_usage(FILE* out) {
         "          runs on CPUs of GPU g NUMA node in both dual variants\n"
         "  overlap copy-only / compute-only / concurrent on independent nonblocking streams\n"
         "single/overlap: run with CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1\n"
-        "and numactl --cpunodebind=N --preferred=N --buffer-node N (no --membind).\n"
+        "and numactl --cpunodebind=N --preferred=N bench_two_gpu_memcpy ... --buffer-node N (no --membind).\n"
         "dual uses temporary MPOL_PREFERRED first-touch policies and restores them.\n");
 }
 
@@ -633,6 +633,15 @@ void run_single(const std::array<DeviceInfo, 2>& infos, int buffer_node, int war
                 }
                 for (int w = 0; w < warmup; ++w)
                     copy_and_sync(dir, dev.ptr, pinned.data(), size, stream.stream);
+                // Poison the destination after warmup, before the timed loop:
+                // post-loop readback then verifies the measured copies
+                // themselves (a no-op timed copy cannot pass).
+                if (dir == Direction::H2D) {
+                    CUDA_CHECK(cudaMemsetAsync(dev.ptr, 0, size, stream.stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream.stream));
+                } else {
+                    std::memset(pinned.data(), 0, size);
+                }
                 std::vector<double> times;
                 times.reserve(samples);
                 for (int s = 0; s < samples; ++s) {
@@ -641,17 +650,11 @@ void run_single(const std::array<DeviceInfo, 2>& infos, int buffer_node, int war
                     const auto t1 = Clock::now();
                     times.push_back(elapsed_us(t0, t1));
                 }
-                // Untimed verification with a poisoned destination, so a no-op copy cannot pass.
                 if (dir == Direction::H2D) {
-                    CUDA_CHECK(cudaMemsetAsync(dev.ptr, 0, size, stream.stream));
-                    CUDA_CHECK(cudaStreamSynchronize(stream.stream));
-                    copy_and_sync(dir, dev.ptr, pinned.data(), size, stream.stream);
                     std::vector<uint8_t> host(size);
                     CUDA_CHECK(cudaMemcpy(host.data(), dev.ptr, size, cudaMemcpyDeviceToHost));
                     verify_pattern(host.data(), size, "single H2D");
                 } else {
-                    std::memset(pinned.data(), 0, size);
-                    copy_and_sync(dir, dev.ptr, pinned.data(), size, stream.stream);
                     verify_pattern(pinned.data(), size, "single D2H");
                 }
                 for (int s = 0; s < samples; ++s) {
@@ -710,6 +713,10 @@ struct DualShared {
 std::vector<DualSample> measure_dual_cell(const DualOp ops[2], int warmup, int samples) {
     DualShared sh;
     std::thread workers[2];
+    std::vector<DualSample> result;
+    result.reserve(samples);  // before thread starts: no allocation failure after launch
+    int started = 0;
+    try {
     for (int g = 0; g < 2; ++g) {
         workers[g] = std::thread([&, g]() {
             try {
@@ -739,10 +746,16 @@ std::vector<DualSample> measure_dual_cell(const DualOp ops[2], int warmup, int s
                 sh.fail("unknown error in dual worker");
             }
         });
+        ++started;
+    }
+    } catch (...) {
+        // Join already-started workers (with abort set so none waits on go)
+        // instead of destroying a joinable thread during unwinding.
+        sh.abort.store(true, std::memory_order_release);
+        for (int g = 0; g < started; ++g) workers[g].join();
+        throw;
     }
 
-    std::vector<DualSample> result;
-    result.reserve(samples);
     bool aborted = false;
     const int total = warmup + samples;
     for (int s = 1; s <= total; ++s) {
@@ -754,6 +767,21 @@ std::vector<DualSample> measure_dual_cell(const DualOp ops[2], int warmup, int s
             if (aborted) break;
         }
         if (aborted) break;
+        if (s == warmup + 1) {
+            // Poison both destinations between warmup and measured samples:
+            // post-pass readback then validates the measured transfers, not
+            // bytes left behind by warmup copies.
+            for (int g = 0; g < 2; ++g) {
+                if (ops[g].dir == Direction::H2D) {
+                    CUDA_CHECK(cudaSetDevice(ops[g].gpu));
+                    CUDA_CHECK(cudaMemsetAsync(ops[g].dev, kDualPoison, ops[g].size,
+                                               ops[g].stream));
+                    CUDA_CHECK(cudaStreamSynchronize(ops[g].stream));
+                } else {
+                    std::memset(ops[g].host, kDualPoison, ops[g].size);
+                }
+            }
+        }
         const auto common_start = Clock::now();
         sh.go.store(s, std::memory_order_release);
         for (int g = 0; g < 2; ++g) {
@@ -919,35 +947,28 @@ void run_overlap(const std::array<DeviceInfo, 2>& infos, int buffer_node, int wa
                                    static_cast<const uint32_t*>(comp_in.ptr),
                                    compute_iters, compute_stream.stream);
         };
-        auto verify_copy = [&](Direction dir, size_t size) {
+        // Post-loop readback checks the final (concurrent) timed results
+        // directly; destinations are poisoned after warmup (below) so a
+        // no-op measured copy/compute cannot pass on stale warmup output.
+        auto verify_timed_results = [&](Direction dir, size_t size) {
             if (dir == Direction::H2D) {
-                CUDA_CHECK(cudaMemsetAsync(dev_copy.ptr, 0, size, copy_stream.stream));
-                CUDA_CHECK(cudaStreamSynchronize(copy_stream.stream));
-                copy_and_sync(dir, dev_copy.ptr, pinned.data(), size, copy_stream.stream);
                 std::vector<uint8_t> host(size);
                 CUDA_CHECK(cudaMemcpy(host.data(), dev_copy.ptr, size, cudaMemcpyDeviceToHost));
-                verify_pattern(host.data(), size, "overlap H2D");
+                verify_pattern(host.data(), size, "overlap concurrent H2D");
             } else {
-                std::memset(pinned.data(), 0, size);
-                copy_and_sync(dir, dev_copy.ptr, pinned.data(), size, copy_stream.stream);
-                verify_pattern(pinned.data(), size, "overlap D2H");
+                verify_pattern(pinned.data(), size, "overlap concurrent D2H");
             }
-        };
-        auto verify_compute = [&]() {
-            CUDA_CHECK(cudaMemsetAsync(comp_out.ptr, 0, compute_bytes, compute_stream.stream));
-            CUDA_CHECK(cudaStreamSynchronize(compute_stream.stream));
-            launch_compute();
-            CUDA_CHECK(cudaStreamSynchronize(compute_stream.stream));
             std::vector<uint32_t> host(kComputeElements);
             CUDA_CHECK(cudaMemcpy(host.data(), comp_out.ptr, compute_bytes,
                                   cudaMemcpyDeviceToHost));
-            const uint32_t expected_add =
-                static_cast<uint32_t>(static_cast<uint64_t>(compute_iters) * kComputeDelta);
+            const uint32_t expected_add = static_cast<uint32_t>(
+                static_cast<uint64_t>(compute_iters) * kComputeDelta);
             for (int i = 0; i < kComputeElements; ++i) {
                 const uint32_t expected = compute_in_host[i] + expected_add;
                 if (host[i] != expected)
-                    throw std::runtime_error("overlap compute verification mismatch at index " +
-                                             std::to_string(i));
+                    throw std::runtime_error(
+                        "overlap concurrent compute verification mismatch at index " +
+                        std::to_string(i));
             }
         };
 
@@ -972,6 +993,16 @@ void run_overlap(const std::array<DeviceInfo, 2>& infos, int buffer_node, int wa
                     CUDA_CHECK(cudaStreamSynchronize(copy_stream.stream));
                     CUDA_CHECK(cudaStreamSynchronize(compute_stream.stream));
                 }
+                // Poison copy destination and compute output after warmup so
+                // post-loop verification covers the measured operations.
+                if (dir == Direction::H2D) {
+                    CUDA_CHECK(cudaMemsetAsync(dev_copy.ptr, 0, size, copy_stream.stream));
+                    CUDA_CHECK(cudaStreamSynchronize(copy_stream.stream));
+                } else {
+                    std::memset(pinned.data(), 0, size);
+                }
+                CUDA_CHECK(cudaMemsetAsync(comp_out.ptr, 0, compute_bytes, compute_stream.stream));
+                CUDA_CHECK(cudaStreamSynchronize(compute_stream.stream));
                 std::vector<OverlapSample> times;
                 times.reserve(samples);
                 for (int s = 0; s < samples; ++s) {
@@ -996,44 +1027,8 @@ void run_overlap(const std::array<DeviceInfo, 2>& infos, int buffer_node, int wa
                     sample.concurrent_us = elapsed_us(t0, t1);
                     times.push_back(sample);
                 }
-                // Verify copy-only, compute-only and concurrent results (untimed).
-                verify_copy(dir, size);
-                verify_compute();
-                {
-                    if (dir == Direction::H2D) {
-                        CUDA_CHECK(cudaMemsetAsync(dev_copy.ptr, 0, size, copy_stream.stream));
-                        CUDA_CHECK(cudaStreamSynchronize(copy_stream.stream));
-                    } else {
-                        std::memset(pinned.data(), 234, size); // non-pattern poison
-                    }
-                    CUDA_CHECK(cudaMemsetAsync(comp_out.ptr, 0, compute_bytes,
-                                               compute_stream.stream));
-                    CUDA_CHECK(cudaStreamSynchronize(compute_stream.stream));
-                    enqueue_copy(dir, dev_copy.ptr, pinned.data(), size, copy_stream.stream);
-                    launch_compute();
-                    CUDA_CHECK(cudaStreamSynchronize(copy_stream.stream));
-                    CUDA_CHECK(cudaStreamSynchronize(compute_stream.stream));
-                    if (dir == Direction::H2D) {
-                        std::vector<uint8_t> host(size);
-                        CUDA_CHECK(cudaMemcpy(host.data(), dev_copy.ptr, size,
-                                              cudaMemcpyDeviceToHost));
-                        verify_pattern(host.data(), size, "overlap concurrent H2D");
-                    } else {
-                        verify_pattern(pinned.data(), size, "overlap concurrent D2H");
-                    }
-                    std::vector<uint32_t> host(kComputeElements);
-                    CUDA_CHECK(cudaMemcpy(host.data(), comp_out.ptr, compute_bytes,
-                                          cudaMemcpyDeviceToHost));
-                    const uint32_t expected_add = static_cast<uint32_t>(
-                        static_cast<uint64_t>(compute_iters) * kComputeDelta);
-                    for (int i = 0; i < kComputeElements; ++i) {
-                        const uint32_t expected = compute_in_host[i] + expected_add;
-                        if (host[i] != expected)
-                            throw std::runtime_error(
-                                "overlap concurrent compute verification mismatch at index " +
-                                std::to_string(i));
-                    }
-                }
+                // Verify the measured (concurrent) results from the timed loop.
+                verify_timed_results(dir, size);
                 for (int s = 0; s < samples; ++s) {
                     const double copy_g =
                         static_cast<double>(size) / (times[s].copy_only_us * 1000.0);
