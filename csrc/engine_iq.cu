@@ -958,16 +958,23 @@ struct Qwen4IQEngine {
     uint8_t* d_tp2_inbox = nullptr;
     uint64_t* d_tp2_ready = nullptr;
     uint64_t* d_tp2_consumed = nullptr;
-    uint64_t* d_tp2_epoch = nullptr;
+    uint64_t* d_tp2_seq = nullptr;
+    uint64_t* d_tp2_cur_seq = nullptr;
+    unsigned int* d_tp2_cta_done = nullptr;
+    uint64_t* d_tp2_cta_xfer_done = nullptr;
+    unsigned int* d_tp2_barr_cnt = nullptr;
+    unsigned int* d_tp2_barr_gen = nullptr;
     unsigned long long* d_tp2_err = nullptr;
     unsigned long long* h_tp2_err_pin = nullptr;
     uint8_t* tp2_peer_inbox = nullptr;
     uint64_t* tp2_peer_ready = nullptr;
     uint64_t* tp2_peer_consumed = nullptr;
+    float* tp2_peer_sk2_part = nullptr;
+    __nv_bfloat16* tp2_peer_dn_full = nullptr;
+    __nv_bfloat16* tp2_peer_ple_emb = nullptr;
     __nv_bfloat16* d_tp2_gdn_qkvz_compact = nullptr;
     float* d_tp2_gdn_ba_local = nullptr;
     __nv_bfloat16* d_tp2_dn_full = nullptr;
-    block_q8_1* d_tp2_gu_inter_local = nullptr;
     block_q8_1* d_tp2_gu_local_canon = nullptr;
     Tp2LmPair* d_tp2_lm_local = nullptr;
     bool tp2_capture_no_warmup = false;
@@ -3190,18 +3197,27 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMalloc(&d_tp2_inbox, (size_t)TP2_INBOX_SLOTS * TP2_INBOX_SLOT_BYTES));
             CUDA_CHECK(cudaMalloc(&d_tp2_ready, TP2_INBOX_SLOTS * sizeof(uint64_t)));
             CUDA_CHECK(cudaMalloc(&d_tp2_consumed, TP2_INBOX_SLOTS * sizeof(uint64_t)));
-            CUDA_CHECK(cudaMalloc(&d_tp2_epoch, sizeof(uint64_t)));
+            CUDA_CHECK(cudaMalloc(&d_tp2_seq, sizeof(uint64_t)));
+            CUDA_CHECK(cudaMalloc(&d_tp2_cur_seq, sizeof(uint64_t)));
+            CUDA_CHECK(cudaMalloc(&d_tp2_cta_done, TP2_INBOX_SLOTS * sizeof(unsigned int)));
+            CUDA_CHECK(cudaMalloc(&d_tp2_cta_xfer_done, TP2_INBOX_SLOTS * sizeof(uint64_t)));
+            CUDA_CHECK(cudaMalloc(&d_tp2_barr_cnt, sizeof(unsigned int)));
+            CUDA_CHECK(cudaMalloc(&d_tp2_barr_gen, sizeof(unsigned int)));
             CUDA_CHECK(cudaMalloc(&d_tp2_err, 2 * sizeof(unsigned long long)));
             CUDA_CHECK(cudaMemset(d_tp2_ready, 0, TP2_INBOX_SLOTS * sizeof(uint64_t)));
             CUDA_CHECK(cudaMemset(d_tp2_consumed, 0, TP2_INBOX_SLOTS * sizeof(uint64_t)));
-            CUDA_CHECK(cudaMemset(d_tp2_epoch, 0, sizeof(uint64_t)));
+            CUDA_CHECK(cudaMemset(d_tp2_seq, 0, sizeof(uint64_t)));
+            CUDA_CHECK(cudaMemset(d_tp2_cur_seq, 0, sizeof(uint64_t)));
+            CUDA_CHECK(cudaMemset(d_tp2_cta_done, 0, TP2_INBOX_SLOTS * sizeof(unsigned int)));
+            CUDA_CHECK(cudaMemset(d_tp2_cta_xfer_done, 0, TP2_INBOX_SLOTS * sizeof(uint64_t)));
+            CUDA_CHECK(cudaMemset(d_tp2_barr_cnt, 0, sizeof(unsigned int)));
+            CUDA_CHECK(cudaMemset(d_tp2_barr_gen, 0, sizeof(unsigned int)));
             CUDA_CHECK(cudaMemset(d_tp2_err, 0, 2 * sizeof(unsigned long long)));
             CUDA_CHECK(cudaHostAlloc(&h_tp2_err_pin, 2 * sizeof(unsigned long long), cudaHostAllocDefault));
             h_tp2_err_pin[0] = 0; h_tp2_err_pin[1] = 0;
             CUDA_CHECK(cudaMalloc(&d_tp2_gdn_qkvz_compact, (size_t)C * 8192 * sizeof(__nv_bfloat16)));
             CUDA_CHECK(cudaMalloc(&d_tp2_gdn_ba_local, (size_t)C * 32 * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&d_tp2_dn_full, (size_t)C * HIDDEN_SIZE * sizeof(__nv_bfloat16)));
-            CUDA_CHECK(cudaMalloc(&d_tp2_gu_inter_local, (size_t)C * 8 * 16 * sizeof(block_q8_1)));
             CUDA_CHECK(cudaMalloc(&d_tp2_gu_local_canon, (size_t)C * 8 * 8 * sizeof(block_q8_1)));
             CUDA_CHECK(cudaMalloc(&d_tp2_lm_local, (size_t)max_verify_T * sizeof(Tp2LmPair)));
         }
@@ -3299,8 +3315,10 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMalloc(&d_ple_v,   (size_t)C * HIDDEN_SIZE * sizeof(__nv_bfloat16)));
             CUDA_CHECK(cudaMalloc(&d_ple_gv,  (size_t)C * HC_DIM * sizeof(__nv_bfloat16)));
 
-            CUDA_CHECK(cudaMalloc(&d_gdn_qkvz,  (size_t)C * 12288 * sizeof(__nv_bfloat16)));
-            CUDA_CHECK(cudaMalloc(&d_gdn_ba_f32,(size_t)C * 64 * sizeof(float)));
+            if (!tp2_mode) {
+                CUDA_CHECK(cudaMalloc(&d_gdn_qkvz,  (size_t)C * 12288 * sizeof(__nv_bfloat16)));
+                CUDA_CHECK(cudaMalloc(&d_gdn_ba_f32,(size_t)C * 64 * sizeof(float)));
+            }
             CUDA_CHECK(cudaMalloc(&d_gdn_core,  (size_t)C * 4096 * sizeof(__nv_bfloat16)));
 
             CUDA_CHECK(cudaMalloc(&d_q_raw,    (size_t)C * 8192 * sizeof(__nv_bfloat16)));
@@ -3614,19 +3632,27 @@ struct Qwen4IQEngine {
             std::fprintf(stderr, "ERROR: [TP2] invalid forward B=%d (pf_chunk=%d)\n", B, pf_chunk);
             std::exit(1);
         }
-        k_tp2_epoch_inc<<<1, 1, 0, stream>>>(d_tp2_epoch);
-
-        auto do_xfer = [&](int c, const void* src, int send_rows, int recv_rows, int row_bytes,
-                           int src_stride, int src_off, int dst_stride, int dst_off, void* dst) {
-            k_tp2_exchange<<<1, 256, 0, stream>>>(
-                reinterpret_cast<const uint8_t*>(src), send_rows, recv_rows, row_bytes,
-                src_stride, src_off, dst_stride, dst_off, reinterpret_cast<uint8_t*>(dst),
-                d_tp2_inbox, tp2_peer_inbox, d_tp2_ready, tp2_peer_ready,
-                d_tp2_consumed, tp2_peer_consumed, d_tp2_epoch, d_tp2_err,
-                tp2_rank, c);
-        };
-        auto own_inbox_slot = [&](int c) -> const uint8_t* {
-            return d_tp2_inbox + (size_t)(c & (TP2_INBOX_SLOTS - 1)) * TP2_INBOX_SLOT_BYTES;
+        auto do_xfer = [&](const void* src, int send_rows, int row_bytes,
+                           int src_stride, int src_off, int dst_stride, int dst_off,
+                           void* peer_direct_dst) {
+            size_t total = (send_rows > 0 && row_bytes > 0)
+                ? (size_t)send_rows * (size_t)row_bytes : 0;
+            int grid = 1;
+            if (B > 1 && total > 0) {
+                size_t g = (total + 4095) / 4096;
+                grid = (int)std::max<size_t>(1, std::min<size_t>(16, g));
+            }
+            k_tp2_exchange<<<grid, 256, 0, stream>>>(
+                reinterpret_cast<const uint8_t*>(src), send_rows, row_bytes,
+                src_stride, src_off, dst_stride, dst_off,
+                reinterpret_cast<uint8_t*>(peer_direct_dst),
+                d_tp2_inbox, tp2_peer_inbox,
+                d_tp2_ready, tp2_peer_ready,
+                d_tp2_consumed, tp2_peer_consumed,
+                d_tp2_seq, d_tp2_cur_seq,
+                d_tp2_cta_done, d_tp2_cta_xfer_done,
+                d_tp2_barr_cnt, d_tp2_barr_gen,
+                d_tp2_err);
         };
 
         // Embed + widen to 4 streams [B, 8192], initial grouped RMSNorm.
@@ -3684,18 +3710,15 @@ struct Qwen4IQEngine {
 
         for (int l = 0; l < NUM_LAYERS; ++l) {
             const auto& lw = layers[l];
-            const int cO = (l == 0) ? 0 : (3 * l + 1);
-            const int cGU = cO + 1;
-            const int cDN = cO + 2;
 
-            // Layer 1 PLE: lookup on rank0 only, then GPU0 -> GPU1 4096*B byte push.
+            // Layer 1 PLE: lookup on rank0 only, then GPU0 -> GPU1 4096*B byte direct push.
             if (l == 1) {
                 if (tp2_rank == 0) {
                     launch_ple_lookup(B, d_tok_ids, d_ple_prev, d_ple_mult, d_ple_offs, d_ple_vsz,
                                       ple_desc.type, d_ple_base, d_ple_emb, nullptr, stream);
                 }
-                do_xfer(3, d_ple_emb, (tp2_rank == 0) ? B : 0, (tp2_rank == 1) ? B : 0,
-                        4096, 4096, 0, 4096, 0, d_ple_emb);
+                do_xfer(d_ple_emb, (tp2_rank == 0) ? B : 0, 4096,
+                        4096, 0, 4096, 0, tp2_peer_ple_emb);
                 matmul_iq(w_ple_key, d_ple_emb, nullptr, d_ple_k, B, false, false, true);
                 matmul_iq(w_ple_val, d_ple_emb, nullptr, d_ple_v, B, false, false, true);
                 k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(d_ple_k, w_ple_nk, d_ple_kn, nullptr);
@@ -3722,21 +3745,19 @@ struct Qwen4IQEngine {
                     CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
                 }
                 matmul_iq(lw.gdn_qkvz, d_mixed, d_q8_2048, d_tp2_gdn_qkvz_compact, B, false, false, true);
-                k_tp2_gdn_qkvz_relayout<<<B, 256, 0, stream>>>(d_tp2_gdn_qkvz_compact, d_gdn_qkvz, B);
                 if (par_ba) CUDA_CHECK(cudaStreamWaitEvent(stream, ev_join, 0));
                 else matmul_iq(lw.gdn_ba, d_mixed, d_q8_2048, d_tp2_gdn_ba_local, B, true, false, true);
-                k_tp2_gdn_ba_relayout<<<B, 64, 0, stream>>>(d_tp2_gdn_ba_local, d_gdn_ba_f32, B);
-                k_gdn_conv1d_silu_fast_iq<<<96, 64, 0, stream>>>(
-                    d_gdn_qkvz, lw.gdn_conv, d_gdn_conv_state[gi], nullptr, B, B, nullptr);
-                k_gdn_recurrence_iq<false><<<dim3(16, 16), 128, 0, stream>>>(
-                    d_gdn_qkvz, d_gdn_ba_f32, lw.gdn_neg_A, lw.gdn_dt_bias,
-                    d_gdn_state[gi], d_gdn_state[gi], nullptr, d_gdn_core, B, nullptr);
-                k_gdn_norm_gate_q8<<<dim3(B, 16), 128, 0, stream>>>(
-                    d_gdn_core, d_gdn_qkvz, lw.gdn_norm, d_q8_4096);
+                k_tp2_gdn_conv1d_silu_fast_iq<<<96, 64, 0, stream>>>(
+                    d_tp2_gdn_qkvz_compact, lw.gdn_conv, d_gdn_conv_state[gi], B, B);
+                k_tp2_gdn_recurrence_iq<<<dim3(16, 16), 128, 0, stream>>>(
+                    d_tp2_gdn_qkvz_compact, d_tp2_gdn_ba_local, lw.gdn_neg_A, lw.gdn_dt_bias,
+                    d_gdn_state[gi], d_gdn_state[gi], d_gdn_core, B);
+                k_tp2_gdn_norm_gate_q8<<<dim3(B, 16), 128, 0, stream>>>(
+                    d_gdn_core, d_tp2_gdn_qkvz_compact, lw.gdn_norm, d_q8_4096);
                 float* local_part = d_sk2_part + (size_t)tp2_rank * B * HIDDEN_SIZE;
-                float* peer_part  = d_sk2_part + (size_t)(1 - tp2_rank) * B * HIDDEN_SIZE;
+                float* peer_slot = tp2_peer_sk2_part + (size_t)tp2_rank * B * HIDDEN_SIZE;
                 launch_tp2_out_partial(lw.gdn_out, local_part);
-                do_xfer(cO, local_part, B, B, 8192, 8192, 0, 8192, 0, peer_part);
+                do_xfer(local_part, B, 8192, 8192, 0, 8192, 0, peer_slot);
                 k_hc_combine_cvec_norm_q8<<<dim3(B, 4), 256, 0, stream>>>(
                     d_hyper, nullptr, nullptr, nullptr, nullptr, d_inj_w,
                     nullptr, 0.0f, lw.mhc_norm, d_normed, d_q8_8192, d_sk2_part, B);
@@ -3801,9 +3822,9 @@ struct Qwen4IQEngine {
                 k_tp2_qsa_splitkv_stage2_gate_q8<<<dim3(B, 8), 256, 0, stream>>>(
                     d_part_O, d_part_m, d_part_l, d_q_gate, d_attn_out, d_q8_4096, n_splits);
                 float* local_part = d_sk2_part + (size_t)tp2_rank * B * HIDDEN_SIZE;
-                float* peer_part  = d_sk2_part + (size_t)(1 - tp2_rank) * B * HIDDEN_SIZE;
+                float* peer_slot = tp2_peer_sk2_part + (size_t)tp2_rank * B * HIDDEN_SIZE;
                 launch_tp2_out_partial(lw.attn_o, local_part);
-                do_xfer(cO, local_part, B, B, 8192, 8192, 0, 8192, 0, peer_part);
+                do_xfer(local_part, B, 8192, 8192, 0, 8192, 0, peer_slot);
                 k_hc_combine_cvec_norm_q8<<<dim3(B, 4), 256, 0, stream>>>(
                     d_hyper, nullptr, nullptr, nullptr, nullptr, d_inj_w,
                     nullptr, 0.0f, lw.mhc_norm, d_normed, d_q8_8192, d_sk2_part, B);
@@ -3856,26 +3877,24 @@ struct Qwen4IQEngine {
             int me = (B == 1) ? 8 : ((B <= 8) ? 64 : ((B <= 16) ? 128 : 256));
             if (use_stile_gu) {
                 int gu_grid = (B == 1) ? std::max(128, num_sms * 2) : (num_sms * 4);
-                #define CALL_TP2_GU_ST(GT) k_tp2_moe_gu_silu_s8tc_stile<GT, 36><<<gu_grid, 256, 0, stream>>>(lw.d_exp_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_q8_2048, d_tp2_gu_inter_local, lw.up_off)
+                #define CALL_TP2_GU_ST(GT) k_tp2_moe_gu_silu_s8tc_stile<GT, 36><<<gu_grid, 256, 0, stream>>>(lw.d_exp_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_q8_2048, d_tp2_gu_local_canon, lw.up_off)
                 DISPATCH_MOE_STILE_TYPE(lw.gu_type, CALL_TP2_GU_ST);
                 #undef CALL_TP2_GU_ST
             } else if (t1_branch) {
-                #define CALL_TP2_GU_T1(GT) k_moe_gu_silu_q8_t1<GT><<<dim3(8, 8), 256, 0, stream>>>(lw.d_exp_ptrs, d_topk_ids, d_q8_2048, d_tp2_gu_inter_local, lw.gu_row_bytes, lw.up_off)
+                #define CALL_TP2_GU_T1(GT) k_tp2_moe_gu_silu_q8_t1<GT><<<dim3(8, 8), 256, 0, stream>>>(lw.d_exp_ptrs, d_topk_ids, d_q8_2048, d_tp2_gu_local_canon, lw.gu_row_bytes, lw.up_off)
                 DISPATCH_GGML_TYPE(lw.gu_type, CALL_TP2_GU_T1);
                 #undef CALL_TP2_GU_T1
             } else {
-                #define CALL_TP2_GU_PF(GT) k_moe_gu_silu_q8_pf<GT><<<dim3(me, 8), 256, 0, stream>>>(lw.d_exp_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_q8_2048, d_tp2_gu_inter_local, lw.gu_row_bytes, lw.up_off)
+                #define CALL_TP2_GU_PF(GT) k_tp2_moe_gu_silu_q8_pf<GT><<<dim3(me, 8), 256, 0, stream>>>(lw.d_exp_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_q8_2048, d_tp2_gu_local_canon, lw.gu_row_bytes, lw.up_off)
                 DISPATCH_GGML_TYPE(lw.gu_type, CALL_TP2_GU_PF);
                 #undef CALL_TP2_GU_PF
             }
             const int t1_mode = t1_branch ? 1 : 0;
             const int n_pos = B * 8;
-            k_tp2_gu_pack_local<<<n_pos, 64, 0, stream>>>(
-                d_tp2_gu_inter_local, d_sorted_tok, d_sorted_slot, d_tp2_gu_local_canon, B, t1_mode);
-            do_xfer(cGU, d_tp2_gu_local_canon, B, 0, 2304, 2304, 0, 0, 0, nullptr);
+            do_xfer(d_tp2_gu_local_canon, B, 2304, 2304, 0, 2304, 0, nullptr);
             k_tp2_gu_merge_scatter<<<n_pos, 128, 0, stream>>>(
-                d_tp2_gu_local_canon, own_inbox_slot(cGU), d_sorted_tok, d_sorted_slot,
-                d_moe_inter_q8, B, n_pos, t1_mode, tp2_rank);
+                d_tp2_gu_local_canon, d_tp2_inbox, d_tp2_cur_seq,
+                d_sorted_tok, d_sorted_slot, d_moe_inter_q8, B, n_pos, t1_mode, tp2_rank);
             if (use_stile_dn) {
                 int dn_grid = (B == 1) ? std::max(256, num_sms * 6) : (num_sms * 8);
                 #define CALL_TP2_DN_ST(GT) k_tp2_moe_down_s8tc_stile<GT><<<dn_grid, 128, 0, stream>>>(lw.d_exp_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_off)
@@ -3895,8 +3914,8 @@ struct Qwen4IQEngine {
                 d_moe_part8, d_sh_out + tp2_rank * 1024, d_sh_gate_f32,
                 d_tp2_dn_full + tp2_rank * 1024);
             uint8_t* dn_src = reinterpret_cast<uint8_t*>(d_tp2_dn_full + tp2_rank * 1024);
-            uint8_t* dn_dst = reinterpret_cast<uint8_t*>(d_tp2_dn_full + (1 - tp2_rank) * 1024);
-            do_xfer(cDN, dn_src, B, B, 2048, 4096, 0, 4096, 0, dn_dst);
+            do_xfer(dn_src, B, 2048, 4096, 0, 4096, tp2_rank * 2048,
+                    reinterpret_cast<uint8_t*>(tp2_peer_dn_full));
             const float* next_nw = (l + 1 < NUM_LAYERS) ? layers[l + 1].ahc_norm : w_out_hc_norm;
             k_hc_combine_cvec_norm_q8<<<dim3(B, 4), 256, 0, stream>>>(
                 d_hyper, d_tp2_dn_full, nullptr, nullptr, nullptr, d_inj_w,
@@ -3911,7 +3930,7 @@ struct Qwen4IQEngine {
             matmul_iq(w_out_hc_up, d_hc_down, nullptr, d_hc_up, lm_B, false, false, true);
             k_hc_mix_finalize_q8<<<lm_B, 256, 0, stream>>>(norm_src, d_hc_up, d_mixed, d_q8_2048);
 
-            constexpr int lm_parts = 243;
+            constexpr int lm_parts = 485;
             const int lm_rows = VOCAB_SIZE / 2;
             const int n_tiles = lm_rows / 16;
             const int base_id = tp2_rank * lm_rows;
@@ -3926,11 +3945,12 @@ struct Qwen4IQEngine {
             else if (lm_B <= 32) launch_lm_range(std::integral_constant<int, 4>{});
             else                 launch_lm_range(std::integral_constant<int, 8>{});
             k_tp2_lm_local_stage2<<<lm_B, 256, 0, stream>>>(d_lm_part_v, d_lm_part_i, d_tp2_lm_local, lm_parts);
-            do_xfer(121, d_tp2_lm_local, 1, 0, 8 * lm_B, 8 * lm_B, 0, 0, 0, nullptr);
-            k_tp2_lm_merge<<<lm_B, 32, 0, stream>>>(d_tp2_lm_local, d_tp2_inbox, 121, d_out_ids, lm_B);
+            do_xfer(d_tp2_lm_local, 1, 8 * lm_B, 8 * lm_B, 0, 8 * lm_B, 0, nullptr);
+            k_tp2_lm_merge<<<lm_B, 32, 0, stream>>>(
+                d_tp2_lm_local, d_tp2_inbox, d_tp2_cur_seq, d_out_ids, lm_B);
         } else {
-            // Keep the fixed 122-meeting sequence stable across all forwards.
-            do_xfer(121, nullptr, 0, 0, 0, 0, 0, 0, 0, nullptr);
+            // Keep a matching exchange step on both ranks even when LM is skipped.
+            do_xfer(nullptr, 0, 0, 0, 0, 0, 0, nullptr);
         }
     }
 
@@ -7325,11 +7345,22 @@ struct TP2Runner {
         ranks[1]->tp2_peer_inbox = ranks[0]->d_tp2_inbox;
         ranks[1]->tp2_peer_ready = ranks[0]->d_tp2_ready;
         ranks[1]->tp2_peer_consumed = ranks[0]->d_tp2_consumed;
+        ranks[0]->tp2_peer_sk2_part = ranks[1]->d_sk2_part;
+        ranks[1]->tp2_peer_sk2_part = ranks[0]->d_sk2_part;
+        ranks[0]->tp2_peer_dn_full = ranks[1]->d_tp2_dn_full;
+        ranks[1]->tp2_peer_dn_full = ranks[0]->d_tp2_dn_full;
+        ranks[0]->tp2_peer_ple_emb = ranks[1]->d_ple_emb;
+        ranks[1]->tp2_peer_ple_emb = ranks[0]->d_ple_emb;
         for (int r = 0; r < 2; ++r) {
             CUDA_CHECK(cudaSetDevice(r));
             CUDA_CHECK(cudaMemsetAsync(ranks[r]->d_tp2_ready, 0, TP2_INBOX_SLOTS * sizeof(uint64_t), ranks[r]->stream));
             CUDA_CHECK(cudaMemsetAsync(ranks[r]->d_tp2_consumed, 0, TP2_INBOX_SLOTS * sizeof(uint64_t), ranks[r]->stream));
-            CUDA_CHECK(cudaMemsetAsync(ranks[r]->d_tp2_epoch, 0, sizeof(uint64_t), ranks[r]->stream));
+            CUDA_CHECK(cudaMemsetAsync(ranks[r]->d_tp2_seq, 0, sizeof(uint64_t), ranks[r]->stream));
+            CUDA_CHECK(cudaMemsetAsync(ranks[r]->d_tp2_cur_seq, 0, sizeof(uint64_t), ranks[r]->stream));
+            CUDA_CHECK(cudaMemsetAsync(ranks[r]->d_tp2_cta_done, 0, TP2_INBOX_SLOTS * sizeof(unsigned int), ranks[r]->stream));
+            CUDA_CHECK(cudaMemsetAsync(ranks[r]->d_tp2_cta_xfer_done, 0, TP2_INBOX_SLOTS * sizeof(uint64_t), ranks[r]->stream));
+            CUDA_CHECK(cudaMemsetAsync(ranks[r]->d_tp2_barr_cnt, 0, sizeof(unsigned int), ranks[r]->stream));
+            CUDA_CHECK(cudaMemsetAsync(ranks[r]->d_tp2_barr_gen, 0, sizeof(unsigned int), ranks[r]->stream));
             CUDA_CHECK(cudaMemsetAsync(ranks[r]->d_tp2_err, 0, 2 * sizeof(unsigned long long), ranks[r]->stream));
             CUDA_CHECK(cudaStreamSynchronize(ranks[r]->stream));
         }
