@@ -1,0 +1,9 @@
+name, memory.total [MiB], driver_version, compute_cap
+Quadro RTX 6000, 23040 MiB, 620.73.04, 7.5
+Visible test device: 1 GPU (CUDA_VISIBLE_DEVICES=0)
+nvcc: NVIDIA (R) Cuda compiler driver
+Copyright (c) 2005-2026 NVIDIA Corporation
+Built on Mon_Oct_12_19:25:48_PDT_2026
+Cuda compilation tools, release 13.5, V13.5.37
+Build cuda_13.5.r13.5/compiler.39125733_0
+PRETTY_NAME="Arch Linux"

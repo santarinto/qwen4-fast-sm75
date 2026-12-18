@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Gate A on a reserved Turing GPU. Pass "build" to compile in scratch.
 set -euo pipefail
+# This check parses debug status lines and tests the fixed width-8 linear policy.
+export Q4SM_DEBUG=1
+export Q4SM_SM75_VERIFY_T=8
 engine=${1:?Usage: verify_sm75_s4_linear.sh ENGINE_OR_build MODEL PLE_GGUF DFLASH}
 args=(--model "${2:?missing model}" --ple-gguf "${3:?missing PLE}" --kv bf16
       --max-seq 4096 --max-new 33 --temp 0 --stop-ids -1)

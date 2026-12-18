@@ -1,0 +1,148 @@
+running nospec
+nospec rc 0 elapsed 59.6 blocks 11
+running dflash2
+dflash2 rc 0 elapsed 58.5 blocks 11
+running hybrid
+hybrid rc 0 elapsed 58.6 blocks 11
+{
+  "ok": true,
+  "engine_sha256": "23f1a95ecc268ccd77b73078e1f5d0d6ae5abf576c4c1342c55a243e659663e8",
+  "max_new": 32,
+  "prompt_count": 11,
+  "total_prompt_tokens": 55414,
+  "runs": {
+    "nospec": {
+      "mode": "nospec",
+      "rc": 0,
+      "elapsed_s": 59.6,
+      "log": "<repo>/benchmarks/sm75_quadro_rtx6000_ud_iq4xs_q4opt/gate_a_nospec.engine.log",
+      "prompts": 11
+    },
+    "dflash2": {
+      "mode": "dflash2",
+      "rc": 0,
+      "elapsed_s": 58.5,
+      "log": "<repo>/benchmarks/sm75_quadro_rtx6000_ud_iq4xs_q4opt/gate_a_dflash2.engine.log",
+      "prompts": 11
+    },
+    "hybrid": {
+      "mode": "hybrid",
+      "rc": 0,
+      "elapsed_s": 58.6,
+      "log": "<repo>/benchmarks/sm75_quadro_rtx6000_ud_iq4xs_q4opt/gate_a_hybrid.engine.log",
+      "prompts": 11
+    }
+  },
+  "details": [
+    {
+      "index": 0,
+      "name": "board:hello",
+      "prompt_tokens": 10,
+      "nospec_len": 32,
+      "dflash2_len": 32,
+      "hybrid_len": 32,
+      "dflash2_mismatches": 0,
+      "hybrid_mismatches": 0
+    },
+    {
+      "index": 1,
+      "name": "board:code",
+      "prompt_tokens": 17,
+      "nospec_len": 32,
+      "dflash2_len": 32,
+      "hybrid_len": 32,
+      "dflash2_mismatches": 0,
+      "hybrid_mismatches": 0
+    },
+    {
+      "index": 2,
+      "name": "board:json",
+      "prompt_tokens": 16,
+      "nospec_len": 32,
+      "dflash2_len": 32,
+      "hybrid_len": 32,
+      "dflash2_mismatches": 0,
+      "hybrid_mismatches": 0
+    },
+    {
+      "index": 3,
+      "name": "long:2049",
+      "prompt_tokens": 2049,
+      "nospec_len": 32,
+      "dflash2_len": 32,
+      "hybrid_len": 32,
+      "dflash2_mismatches": 0,
+      "hybrid_mismatches": 0
+    },
+    {
+      "index": 4,
+      "name": "long:2050",
+      "prompt_tokens": 2050,
+      "nospec_len": 32,
+      "dflash2_len": 32,
+      "hybrid_len": 32,
+      "dflash2_mismatches": 0,
+      "hybrid_mismatches": 0
+    },
+    {
+      "index": 5,
+      "name": "long:2051",
+      "prompt_tokens": 2051,
+      "nospec_len": 32,
+      "dflash2_len": 32,
+      "hybrid_len": 32,
+      "dflash2_mismatches": 0,
+      "hybrid_mismatches": 0
+    },
+    {
+      "index": 6,
+      "name": "long:2052",
+      "prompt_tokens": 2052,
+      "nospec_len": 32,
+      "dflash2_len": 32,
+      "hybrid_len": 32,
+      "dflash2_mismatches": 0,
+      "hybrid_mismatches": 0
+    },
+    {
+      "index": 7,
+      "name": "long:2116",
+      "prompt_tokens": 2116,
+      "nospec_len": 32,
+      "dflash2_len": 32,
+      "hybrid_len": 32,
+      "dflash2_mismatches": 0,
+      "hybrid_mismatches": 0
+    },
+    {
+      "index": 8,
+      "name": "long:4093",
+      "prompt_tokens": 4093,
+      "nospec_len": 32,
+      "dflash2_len": 32,
+      "hybrid_len": 32,
+      "dflash2_mismatches": 0,
+      "hybrid_mismatches": 0
+    },
+    {
+      "index": 9,
+      "name": "long:8192",
+      "prompt_tokens": 8192,
+      "nospec_len": 32,
+      "dflash2_len": 32,
+      "hybrid_len": 32,
+      "dflash2_mismatches": 0,
+      "hybrid_mismatches": 0
+    },
+    {
+      "index": 10,
+      "name": "long:32768",
+      "prompt_tokens": 32768,
+      "nospec_len": 32,
+      "dflash2_len": 32,
+      "hybrid_len": 32,
+      "dflash2_mismatches": 0,
+      "hybrid_mismatches": 0
+    }
+  ]
+}

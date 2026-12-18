@@ -5275,7 +5275,7 @@ struct Qwen4IQEngine {
             graphs_captured = true;
             if (debug_log) {
                 if (verify_graphs) printf("sm_75 linear verify/commit: %s\n", sm75_eager_verify ? "eager" : "graphed");
-                if (verify_graphs && sm75_leaf_mode >= 1) printf("sm_75 leaf-first tree graphs: T4/T6/T8 dense\n");
+                if (verify_graphs && sm75_leaf_mode >= 1) printf("sm_75 leaf-first tree graphs: T4/T6/T8 dense + commit_tree[1..8]\n");
             }
             return;
         }
