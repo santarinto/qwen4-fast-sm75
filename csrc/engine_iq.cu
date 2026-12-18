@@ -7506,6 +7506,7 @@ struct TP2Runner {
         int stop;
         int leaf_sel_now;
         int extra_dirty;
+        int draft_next;  // EXP-013 opt: fuse next draft into CMD_COMMIT_DRAFT (rank1)
         int64_t tok[8];
         TreeSpecIQ tree_spec;
         int8_t cpath[8];
@@ -7811,7 +7812,7 @@ struct TP2Runner {
             int cmd = 0;
             bool quit = false;
         };
-        enum { CMD_NONE = 0, CMD_PREFILL = 1, CMD_DRAFT = 2, CMD_VERIFY = 3, CMD_COMMIT = 4 };
+        enum { CMD_NONE = 0, CMD_PREFILL = 1, CMD_DRAFT = 2, CMD_VERIFY = 3, CMD_COMMIT_DRAFT = 4 };
         PairSync sync;
         const std::vector<int64_t>* prompt_ptr = &prompt_ids;
         std::thread thr[2];
@@ -7822,6 +7823,91 @@ struct TP2Runner {
                 CUDA_CHECK(cudaSetDevice(r));
                 Qwen4IQEngine* e = ranks[r];
                 uint64_t seen = 0;
+                // EXP-013 opt: draft body shared by CMD_DRAFT and the
+                // fused CMD_COMMIT_DRAFT (rank1 only).
+                auto run_draft_body = [&]() {
+                        CUDA_CHECK(cudaMemcpyAsync(e->d_df_anchor, &ctl->anchor, sizeof(int64_t),
+                                                   cudaMemcpyHostToDevice, e->stream));
+                        CUDA_CHECK(cudaMemcpyAsync(e->d_df_ctx_len, &ctl->base_pos, sizeof(int),
+                                                   cudaMemcpyHostToDevice, e->stream));
+                        if (ctl->extra_dirty) {
+                            int n = *e->h_df_num_extra;
+                            if (n > 0)
+                                CUDA_CHECK(cudaMemcpyAsync(e->d_df_extra_tiles, e->h_df_extra_tiles,
+                                                           (size_t)n * sizeof(int),
+                                                           cudaMemcpyHostToDevice, e->stream));
+                            CUDA_CHECK(cudaMemcpyAsync(e->d_df_num_extra, e->h_df_num_extra,
+                                                       sizeof(int), cudaMemcpyHostToDevice, e->stream));
+                        }
+                        {
+                            // EXP-013 fix-1 verification aid (env-gated, off by
+                            // default): print the device-side shortlist staged
+                            // for the first draft of a prompt.
+                            static const bool dbg_extra = []() {
+                                const char* v = std::getenv("Q4SM_TP2_DEBUG_EXTRA");
+                                return v != nullptr && std::strcmp(v, "1") == 0;
+                            }();
+                            if (dbg_extra && ctl->epoch == 0 && e->d_df_num_extra != nullptr) {
+                                CUDA_CHECK(cudaStreamSynchronize(e->stream));
+                                int ndev = -1;
+                                CUDA_CHECK(cudaMemcpy(&ndev, e->d_df_num_extra, sizeof(int),
+                                                      cudaMemcpyDeviceToHost));
+                                int tiles_dev[512];
+                                int nt = (ndev > 0 && ndev <= 512) ? ndev : 0;
+                                if (nt > 0)
+                                    CUDA_CHECK(cudaMemcpy(tiles_dev, e->d_df_extra_tiles,
+                                                          (size_t)nt * sizeof(int),
+                                                          cudaMemcpyDeviceToHost));
+                                std::printf("[TP2][EXTRA] epoch=0 device_num_extra=%d host_num_extra=%d tiles:",
+                                            ndev, e->h_df_num_extra ? *e->h_df_num_extra : -1);
+                                for (int i = 0; i < nt; ++i) std::printf(" %d", tiles_dev[i]);
+                                std::printf("\n");
+                                std::fflush(stdout);
+                            }
+                        }
+                        bool want_leaf = (ctl->leaf_sel_now != 0);
+                        bool use_graph = (e->graph_df_draft != nullptr &&
+                                          e->graph_df_draft_leaf_ok == want_leaf);
+                        e->sm75_leaf_sel_now = want_leaf;
+                        if (use_graph) CUDA_CHECK(cudaGraphLaunch(e->graph_df_draft, e->stream));
+                        else e->dflash2_draft_body(e->d_df_ctx_len, 0);
+                        e->sm75_leaf_sel_now = false;
+                        CUDA_CHECK(cudaMemcpyAsync(ctl->draft_block, e->d_df_block,
+                                                   8 * sizeof(int64_t), cudaMemcpyDeviceToHost, e->stream));
+                        CUDA_CHECK(cudaMemcpyAsync(ctl->verify_len, e->d_df_verify_len,
+                                                   22 * sizeof(int), cudaMemcpyDeviceToHost, e->stream));
+                        CUDA_CHECK(cudaStreamSynchronize(e->stream));
+                };
+                // EXP-013 opt: commit body. do_sync=false when the next
+                // draft is fused on the same stream (single sync at draft end).
+                auto run_commit_body = [&](bool do_sync) {
+                    int n = ctl->n_acc;
+                    bool tree = (ctl->tree != 0);
+                    if (tree) {
+                        CUDA_CHECK(cudaMemcpyAsync(e->d_commit_path, ctl->cpath,
+                                                   8 * sizeof(int8_t), cudaMemcpyHostToDevice, e->stream));
+                    }
+                    cudaGraphExec_t g = (n >= 1 && n <= 8)
+                        ? (tree ? e->graph_commit_tree[n - 1] : e->graph_commit[n - 1]) : nullptr;
+                    if (e->sm75_eager_verify || g == nullptr)
+                        e->tp2_commit_verify_state_body(n, e->d_pos, 0, tree);
+                    else
+                        CUDA_CHECK(cudaGraphLaunch(g, e->stream));
+                    {
+                        // EXP-013 Part 3 fault injection (env-gated): corrupt
+                        // rank1 err after local commit launch, before reporting.
+                        static const bool inject_c = []() {
+                            const char* v = std::getenv("Q4SM_TP2_INJECT_ERR_AFTER_COMMIT");
+                            return v != nullptr && std::strcmp(v, "1") == 0;
+                        }();
+                        if (inject_c && r == 1)
+                            CUDA_CHECK(cudaMemsetAsync(e->d_tp2_err, 1, 1, e->stream));
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(ctl->errs[r], e->d_tp2_err,
+                                               2 * sizeof(unsigned long long),
+                                               cudaMemcpyDeviceToHost, e->stream));
+                    if (do_sync) CUDA_CHECK(cudaStreamSynchronize(e->stream));
+                };
                 for (;;) {
                     int cmd = CMD_NONE;
                     {
@@ -7847,59 +7933,7 @@ struct TP2Runner {
                                               sizeof(unsigned long long),
                                               cudaMemcpyDeviceToHost));
                     } else if (cmd == CMD_DRAFT) {
-                        if (r == 1) {
-                            CUDA_CHECK(cudaMemcpyAsync(e->d_df_anchor, &ctl->anchor, sizeof(int64_t),
-                                                       cudaMemcpyHostToDevice, e->stream));
-                            CUDA_CHECK(cudaMemcpyAsync(e->d_df_ctx_len, &ctl->base_pos, sizeof(int),
-                                                       cudaMemcpyHostToDevice, e->stream));
-                            if (ctl->extra_dirty) {
-                                int n = *e->h_df_num_extra;
-                                if (n > 0)
-                                    CUDA_CHECK(cudaMemcpyAsync(e->d_df_extra_tiles, e->h_df_extra_tiles,
-                                                               (size_t)n * sizeof(int),
-                                                               cudaMemcpyHostToDevice, e->stream));
-                                CUDA_CHECK(cudaMemcpyAsync(e->d_df_num_extra, e->h_df_num_extra,
-                                                           sizeof(int), cudaMemcpyHostToDevice, e->stream));
-                            }
-                            {
-                                // EXP-013 fix-1 verification aid (env-gated, off by
-                                // default): print the device-side shortlist staged
-                                // for the first draft of a prompt.
-                                static const bool dbg_extra = []() {
-                                    const char* v = std::getenv("Q4SM_TP2_DEBUG_EXTRA");
-                                    return v != nullptr && std::strcmp(v, "1") == 0;
-                                }();
-                                if (dbg_extra && ctl->epoch == 0 && e->d_df_num_extra != nullptr) {
-                                    CUDA_CHECK(cudaStreamSynchronize(e->stream));
-                                    int ndev = -1;
-                                    CUDA_CHECK(cudaMemcpy(&ndev, e->d_df_num_extra, sizeof(int),
-                                                          cudaMemcpyDeviceToHost));
-                                    int tiles_dev[512];
-                                    int nt = (ndev > 0 && ndev <= 512) ? ndev : 0;
-                                    if (nt > 0)
-                                        CUDA_CHECK(cudaMemcpy(tiles_dev, e->d_df_extra_tiles,
-                                                              (size_t)nt * sizeof(int),
-                                                              cudaMemcpyDeviceToHost));
-                                    std::printf("[TP2][EXTRA] epoch=0 device_num_extra=%d host_num_extra=%d tiles:",
-                                                ndev, e->h_df_num_extra ? *e->h_df_num_extra : -1);
-                                    for (int i = 0; i < nt; ++i) std::printf(" %d", tiles_dev[i]);
-                                    std::printf("\n");
-                                    std::fflush(stdout);
-                                }
-                            }
-                            bool want_leaf = (ctl->leaf_sel_now != 0);
-                            bool use_graph = (e->graph_df_draft != nullptr &&
-                                              e->graph_df_draft_leaf_ok == want_leaf);
-                            e->sm75_leaf_sel_now = want_leaf;
-                            if (use_graph) CUDA_CHECK(cudaGraphLaunch(e->graph_df_draft, e->stream));
-                            else e->dflash2_draft_body(e->d_df_ctx_len, 0);
-                            e->sm75_leaf_sel_now = false;
-                            CUDA_CHECK(cudaMemcpyAsync(ctl->draft_block, e->d_df_block,
-                                                       8 * sizeof(int64_t), cudaMemcpyDeviceToHost, e->stream));
-                            CUDA_CHECK(cudaMemcpyAsync(ctl->verify_len, e->d_df_verify_len,
-                                                       22 * sizeof(int), cudaMemcpyDeviceToHost, e->stream));
-                            CUDA_CHECK(cudaStreamSynchronize(e->stream));
-                        }
+                        if (r == 1) run_draft_body();
                     } else if (cmd == CMD_VERIFY) {
                         int T = ctl->T_exec;
                         bool sparse = (ctl->sparse != 0);
@@ -7934,6 +7968,16 @@ struct TP2Runner {
                             CUDA_CHECK(cudaGraphLaunch(g, e->stream));
                         CUDA_CHECK(cudaMemcpyAsync(ctl->verify_ids[r], e->d_out_ids,
                                                    (size_t)T * sizeof(int64_t), cudaMemcpyDeviceToHost, e->stream));
+                        {
+                            // EXP-013 Part 3 fault injection (env-gated): corrupt
+                            // rank1 err after verify launch, before reporting.
+                            static const bool inject_v = []() {
+                                const char* v = std::getenv("Q4SM_TP2_INJECT_ERR_AFTER_VERIFY");
+                                return v != nullptr && std::strcmp(v, "1") == 0;
+                            }();
+                            if (inject_v && r == 1)
+                                CUDA_CHECK(cudaMemsetAsync(e->d_tp2_err, 1, 1, e->stream));
+                        }
                         CUDA_CHECK(cudaMemcpyAsync(ctl->errs[r], e->d_tp2_err,
                                                    2 * sizeof(unsigned long long),
                                                    cudaMemcpyDeviceToHost, e->stream));
@@ -7941,23 +7985,10 @@ struct TP2Runner {
                                                    sizeof(unsigned long long),
                                                    cudaMemcpyDeviceToHost, e->stream));
                         CUDA_CHECK(cudaStreamSynchronize(e->stream));
-                    } else if (cmd == CMD_COMMIT) {
-                        int n = ctl->n_acc;
-                        bool tree = (ctl->tree != 0);
-                        if (tree) {
-                            CUDA_CHECK(cudaMemcpyAsync(e->d_commit_path, ctl->cpath,
-                                                       8 * sizeof(int8_t), cudaMemcpyHostToDevice, e->stream));
-                        }
-                        cudaGraphExec_t g = (n >= 1 && n <= 8)
-                            ? (tree ? e->graph_commit_tree[n - 1] : e->graph_commit[n - 1]) : nullptr;
-                        if (e->sm75_eager_verify || g == nullptr)
-                            e->tp2_commit_verify_state_body(n, e->d_pos, 0, tree);
-                        else
-                            CUDA_CHECK(cudaGraphLaunch(g, e->stream));
-                        CUDA_CHECK(cudaMemcpyAsync(ctl->errs[r], e->d_tp2_err,
-                                                   2 * sizeof(unsigned long long),
-                                                   cudaMemcpyDeviceToHost, e->stream));
-                        CUDA_CHECK(cudaStreamSynchronize(e->stream));
+                    } else if (cmd == CMD_COMMIT_DRAFT) {
+                        bool with_draft = (r == 1 && ctl->draft_next != 0);
+                        run_commit_body(!with_draft);
+                        if (with_draft) run_draft_body();
                     }
                     {
                         std::lock_guard<std::mutex> lk(sync.m);
@@ -7979,16 +8010,17 @@ struct TP2Runner {
         long ph_n[6] = {0, 0, 0, 0, 0, 0};
         double ph_verify_T_ms[9] = {0};
         long ph_verify_T_n[9] = {0};
+        long ph_draft_next_n = 0;  // windows whose next draft was fused into commit
         auto print_phase_timing = [&]() {
             if (!ph_timing) return;
             auto avg = [&](double s, long n) { return n > 0 ? s / (double)n : 0.0; };
             std::fprintf(stderr,
-                "[TP2][PHASE] prefill=%.3fms draft=%.3fms/n=%ld verify=%.3fms/n=%ld commit=%.3fms/n=%ld commit_draft=%.3fms/n=%ld | verify by T:",
+                "[TP2][PHASE] prefill=%.3fms draft=%.3fms/n=%ld verify=%.3fms/n=%ld commit_draft=%.3fms/n=%ld n_draft_next=%ld | verify by T:",
                 avg(ph_ms[CMD_PREFILL], ph_n[CMD_PREFILL]),
                 avg(ph_ms[CMD_DRAFT], ph_n[CMD_DRAFT]), ph_n[CMD_DRAFT],
                 avg(ph_ms[CMD_VERIFY], ph_n[CMD_VERIFY]), ph_n[CMD_VERIFY],
-                avg(ph_ms[CMD_COMMIT], ph_n[CMD_COMMIT]), ph_n[CMD_COMMIT],
-                avg(ph_ms[5], ph_n[5]), ph_n[5]);
+                avg(ph_ms[CMD_COMMIT_DRAFT], ph_n[CMD_COMMIT_DRAFT]), ph_n[CMD_COMMIT_DRAFT],
+                ph_draft_next_n);
             for (int T = 1; T <= 8; ++T)
                 if (ph_verify_T_n[T] > 0)
                     std::fprintf(stderr, " T%d=%.3fms/n%ld", T, avg(ph_verify_T_ms[T], ph_verify_T_n[T]), ph_verify_T_n[T]);
@@ -8010,6 +8042,7 @@ struct TP2Runner {
                     ph_verify_T_ms[ctl->T_exec] += dt_ms;
                     ph_verify_T_n[ctl->T_exec]++;
                 }
+                if (cmd == CMD_COMMIT_DRAFT && ctl->draft_next != 0) ph_draft_next_n++;
             }
             return true;
         };
@@ -8127,14 +8160,21 @@ struct TP2Runner {
         // verify window's +122 meeting delta is checked like every other.
         unsigned long long prev_seq[2] = {prefill_seq[0], prefill_seq[1]};
         double td0 = now_sec();
+        bool have_draft = false;  // draft already computed by fused CMD_COMMIT_DRAFT
         while ((int)out.size() < max_new && cur_pos + 1 < max_seq) {
-            ctl->extra_dirty = 0;
-            flush_df_extra();
-            ctl->epoch = steps;
-            ctl->anchor = anchor;
-            ctl->base_pos = cur_pos;
-            ctl->leaf_sel_now = leaf_bc ? 1 : 0;
-            if (!run_phase(CMD_DRAFT)) break;
+            if (!have_draft) {
+                ctl->extra_dirty = 0;
+                flush_df_extra();
+                ctl->epoch = steps;
+                ctl->anchor = anchor;
+                ctl->base_pos = cur_pos;
+                ctl->leaf_sel_now = leaf_bc ? 1 : 0;
+                if (!run_phase(CMD_DRAFT)) break;
+            }
+            have_draft = false;
+            const int win_epoch = ctl->epoch;
+            const int win_base = ctl->base_pos;
+            const int64_t win_anchor = ctl->anchor;
             int64_t host_block[8];
             std::memcpy(host_block, ctl->draft_block, sizeof(host_block));
             int Tsel_raw = ctl->verify_len[0];
@@ -8290,13 +8330,39 @@ struct TP2Runner {
             std::memcpy(ctl->cpath, h_cpath, 8 * sizeof(int8_t));
             std::memcpy(ctl->emitted, emitted, sizeof(emitted));
             ctl->next_anchor = emitted[n_acc - 1];
-            if (!run_phase(CMD_COMMIT)) break;
-            check_errs("commit");
+            // EXP-013 opt: publish host bookkeeping first, then fuse this
+            // window's commit with the next draft on rank1 (CMD_COMMIT_DRAFT).
+            // Rank0 commits and idles behind rank1 commit+draft instead of
+            // both ranks round-tripping through the main thread twice. On
+            // failure fail_abort exits without returning any tokens.
+            bool stopped = false;
+            size_t prev_sz = out.size();
+            for (int k = 0; k < n_acc && (int)out.size() < max_new; ++k) {
+                int64_t tok = emitted[k];
+                out.push_back(tok);
+                hist.push_back(tok);
+                add_df_extra(tok);
+                if (is_stop(tok)) { stopped = true; break; }
+            }
             cur_pos += n_acc;
             r0->cur_pos = r1->cur_pos = cur_pos;
             r0->df_ctx_len = r1->df_ctx_len = cur_pos;
             steps++;
             total_acc += n_acc;
+            const bool continue_after = !stopped && (int)out.size() < max_new && cur_pos + 1 < max_seq;
+            ctl->draft_next = 0;
+            if (continue_after) {
+                ctl->extra_dirty = 0;
+                flush_df_extra();
+                ctl->epoch = steps;
+                ctl->anchor = emitted[n_acc - 1];
+                ctl->base_pos = cur_pos;
+                ctl->leaf_sel_now = leaf_bc ? 1 : 0;
+                ctl->draft_next = 1;
+            }
+            if (!run_phase(CMD_COMMIT_DRAFT)) break;
+            check_errs("commit");
+            if (ctl->draft_next) have_draft = true;
             if (ctl_trace) {
                 unsigned long long ds0 = ctl->seq_after[0] - prev_seq[0];
                 unsigned long long ds1 = ctl->seq_after[1] - prev_seq[1];
@@ -8304,7 +8370,7 @@ struct TP2Runner {
                        "\"sparse\":%d,\"tree\":%d,\"n_acc\":%d,\"stop\":%d,\"next_anchor\":%lld,"
                        "\"path\":[%d,%d,%d,%d,%d,%d,%d,%d],\"emitted\":[%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld],"
                        "\"seq\":[%llu,%llu],\"seq_delta\":[%llu,%llu]}\n",
-                       ctl->epoch, ctl->base_pos, (long long)ctl->anchor, T_exec, T_use,
+                       win_epoch, win_base, (long long)win_anchor, T_exec, T_use,
                        ctl->sparse, ctl->tree, n_acc, ctl->stop, (long long)ctl->next_anchor,
                        (int)ctl->cpath[0], (int)ctl->cpath[1], (int)ctl->cpath[2], (int)ctl->cpath[3],
                        (int)ctl->cpath[4], (int)ctl->cpath[5], (int)ctl->cpath[6], (int)ctl->cpath[7],
@@ -8335,15 +8401,6 @@ struct TP2Runner {
                     }
                 }
                 sm75_adapt_steps++;
-            }
-            bool stopped = false;
-            size_t prev_sz = out.size();
-            for (int k = 0; k < n_acc && (int)out.size() < max_new; ++k) {
-                int64_t tok = emitted[k];
-                out.push_back(tok);
-                hist.push_back(tok);
-                add_df_extra(tok);
-                if (is_stop(tok)) { stopped = true; break; }
             }
             if (stream_tokens && out.size() > prev_sz) {
                 printf("T ");
