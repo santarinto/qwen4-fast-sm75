@@ -3945,7 +3945,11 @@ struct Qwen4IQEngine {
             const bool use_stile_gu = gtype_supports_moe_stile(lw.gu_type);
             const bool use_stile_dn = gtype_supports_moe_stile(lw.dn_type);
             const bool t1_branch = (B == 1 && !use_stile_gu && !use_stile_dn);
-            int me = (B == 1) ? 8 : ((B <= 8) ? 64 : ((B <= 16) ? 128 : 256));
+            // EXP-013 opt: grouped GU/DN index one CTA per active expert and
+            // n_act <= 8*B (top-8 per row), so cap the grid at that strict
+            // bound for verify sizes (B4: 4096 DN CTAs instead of 8192, B6:
+            // 6144, B8 unchanged). Prefill sizes keep the previous grids.
+            int me = (B == 1) ? 8 : ((B <= 8) ? std::min(64, 8 * B) : ((B <= 16) ? 128 : 256));
             if (use_stile_gu) {
                 int gu_grid = (B == 1) ? std::max(128, num_sms * 2) : (num_sms * 4);
                 #define CALL_TP2_GU_ST(GT) k_tp2_moe_gu_silu_s8tc_stile<GT, 36><<<gu_grid, 256, 0, stream>>>(lw.d_exp_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_q8_2048, d_tp2_gu_local_canon, lw.up_off)
