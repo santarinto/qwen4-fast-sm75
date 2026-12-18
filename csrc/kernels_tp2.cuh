@@ -518,7 +518,7 @@ __global__ void __launch_bounds__(128, 4) k_tp2_gdn_recurrence_leaf_iq(
             qsq = warp_reduce_sum(qsq);
             ksq = warp_reduce_sum(ksq);
             float q_inv = rsqrtf(qsq + 1e-6f) * Q_SCALE;
-            float k_inv = rsqrtf(qsq + 1e-6f);
+            float k_inv = rsqrtf(ksq + 1e-6f);
             reinterpret_cast<float4*>(s_q[bi])[lane] = make_float4(qf0.x * q_inv, qf0.y * q_inv, qf1.x * q_inv, qf1.y * q_inv);
             reinterpret_cast<float4*>(s_k[bi])[lane] = make_float4(kf0.x * k_inv, kf0.y * k_inv, kf1.x * k_inv, kf1.y * k_inv);
             if (lane < 8) {
