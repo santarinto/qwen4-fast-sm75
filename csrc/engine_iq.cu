@@ -983,6 +983,7 @@ struct Qwen4IQEngine {
     bool tp2_verify_only = false;    // TP2 rank0 verify/commit support without drafter weights
     bool tp2_prefill_defer_err = false;  // TP2 CMD_PREFILL: controller collects err/seq itself (EXP-013 P1-5)
     bool tp2_no_leaf_gdn = false;  // Q4SM_TP2_NO_LEAF_GDN=1: force snapshot tree GDN kernel (EXP-013 opt fallback)
+    bool tp2_no_lm_prefetch = false;  // Q4SM_TP2_NO_LM_PREFETCH=1: disable sm75 Q6_K LM prefetch (EXP-013 opt A/B)
     bool graph_df_draft_leaf_ok = false;
     bool pp2_verify_only = false;    // stage0 verify graph/commit support without drafter weights
     bool sm75_eager_verify = false;
@@ -1707,6 +1708,8 @@ struct Qwen4IQEngine {
             if (f >= 0) sm75_eager_verify = (f != 0);
             f = parse_flag_env("Q4SM_TP2_NO_LEAF_GDN");
             if (f >= 0) tp2_no_leaf_gdn = (f != 0);
+            f = parse_flag_env("Q4SM_TP2_NO_LM_PREFETCH");
+            if (f >= 0) tp2_no_lm_prefetch = (f != 0);
             int v = parse_int_env("Q4SM_SM75_VERIFY_T", 0, 8);
             if (v >= 0) sm75_verify_T = v;
             f = parse_flag_env("Q4SM_SM75_CONF_T");
@@ -4023,9 +4026,15 @@ struct Qwen4IQEngine {
             const int base_id = tp2_rank * lm_rows;
             auto launch_lm_range = [&](auto bt_tag) {
                 constexpr int BT = decltype(bt_tag)::value;
-                #define CALL_TLM(GT) k_lmhead_packed_argmax_range<GT, BT><<<dim3(lm_parts, 1), 128, 0, stream>>>(w_lm_head.ptr, d_q8_2048, d_lm_part_v, d_lm_part_i, lm_B, n_tiles, base_id)
-                DISPATCH_S8TC_TYPE(w_lm_head.gtype, CALL_TLM);
-                #undef CALL_TLM
+                if (tp2_no_lm_prefetch) {
+                    #define CALL_TLM_NP(GT) k_lmhead_packed_argmax_range<GT, BT, false><<<dim3(lm_parts, 1), 128, 0, stream>>>(w_lm_head.ptr, d_q8_2048, d_lm_part_v, d_lm_part_i, lm_B, n_tiles, base_id)
+                    DISPATCH_S8TC_TYPE(w_lm_head.gtype, CALL_TLM_NP);
+                    #undef CALL_TLM_NP
+                } else {
+                    #define CALL_TLM(GT) k_lmhead_packed_argmax_range<GT, BT, true><<<dim3(lm_parts, 1), 128, 0, stream>>>(w_lm_head.ptr, d_q8_2048, d_lm_part_v, d_lm_part_i, lm_B, n_tiles, base_id)
+                    DISPATCH_S8TC_TYPE(w_lm_head.gtype, CALL_TLM);
+                    #undef CALL_TLM
+                }
             };
             if      (lm_B <= 8)  launch_lm_range(std::integral_constant<int, 1>{});
             else if (lm_B <= 16) launch_lm_range(std::integral_constant<int, 2>{});
@@ -7629,6 +7638,7 @@ struct TP2Runner {
                 r0->sm75_leaf_mode != r1->sm75_leaf_mode ||
                 r0->sm75_eager_verify != r1->sm75_eager_verify ||
                 r0->tp2_no_leaf_gdn != r1->tp2_no_leaf_gdn ||
+                r0->tp2_no_lm_prefetch != r1->tp2_no_lm_prefetch ||
                 r0->sm75_no_extra_mode != r1->sm75_no_extra_mode ||
                 r0->df_vocab_limit != r1->df_vocab_limit) {
                 std::fprintf(stderr, "ERROR: [TP2] rank0/rank1 verify policy mismatch\n");

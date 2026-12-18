@@ -1290,7 +1290,7 @@ __global__ void __launch_bounds__(256) k_tp2_qsa_splitkv_stage2_gate_q8(
 }
 
 // ---------------- LM head shard helpers ----------------
-template<int GTYPE, int BT>
+template<int GTYPE, int BT, bool LM_PF = true>
 __global__ void __launch_bounds__(128) k_lmhead_packed_argmax_range(
     const uint8_t* __restrict__ W_tiles,
     const block_q8_1* __restrict__ X_q8,
@@ -1326,7 +1326,7 @@ __global__ void __launch_bounds__(128) k_lmhead_packed_argmax_range(
         // k_lmhead_packed_argmax (kernels_iq_w4.cuh). Same arithmetic order
         // (bit-exact), two weight-tile loads in flight per warp.
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750)
-        if constexpr (GTYPE == GGML_TYPE_Q6_K) {
+        if constexpr (LM_PF && GTYPE == GGML_TYPE_Q6_K) {
             for (int blk0 = 0; blk0 < n_blks; blk0 += 2) {
                 uint2 ql[2];
                 uint32_t qh[2];
