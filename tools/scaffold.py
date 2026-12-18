@@ -653,22 +653,44 @@ def _is_pid_alive(pid: int) -> bool:
         return False
 
 
-def stop_daemon() -> None:
+def stop_daemon() -> bool:
     info = _load_json(SERVER_FILE)
     pid = int(info.get("pid") or 0)
     port = int(info.get("port") or 8080)
-    if not pid:
-        st, data = probe_qwen4_health("127.0.0.1", port)
-        if st == "qwen4_fast" and data.get("pid"):
-            pid = int(data["pid"])
-    if not pid or not _is_pid_alive(pid):
+    st, data = probe_qwen4_health(info.get("host") or "127.0.0.1", port)
+    if st == "qwen4_fast":
+        try:
+            health_pid = int(data.get("pid") or 0)
+        except (TypeError, ValueError):
+            health_pid = 0
+        # Never trust a bare health pid: only the recorded pid we launched
+        # (start_new_session => own process group) may be signalled, and only
+        # while live /health confirms that same pid owns the port.
+        if not pid or health_pid != pid:
+            print(f"Refusing to stop: recorded PID {pid or 'none'} does not match live qwen4_fast PID {health_pid or 'none'} on port {port} (possible PID reuse); state unchanged.")
+            return False
+        if not _is_pid_alive(pid):
+            print(f"Refusing to stop: PID {pid} answered /health but is not signalable; state unchanged.")
+            return False
+        if os.name != "nt":
+            try:
+                leader = os.getpgid(pid) == pid
+            except OSError:
+                leader = False
+            if not leader:
+                print(f"Refusing to stop PID {pid}: not a process-group leader; state unchanged.")
+                return False
+    elif not pid or not _is_pid_alive(pid):
         SERVER_FILE.unlink(missing_ok=True)
         print("No running qwen4_fast server daemon found.")
-        return
+        return True
+    else:
+        print(f"Refusing to stop unverified PID {pid}: /health on port {port} unavailable or not qwen4_fast; state unchanged.")
+        return False
     print(f"Stopping qwen4_fast server daemon (PID {pid}, port {port})...")
     try:
         if os.name == "nt":
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
             os.killpg(pid, signal.SIGTERM)
             for _ in range(30):
@@ -678,9 +700,18 @@ def stop_daemon() -> None:
             if _is_pid_alive(pid):
                 os.killpg(pid, signal.SIGKILL)
     except Exception as e:
-        print(f"Warning while stopping PID {pid}: {e}")
+        print(f"Warning while stopping PID {pid}: {e} (state preserved; not stopped)")
+        return False
+    for _ in range(10):
+        if not _is_pid_alive(pid):
+            break
+        time.sleep(0.1)
+    else:
+        print(f"PID {pid} still running after stop request; state unchanged.")
+        return False
     SERVER_FILE.unlink(missing_ok=True)
     print("✓ Stopped and freed GPU memory.")
+    return True
 
 
 def _binary_supports_sampling(bin_path: Path) -> bool:
@@ -1990,7 +2021,8 @@ def cmd_update(repo_root: Path, argv: List[str]) -> None:
         was_running = probe_qwen4_health("127.0.0.1", srv_port, timeout=1.0)[0] == "qwen4_fast"
         if was_running:
             print("  Active qwen4_fast daemon detected — stopping cleanly before binary swap...", flush=True)
-            stop_daemon()
+            if not stop_daemon():
+                sys.exit("Update aborted because the server could not be stopped.")
 
         installed: List[Path] = []
         backed_up: List[Tuple[Path, Path]] = []
@@ -2070,7 +2102,8 @@ def main() -> None:
         sub = argv[0].lower()
         rest = argv[1:]
         if sub == "stop":
-            stop_daemon()
+            if not stop_daemon():
+                sys.exit(1)
             return
         if sub == "status":
             sp = argparse.ArgumentParser(prog="qwen4 status", description="Show warm server daemon status & live telemetry.")
@@ -2130,7 +2163,8 @@ def main() -> None:
     args = ap.parse_args(argv)
 
     if args.stop:
-        stop_daemon()
+        if not stop_daemon():
+            sys.exit(1)
         return
     if args.status:
         show_daemon_status(port_override=args.port if any(a == "--port" or a.startswith("--port=") for a in argv) else None)

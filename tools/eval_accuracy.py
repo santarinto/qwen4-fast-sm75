@@ -3,10 +3,14 @@
 Deterministic Accuracy & Quality Gate Harness for qwen4_fast.
 
 Supports:
-  --suite parity     : Fast 5-prompt 0-diff parity check (nospec == dflash2 == hybrid)
   --suite humaneval  : Full HumanEval-164 pass@1 (sandboxed execution, greedy temp=0)
   --suite gsm8k      : GSM8K-200 exact numeric match (first 200 test problems, greedy temp=0)
-  --suite all        : Runs parity + humaneval + gsm8k
+  --suite all        : Runs humaneval + gsm8k
+
+There is NO "parity" suite in this script (argparse rejects it). For the
+0-diff speculative parity gate (nospec == dflash2/hybrid) use
+`tools/eval_longctx.py --mode both|hybrid-both` or the engine's own
+`--mode both|hybrid-both` [PARITY] line; see tests/test_eval_parity.py.
 
 Compares configurations (default: REF vs FLAGSHIP vs FAST4) on the EXACT SAME
 tokenized prompts via single-process --prompts-file batch execution.
