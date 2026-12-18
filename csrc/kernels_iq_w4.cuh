@@ -3380,9 +3380,9 @@ __global__ void __launch_bounds__(256) k_moe_group_tokens_wl(
     int* __restrict__ n_active_out,   // [1]
     int* __restrict__ sorted_tok,     // [B * 8]
     int* __restrict__ sorted_slot,    // [B * 8]
-    int* __restrict__ tile_exp,       // optional [512] (nullable for B <= 64)
-    int* __restrict__ tile_start,     // optional [512]
-    int* __restrict__ tile_cnt,       // optional [512]
+    int* __restrict__ tile_exp,       // optional [PF_TILE_CAP] (nullable for B <= 64)
+    int* __restrict__ tile_start,     // optional [PF_TILE_CAP]
+    int* __restrict__ tile_cnt,       // optional [PF_TILE_CAP]
     int* __restrict__ n_tiles_out     // optional [1]
 ) {
     int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
@@ -3739,7 +3739,7 @@ __global__ void __launch_bounds__(256) k_router_topk8_group_b8_iq(
 }
 
 // 64-Token Ping-Pong Work-Tile Direct-INT8-TC Prefill MoE Gate+Up (2x less I-quant weight unpacking!)
-// Grid: (384 /*max 64-tok tiles*/, 16), Block: (256)
+// Grid: (one block per 64-token work tile, 16), Block: (256)
 template<int GU_TYPE>
 __global__ void __launch_bounds__(256) k_moe_gu_silu_s8tc_pf_wl(
     const uint8_t* const* __restrict__ exp_ptrs,

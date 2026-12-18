@@ -22,6 +22,14 @@
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
+#elif defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -221,6 +229,35 @@ static inline std::vector<int> discover_physical_cpus() {
         }
         fclose(f);
     }
+#elif defined(_WIN32)
+    DWORD_PTR proc_mask = 0, sys_mask = 0;
+    bool has_aff = (GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) != 0);
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (len > 0) {
+        std::vector<uint8_t> buf(len);
+        if (GetLogicalProcessorInformationEx(RelationProcessorCore,
+                reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) {
+            size_t off = 0;
+            while (off < len) {
+                auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+                if (info->Relationship == RelationProcessorCore && info->Processor.GroupCount > 0) {
+                    const GROUP_AFFINITY& ga = info->Processor.GroupMask[0];
+                    if (ga.Group == 0) {
+                        KAFFINITY mask = has_aff ? (ga.Mask & proc_mask) : ga.Mask;
+                        if (mask != 0) {
+                            unsigned long bit = 0;
+                            if (_BitScanForward64(&bit, (unsigned long long)mask)) {
+                                out.push_back((int)bit);
+                            }
+                        }
+                    }
+                }
+                if (info->Size == 0) break;
+                off += info->Size;
+            }
+        }
+    }
 #endif
     return out;
 }
@@ -232,6 +269,9 @@ static inline void pin_current_thread_cpu(int cpu_id) {
     CPU_ZERO(&set);
     CPU_SET(cpu_id, &set);
     (void)pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &set);
+#elif defined(_WIN32)
+    if (cpu_id < 0 || cpu_id >= 64) return;
+    (void)SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)1ULL << cpu_id);
 #else
     (void)cpu_id;
 #endif
