@@ -1399,7 +1399,7 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_q8_pf(
 
 // Grouped Multi-Token MoE Down: writes deterministically to moe_part8[tok, slot, row] (ZERO atomics!)
 // Grid: (256, 256 /*2048/8*/), Block: (128 -> 8 rows/block, 16 lanes/row)
-template<int DN_TYPE, bool COMPACT_Q6 = false>
+template<int DN_TYPE>
 __global__ void __launch_bounds__(128) k_moe_down_grouped(
     const uint8_t* const* __restrict__ exp_ptrs,
     const int* __restrict__ active_exps,
@@ -1425,9 +1425,7 @@ __global__ void __launch_bounds__(128) k_moe_down_grouped(
     int row       = blockIdx.y * 8 + local_row;
     if (row >= HIDDEN_SIZE) return;
 
-    const uint8_t* matrix = exp_ptrs[exp_id] + dn_off;
-    const uint8_t* dp = matrix + (size_t)row * dn_row_bytes;
-    if constexpr (COMPACT_Q6) dp = matrix;
+    const uint8_t* dp = exp_ptrs[exp_id] + dn_off + (size_t)row * dn_row_bytes;
     int sub8 = lane & 7;
     int kbx  = lane >> 3;
 
@@ -1436,7 +1434,7 @@ __global__ void __launch_bounds__(128) k_moe_down_grouped(
         const block_q8_1* bx = inter_q8 + (size_t)(start + chunk) * 16;
         if (m == 1) {
             float acc[1] = {0.0f};
-            tp2_moe_dot256_sub8<DN_TYPE, 1, COMPACT_Q6>(dp, matrix, row, 2, kbx, sub8, bx, 16, acc);
+            dot256_sub8_typed<DN_TYPE, 1>(dp, kbx, sub8, bx, 16, acc);
             float s = acc[0];
             s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
             s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
@@ -1449,7 +1447,7 @@ __global__ void __launch_bounds__(128) k_moe_down_grouped(
             }
         } else if (m == 2) {
             float acc[2] = {0.0f, 0.0f};
-            tp2_moe_dot256_sub8<DN_TYPE, 2, COMPACT_Q6>(dp, matrix, row, 2, kbx, sub8, bx, 16, acc);
+            dot256_sub8_typed<DN_TYPE, 2>(dp, kbx, sub8, bx, 16, acc);
             #pragma unroll
             for (int t = 0; t < 2; ++t) {
                 float s = acc[t];
@@ -1465,7 +1463,7 @@ __global__ void __launch_bounds__(128) k_moe_down_grouped(
             }
         } else if (m <= 4) {
             float acc[4] = {0,0,0,0};
-            tp2_moe_dot256_sub8<DN_TYPE, 4, COMPACT_Q6>(dp, matrix, row, 2, kbx, sub8, bx, 16, acc);
+            dot256_sub8_typed<DN_TYPE, 4>(dp, kbx, sub8, bx, 16, acc);
             #pragma unroll
             for (int t = 0; t < 4; ++t) {
                 float s = acc[t];
@@ -1481,7 +1479,7 @@ __global__ void __launch_bounds__(128) k_moe_down_grouped(
             }
         } else {
             float acc[8] = {0,0,0,0,0,0,0,0};
-            tp2_moe_dot256_sub8<DN_TYPE, 8, COMPACT_Q6>(dp, matrix, row, 2, kbx, sub8, bx, 16, acc);
+            dot256_sub8_typed<DN_TYPE, 8>(dp, kbx, sub8, bx, 16, acc);
             #pragma unroll
             for (int t = 0; t < 8; ++t) {
                 float s = acc[t];

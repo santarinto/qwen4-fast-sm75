@@ -1,6 +1,37 @@
 #pragma once
 
-// Host-only, byte-exact lane-packed Q6_K TP2 tile contract.
+// TP2-only Q6_K 16x256 stile wire layout and host repacker.
+//
+// This header has no CUDA dependency so the byte-level repack can be tested
+// with a host-only C++17 compiler (tests/sm75_q6k_stile_repack_test.cpp).
+//
+// Layout goal: one warp consumes one 16-row x 256-K stile with native sm_75
+// m8n8k16 INT8 MMAs. Every lane gets its four A operands (rows gid/gid+8, K
+// halves 0..15/16..31 of a 32-wide Q6_K sub-block) from exactly one 8-byte
+// low-nibble load and one 4-byte high-bit load. Both loads are fully
+// coalesced (256 B and 128 B per warp). The unit is size-preserving:
+// 16 rows * 210 B = 3360 B, so the in-place repack needs no extra VRAM and
+// keeps every TP2 row/blob offset unchanged.
+//
+// Per stile (all regions 16-byte aligned):
+//   ql[8][32][2] uint32  2048 B  [sub8][lane] = {row gid, row gid+8}
+//                                 byte b of a word: low nibble = q(j=4*gth+b),
+//                                 high nibble = q(j=16+4*gth+b) (low 4 bits)
+//   qh[8][32]    uint32  1024 B  [sub8][lane], byte b:
+//                                 bits 0-1: row gid,   j=4*gth+b      (a0)
+//                                 bits 2-3: row gid+8, j=4*gth+b      (a1)
+//                                 bits 4-5: row gid,   j=16+4*gth+b   (a2)
+//                                 bits 6-7: row gid+8, j=16+4*gth+b   (a3)
+//                                 Each 2-bit field stores (hi ^ 2): the
+//                                 6-bit code c=lo|hi<<4 then becomes c^0x20,
+//                                 whose 6-bit two's-complement value is c-32.
+//                                 The device decoder only sign-extends bit 5.
+//   sc[16][16]   int8     256 B  canonical signed scales, row-major
+//   d[16]        fp16      32 B  canonical super-block scale bits
+//
+// j is the position inside the 32-wide sub-block sub8 (0..7) of a K=256
+// super-block, using the canonical GGML Q6_K element order.
+
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -8,107 +39,156 @@
 #include <vector>
 
 namespace q4iq {
-struct q6k_block_wire { uint8_t ql[128]; uint8_t qh[64]; int8_t scales[16]; uint16_t d; };
-static_assert(sizeof(q6k_block_wire)==210, "canonical Q6_K block is 210 bytes");
-constexpr size_t Q6K_STILE_TILE_BYTES=3360;
-static_assert(Q6K_STILE_TILE_BYTES==16u*210u,"Q6_K tile is 16 rows x one K=256 superblock");
 
-// Tile byte offsets: q payload [8 groups][16 rows][24 bytes], then
-// scales [8 groups][16 rows][2 bytes], then d [16 rows][2 bytes].
-constexpr size_t Q6K_STILE_Q_BYTES=3072;
-constexpr size_t Q6K_STILE_SCALE_OFFSET=3072;
-constexpr size_t Q6K_STILE_D_OFFSET=3328;
+// Byte-compatible with block_q6_K in ggml_iq_common.cuh.
+struct block_q6_K_wire {
+    uint8_t  ql[128];
+    uint8_t  qh[64];
+    int8_t   scales[16];
+    uint16_t d;
+};
+static_assert(sizeof(block_q6_K_wire) == 210, "Q6_K wire block size");
 
-inline bool q6k_matrix_bytes(int rows,int k_blocks,size_t& bytes) {
-    if(rows<=0||k_blocks<=0||(rows&15)!=0) return false;
-    const size_t r=static_cast<size_t>(rows), k=static_cast<size_t>(k_blocks);
-    if(r>std::numeric_limits<size_t>::max()/k/210u) return false;
-    bytes=r*k*210u; return true;
+struct alignas(16) s8tc_stile_q6_K {
+    uint32_t ql[8][32][2];
+    uint32_t qh[8][32];
+    int8_t   sc[16][16];
+    uint16_t d[16];
+};
+static_assert(sizeof(s8tc_stile_q6_K) == 3360, "Q6_K stile unit size");
+static_assert(sizeof(s8tc_stile_q6_K) == 16 * sizeof(block_q6_K_wire),
+              "Q6_K stile must be size-preserving");
+static_assert(offsetof(s8tc_stile_q6_K, qh) == 2048, "Q6_K stile qh offset");
+static_assert(offsetof(s8tc_stile_q6_K, sc) == 3072, "Q6_K stile scale offset");
+static_assert(offsetof(s8tc_stile_q6_K, d) == 3328, "Q6_K stile d offset");
+
+inline size_t q6_K_stile_row_bytes(int K) {
+    if (K <= 0 || (K & 255) != 0) return 0;
+    return (size_t)(K >> 8) * sizeof(block_q6_K_wire);
 }
 
-inline int q6k_group(int sub8) { return sub8; }
-inline size_t q6k_qgroup_offset(int group,int row) {
-    return (static_cast<size_t>(group)*16u+static_cast<size_t>(row))*24u;
+// Canonical 6-bit code (0..63) of element k (0..255) of one raw block.
+inline int q6k_wire_code(const block_q6_K_wire& b, int k) {
+    const int g = k >> 5, j = k & 31, ip = g >> 2, qg = g & 3;
+    const int lo = (b.ql[64 * ip + 32 * (qg & 1) + j] >> ((qg >= 2) ? 4 : 0)) & 15;
+    const int hi = (b.qh[32 * ip + j] >> (2 * qg)) & 3;
+    return lo | (hi << 4);
 }
-inline size_t q6k_scale_offset(int group,int row) {
-    return Q6K_STILE_SCALE_OFFSET+(static_cast<size_t>(group)*16u+static_cast<size_t>(row))*2u;
-}
-inline size_t q6k_d_offset(int row) { return Q6K_STILE_D_OFFSET+static_cast<size_t>(row)*2u; }
 
-// Row-major canonical source [row][K-superblock] to [row-band][K-superblock]
-// compact tiles. In-place use is safe because each complete source tile is
-// buffered before destination bytes in its row band are written.
-inline bool repack_q6k_to_stile(const uint8_t* raw,size_t raw_bytes,uint8_t* dst,int rows,int k_blocks) {
-    size_t need=0;
-    if(!raw||!dst||!q6k_matrix_bytes(rows,k_blocks,need)||raw_bytes!=need) return false;
-    std::vector<uint8_t> band(static_cast<size_t>(k_blocks)*Q6K_STILE_TILE_BYTES);
-    for(int rb=0;rb<rows;rb+=16) {
-        // Source row-major and destination tile-major differ within a band.
-        // Stage the whole band before writing, making exact in-place use safe.
-        for(int kb=0;kb<k_blocks;++kb) {
-            uint8_t* tile=band.data()+static_cast<size_t>(kb)*Q6K_STILE_TILE_BYTES;
-            std::memset(tile,0,Q6K_STILE_TILE_BYTES);
-            for(int r=0;r<16;++r) {
-                const size_t ro=(static_cast<size_t>(rb+r)*k_blocks+kb)*210u;
-                q6k_block_wire b{}; std::memcpy(&b,raw+ro,210u);
-                for(int g=0;g<8;++g) {
-                    const int ip=g>>2,qg=g&3,qo=64*ip+32*(qg&1),qs=qg>=2?4:0,qho=32*ip,qhs=2*qg;
-                    const size_t qoff=q6k_qgroup_offset(g,r),so=q6k_scale_offset(g,r);
-                    for(int j=0;j<32;++j) {
-                        const unsigned lo=(b.ql[qo+j]>>qs)&15u, hi=(b.qh[qho+j]>>qhs)&3u;
-                        tile[qoff+j/2]|=static_cast<uint8_t>(lo<<(4*(j&1)));
-                        tile[qoff+16+j/4]|=static_cast<uint8_t>(hi<<(2*(j&3)));
-                    }
-                    tile[so]=static_cast<uint8_t>(b.scales[2*g]);
-                    tile[so+1]=static_cast<uint8_t>(b.scales[2*g+1]);
-                }
-                std::memcpy(tile+q6k_d_offset(r),&b.d,2);
+inline void q6k_wire_set_code(block_q6_K_wire& b, int k, int code) {
+    const int g = k >> 5, j = k & 31, ip = g >> 2, qg = g & 3;
+    const int lsh = (qg >= 2) ? 4 : 0;
+    uint8_t& lb = b.ql[64 * ip + 32 * (qg & 1) + j];
+    lb = (uint8_t)((lb & ~(15 << lsh)) | ((code & 15) << lsh));
+    uint8_t& hb = b.qh[32 * ip + j];
+    hb = (uint8_t)((hb & ~(3 << (2 * qg))) | (((code >> 4) & 3) << (2 * qg)));
+}
+
+// Stile field accessors shared by the repacker, the inverse and the tests.
+// field: 0=a0 (row gid, K half 0), 1=a1 (row gid+8, half 0),
+//        2=a2 (row gid, half 1),   3=a3 (row gid+8, half 1).
+inline int q6k_stile_lane_of(int r, int j, int& field, int& byte) {
+    const int gid = r & 7, hi_row = r >> 3, half = j >> 4, jj = j & 15;
+    const int gth = jj >> 2;
+    byte = jj & 3;
+    field = half * 2 + hi_row;
+    return gid * 4 + gth;
+}
+
+inline int q6k_stile_code(const s8tc_stile_q6_K& st, int r, int k) {
+    const int sub8 = k >> 5, j = k & 31;
+    int field = 0, byte = 0;
+    const int lane = q6k_stile_lane_of(r, j, field, byte);
+    const uint32_t qlw = st.ql[sub8][lane][field & 1];
+    const int lo = (int)((qlw >> (8 * byte + ((field >> 1) ? 4 : 0))) & 15u);
+    const int h2 = (int)((st.qh[sub8][lane] >> (8 * byte + 2 * field)) & 3u) ^ 2;
+    return lo | (h2 << 4);
+}
+
+inline void q6k_stile_set_code(s8tc_stile_q6_K& st, int r, int k, int code) {
+    const int sub8 = k >> 5, j = k & 31;
+    int field = 0, byte = 0;
+    const int lane = q6k_stile_lane_of(r, j, field, byte);
+    uint32_t& qlw = st.ql[sub8][lane][field & 1];
+    const int lsh = 8 * byte + ((field >> 1) ? 4 : 0);
+    qlw = (qlw & ~(15u << lsh)) | ((uint32_t)(code & 15) << lsh);
+    uint32_t& qhw = st.qh[sub8][lane];
+    const int hsh = 8 * byte + 2 * field;
+    qhw = (qhw & ~(3u << hsh)) | ((uint32_t)(((code >> 4) & 3) ^ 2) << hsh);
+}
+
+// Repack a raw row-major [N,K] Q6_K matrix in place. Each 16-row band is fully
+// materialized in scratch before any source byte of that band is overwritten.
+// Returns false (without modifying any byte) for an invalid shape or
+// alignment.
+inline bool repack_q6_K_matrix_to_stile_host(uint8_t* mat, int N, int K) {
+    if (mat == nullptr || N <= 0 || K <= 0 || (N & 15) != 0 || (K & 255) != 0)
+        return false;
+    if ((reinterpret_cast<uintptr_t>(mat) & 15u) != 0) return false;
+    const int n_kbx = K >> 8;
+    const size_t row_bytes = q6_K_stile_row_bytes(K);
+    if (row_bytes == 0) return false;
+    if ((size_t)N > std::numeric_limits<size_t>::max() / row_bytes) return false;
+    const size_t band_bytes = (size_t)16 * row_bytes;
+    if (band_bytes != (size_t)n_kbx * sizeof(s8tc_stile_q6_K)) return false;
+
+    std::vector<s8tc_stile_q6_K> scratch((size_t)n_kbx);
+    for (int rt = 0; rt < (N >> 4); ++rt) {
+        uint8_t* base = mat + (size_t)rt * band_bytes;
+        std::memset(scratch.data(), 0, band_bytes);
+        for (int kbx = 0; kbx < n_kbx; ++kbx) {
+            s8tc_stile_q6_K& st = scratch[(size_t)kbx];
+            for (int r = 0; r < 16; ++r) {
+                block_q6_K_wire b;
+                std::memcpy(&b, base + (size_t)r * row_bytes + (size_t)kbx * sizeof(b), sizeof(b));
+                for (int k = 0; k < 256; ++k) q6k_stile_set_code(st, r, k, q6k_wire_code(b, k));
+                std::memcpy(st.sc[r], b.scales, 16);
+                st.d[r] = b.d;
             }
         }
-        std::memcpy(dst+static_cast<size_t>(rb)*k_blocks*210u,band.data(),band.size());
+        std::memcpy(base, scratch.data(), band_bytes);
     }
     return true;
 }
-inline bool unpack_q6k_from_stile(const uint8_t* src,size_t src_bytes,uint8_t* raw,int rows,int k_blocks) {
-    size_t need=0;
-    if(!src||!raw||!q6k_matrix_bytes(rows,k_blocks,need)||src_bytes!=need) return false;
-    std::vector<uint8_t> band(static_cast<size_t>(k_blocks)*Q6K_STILE_TILE_BYTES);
-    for(int rb=0;rb<rows;rb+=16) {
-        const size_t band_off=static_cast<size_t>(rb)*k_blocks*210u;
-        std::memcpy(band.data(),src+band_off,band.size());
-        for(int kb=0;kb<k_blocks;++kb) {
-            const size_t in=static_cast<size_t>(kb)*Q6K_STILE_TILE_BYTES;
-            for(int r=0;r<16;++r) {
-                q6k_block_wire b{};
-                for(int g=0;g<8;++g) {
-                    const int ip=g>>2,qg=g&3,qo=64*ip+32*(qg&1),qs=qg>=2?4:0,qho=32*ip,qhs=2*qg;
-                    const size_t qoff=q6k_qgroup_offset(g,r),so=q6k_scale_offset(g,r);
-                    for(int j=0;j<32;++j) {
-                        const uint8_t lb=band[in+qoff+j/2],hb=band[in+qoff+16+j/4];
-                        const unsigned lo=(j&1)?lb>>4:lb&15u,hi=(hb>>(2*(j&3)))&3u;
-                        uint8_t& ql=b.ql[qo+j];
-                        ql=qs?static_cast<uint8_t>((ql&15u)|(lo<<4)):static_cast<uint8_t>((ql&240u)|lo);
-                        b.qh[qho+j]=static_cast<uint8_t>(b.qh[qho+j]|(hi<<qhs));
-                    }
-                    b.scales[2*g]=static_cast<int8_t>(band[in+so]);
-                    b.scales[2*g+1]=static_cast<int8_t>(band[in+so+1]);
-                }
-                std::memcpy(&b.d,band.data()+in+q6k_d_offset(r),2);
-                const size_t out=(static_cast<size_t>(r)*k_blocks+kb)*210u;
-                std::memcpy(raw+band_off+out,&b,210u);
+
+// Exact inverse of repack_q6_K_matrix_to_stile_host (out-of-place).
+inline bool unpack_q6_K_stile_to_raw_host(const uint8_t* stile, uint8_t* raw, int N, int K) {
+    if (stile == nullptr || raw == nullptr || N <= 0 || K <= 0 || (N & 15) != 0 || (K & 255) != 0)
+        return false;
+    const int n_kbx = K >> 8;
+    const size_t row_bytes = q6_K_stile_row_bytes(K);
+    const size_t band_bytes = (size_t)16 * row_bytes;
+    for (int rt = 0; rt < (N >> 4); ++rt) {
+        for (int kbx = 0; kbx < n_kbx; ++kbx) {
+            s8tc_stile_q6_K st;
+            std::memcpy(&st, stile + (size_t)rt * band_bytes + (size_t)kbx * sizeof(st), sizeof(st));
+            for (int r = 0; r < 16; ++r) {
+                block_q6_K_wire b;
+                std::memset(&b, 0, sizeof(b));
+                for (int k = 0; k < 256; ++k) q6k_wire_set_code(b, k, q6k_stile_code(st, r, k));
+                std::memcpy(b.scales, st.sc[r], 16);
+                b.d = st.d[r];
+                std::memcpy(raw + (size_t)rt * band_bytes + (size_t)r * row_bytes + (size_t)kbx * sizeof(b),
+                            &b, sizeof(b));
             }
         }
     }
     return true;
 }
-inline int q6k_code(const q6k_block_wire& b,int i) {
-    if(i<0||i>=256) return 0;
-    const int g=i>>5,j=i&31,ip=g>>2,qg=g&3,qo=64*ip+32*(qg&1),qs=qg>=2?4:0,qho=32*ip,qhs=2*qg;
-    return static_cast<int>(((b.ql[qo+j]>>qs)&15u)|(((b.qh[qho+j]>>qhs)&3u)<<4))-32;
+
+// Host model of the device A-operand decode for one lane/sub8: returns the
+// four packed signed-int8 MMA operands {a0, a1, a2, a3}. Mirrors
+// stile_q6_K_unpack_a in kernels_iq_w4.cuh bit for bit.
+inline void q6k_stile_decode_lane_host(uint32_t qlx, uint32_t qly, uint32_t qh, uint32_t a[4]) {
+    const uint32_t h[4] = {
+        (qh << 4) & 0x30303030u, (qh << 2) & 0x30303030u,
+        qh & 0x30303030u,        (qh >> 2) & 0x30303030u
+    };
+    const uint32_t lo[4] = {
+        qlx & 0x0F0F0F0Fu, qly & 0x0F0F0F0Fu,
+        (qlx >> 4) & 0x0F0F0F0Fu, (qly >> 4) & 0x0F0F0F0Fu
+    };
+    for (int i = 0; i < 4; ++i) a[i] = lo[i] | h[i] | ((h[i] & 0x20202020u) * 6u);
 }
-inline int8_t q6k_scale(const q6k_block_wire& b,int i) {
-    if(i<0||i>=256) return 0;
-    const int g=i>>5, local=i&31;
-    return b.scales[2*g+(local>>4)];
-}
+
 } // namespace q4iq
