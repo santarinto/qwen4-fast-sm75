@@ -64,6 +64,11 @@ jobs:
           g++ -std=c++17 -O2 -Wall -Wextra -Werror -Icsrc tests/sm75_q6k_stile_repack_test.cpp -o "$RUNNER_TEMP/sm75-q6k-stile-repack-test"
           "$RUNNER_TEMP/sm75-q6k-stile-repack-test"
 
+      - name: Test the MoE intermediate Q8_1 buffer sizing on CPU
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -Icsrc tests/sm75_moe_inter_q8_pad_test.cpp -o "$RUNNER_TEMP/sm75-moe-inter-q8-pad-test"
+          "$RUNNER_TEMP/sm75-moe-inter-q8-pad-test"
+
       - name: Test the PLE GGUF validator and fixture oracle on CPU
         run: |
           g++ -std=c++17 -O2 -Wall -Wextra -Werror tests/ple_gguf_test.cpp -o "$RUNNER_TEMP/ple-gguf-test"

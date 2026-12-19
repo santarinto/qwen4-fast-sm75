@@ -137,6 +137,9 @@ struct WinMmapUVA {
 #include "input_validation.hpp"
 #include "kernels_iq_sm86.cuh"
 #include "kernels_tp2.cuh"
+#include "moe_inter_q8_layout.hpp"
+static_assert(sizeof(q4iq::block_q8_1) == q4iq_layout::MOE_INTER_Q8_BLOCK_BYTES,
+              "moe_inter_q8_layout.hpp block size");
 #include "cpu_moe_iq.hpp"
 #include "sampling.cuh"
 
@@ -3656,7 +3659,10 @@ struct Qwen4IQEngine {
                        + align256((size_t)C * 4 * 128) + align256((size_t)C * 4 * 4)
                        + align256((size_t)C * 512 * 4)
                        + align256(max_part_slots * 256 * 4) + align256(max_part_slots * 4) * 2;
-            size_t szD = align256((size_t)C * 256 * 4) + align256((size_t)C * 8 * 16 * sizeof(block_q8_1))
+            // d_moe_inter_q8 carries the raw grouped-DN tail pad (see
+            // moe_inter_q8_layout.hpp) so its over-read never reaches
+            // d_moe_part8, which the same kernel writes.
+            size_t szD = align256((size_t)C * 256 * 4) + align256(q4iq_layout::moe_inter_q8_alloc_bytes((size_t)C * 8))
                        + align256((size_t)C * 8 * HIDDEN_SIZE * 4)
                        + align256((size_t)C * 512 * 2) * 3 + align256((size_t)C * HIDDEN_SIZE * 2)
                        + align256((size_t)C * 4);
@@ -3708,7 +3714,7 @@ struct Qwen4IQEngine {
             // Phase D (MoE + Shared Expert running in parallel)
             o = 0;
             d_router_logits = reinterpret_cast<float*>(d_phase_union + o);      o += align256((size_t)C * 256 * 4);
-            d_moe_inter_q8  = reinterpret_cast<block_q8_1*>(d_phase_union + o); o += align256((size_t)C * 8 * 16 * sizeof(block_q8_1));
+            d_moe_inter_q8  = reinterpret_cast<block_q8_1*>(d_phase_union + o); o += align256(q4iq_layout::moe_inter_q8_alloc_bytes((size_t)C * 8));
             d_moe_part8     = reinterpret_cast<float*>(d_phase_union + o);      o += align256((size_t)C * 8 * HIDDEN_SIZE * 4);
             d_sh_g          = reinterpret_cast<__nv_bfloat16*>(d_phase_union + o); o += align256((size_t)C * 512 * 2);
             d_sh_u          = reinterpret_cast<__nv_bfloat16*>(d_phase_union + o); o += align256((size_t)C * 512 * 2);
@@ -3749,18 +3755,12 @@ struct Qwen4IQEngine {
 
             CUDA_CHECK(cudaMalloc(&d_router_logits, (size_t)C * 256 * sizeof(float)));
             {
-                // Raw k_moe_down_grouped evaluates fixed 4-/8-position dot
-                // helpers for a chunk tail (m=3 -> 4, m=5..7 -> 8) and masks
-                // only the stores, so the last active expert can read up to 3
-                // positions past B*8 (m=5; e.g. B=C=64, last cnt=5: 1728 B
-                // past an exact allocation). Keep the kernels (and their FP
-                // order and SASS) unchanged and pad this dedicated buffer
-                // with 7 zeroed positions instead (4032 B; same margin as the
-                // tests). In the phase-alias layout above the slab is
-                // followed by d_moe_part8, so those reads stay in bounds.
-                constexpr size_t moe_inter_tail_pad_pos = 7;
-                const size_t moe_inter_bytes =
-                    ((size_t)C * 8 + moe_inter_tail_pad_pos) * 16 * sizeof(block_q8_1);
+                // Raw k_moe_down_grouped masks only its stores for chunk
+                // tails and can read up to 3 positions past the last logical
+                // one (pre-existing; e.g. B=C=64, last cnt=5 read 1728 B past
+                // an exact allocation). The kernel is unchanged; the buffer
+                // reserves 7 zeroed tail positions (+4032 B) instead.
+                const size_t moe_inter_bytes = q4iq_layout::moe_inter_q8_alloc_bytes((size_t)C * 8);
                 CUDA_CHECK(cudaMalloc(&d_moe_inter_q8, moe_inter_bytes));
                 CUDA_CHECK(cudaMemset(d_moe_inter_q8, 0, moe_inter_bytes));
             }
