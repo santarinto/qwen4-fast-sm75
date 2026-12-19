@@ -395,6 +395,9 @@ struct LayerWeightsIQ {
     uint32_t gu_type = 0, dn_type = 0;
     size_t gu_row_bytes = 0, dn_row_bytes = 0, up_off = 0, dn_off = 0, blob_bytes = 0;
     size_t orig_blob_bytes = 0, orig_up_off = 0, orig_dn_off = 0;
+    // Actual TP2 local-blob layouts. These are deliberately independent of
+    // gtype_supports_moe_stile, which also drives non-TP2 consumers.
+    bool tp2_stile_gu = false, tp2_stile_dn = false;
     const uint8_t** d_exp_ptrs = nullptr; // device array [256] of VRAM/UVA pointers!
 };
 
@@ -1059,6 +1062,8 @@ struct Qwen4IQEngine {
     // TP2 Stage A (per-rank sharded weights, direct-push NVLink protocol)
     bool tp2_mode = false;
     int  tp2_rank = -1;
+    bool tp2_q8_gu_requested = false;  // Q4SM_TP2_Q8_STILE=gu|gu+dn
+    bool tp2_q8_dn_requested = false;  // Q4SM_TP2_Q8_STILE=gu+dn
     uint8_t* d_tp2_inbox = nullptr;
     uint64_t* d_tp2_ready = nullptr;
     uint64_t* d_tp2_consumed = nullptr;
@@ -1800,6 +1805,26 @@ struct Qwen4IQEngine {
             }
             return (int)n;
         };
+        if (const char* v = std::getenv("Q4SM_TP2_Q8_STILE")) {
+            if (!std::strcmp(v, "0")) {
+                tp2_q8_gu_requested = false;
+                tp2_q8_dn_requested = false;
+            } else if (!std::strcmp(v, "gu")) {
+                tp2_q8_gu_requested = true;
+                tp2_q8_dn_requested = false;
+            } else if (!std::strcmp(v, "gu+dn")) {
+                tp2_q8_gu_requested = true;
+                tp2_q8_dn_requested = true;
+            } else {
+                std::fprintf(stderr,
+                    "ERROR: Q4SM_TP2_Q8_STILE must be exactly 0, gu, or gu+dn (got '%s').\n", v);
+                std::exit(1);
+            }
+            if (!tp2_mode && (tp2_q8_gu_requested || tp2_q8_dn_requested)) {
+                std::fprintf(stderr, "ERROR: Q4SM_TP2_Q8_STILE requires --tp2.\n");
+                std::exit(1);
+            }
+        }
         {
             int dbg = parse_flag_env("Q4SM_DEBUG");
             if (dbg >= 0) debug_log = (dbg != 0);
@@ -2447,11 +2472,13 @@ struct Qwen4IQEngine {
             lw.orig_blob_bytes = lw.blob_bytes;
             lw.orig_up_off = lw.up_off;
             lw.orig_dn_off = lw.dn_off;
+            lw.tp2_stile_gu = tp2_mode && gtype_supports_moe_stile(lw.gu_type);
+            lw.tp2_stile_dn = tp2_mode && gtype_supports_moe_stile(lw.dn_type);
             if (tp2_mode) {
                 size_t up_o = lw.orig_up_off;
                 size_t dn_o = lw.orig_dn_off;
                 size_t blob_o = lw.orig_blob_bytes;
-                if ((up_o & 1) || ((blob_o - dn_o) & 1) || dn_o < up_o || blob_o <= dn_o) {
+                if (dn_o < up_o || blob_o <= dn_o || (up_o & 1) || ((blob_o - dn_o) & 1)) {
                     std::fprintf(stderr, "ERROR: [TP2] invalid MoE blob layout at layer %d\n", l);
                     std::exit(1);
                 }
@@ -2460,6 +2487,40 @@ struct Qwen4IQEngine {
                 lw.up_off = gu_half;
                 lw.dn_off = up_o;
                 lw.blob_bytes = 2 * gu_half + dn_half;
+
+                const bool want_q8_gu = tp2_q8_gu_requested && lw.gu_type == GGML_TYPE_Q8_0;
+                const bool want_q8_dn = tp2_q8_dn_requested && lw.dn_type == GGML_TYPE_Q8_0;
+                auto q8_layout_error = [&](const char* reason) {
+                    std::fprintf(stderr, "ERROR: [TP2] invalid Q8_0 stile layout at layer %d: %s\n", l, reason);
+                    std::exit(1);
+                };
+                if (want_q8_gu || want_q8_dn) {
+                    if (((lw.up_off | lw.dn_off | lw.blob_bytes |
+                          lw.orig_up_off | lw.orig_dn_off | lw.orig_blob_bytes) & 15u) != 0)
+                        q8_layout_error("blob offsets and sizes must be 16-byte aligned");
+                }
+                if (want_q8_gu) {
+                    const size_t expected_rb = q8_0_stile_row_bytes(HIDDEN_SIZE);
+                    if (lw.gu_row_bytes != expected_rb) q8_layout_error("unexpected GU row bytes");
+                    const size_t gu_full = (size_t)MOE_INTER * lw.gu_row_bytes;
+                    const size_t gu_half_expected = gu_full / 2;
+                    if (lw.orig_up_off != gu_full || lw.orig_dn_off < 2 * gu_full)
+                        q8_layout_error("original G/U offsets do not match MOE_INTER rows");
+                    if (lw.up_off != gu_half_expected || lw.dn_off != gu_full)
+                        q8_layout_error("local G/U offsets do not match 256 rows");
+                    lw.tp2_stile_gu = true;
+                }
+                if (want_q8_dn) {
+                    const size_t expected_rb = q8_0_stile_row_bytes(MOE_INTER);
+                    if (lw.dn_row_bytes != expected_rb) q8_layout_error("unexpected DN row bytes");
+                    const size_t dn_full = (size_t)HIDDEN_SIZE * lw.dn_row_bytes;
+                    const size_t dn_half_expected = dn_full / 2;
+                    if (lw.orig_blob_bytes - lw.orig_dn_off != dn_full)
+                        q8_layout_error("original D size does not match 2048 rows");
+                    if (lw.blob_bytes < lw.dn_off || lw.blob_bytes - lw.dn_off != dn_half_expected)
+                        q8_layout_error("local D size does not match 1024 rows");
+                    lw.tp2_stile_dn = true;
+                }
             }
             total_exp_bytes += lw.blob_bytes * NUM_EXPERTS;
         }
@@ -2935,6 +2996,8 @@ struct Qwen4IQEngine {
             bool rp_gu = gtype_supports_moe_stile(l_gu_t);
             bool rp_dn = gtype_supports_moe_stile(l_dn_t);
             if (tp2_mode) {
+                rp_gu = layers[l].tp2_stile_gu;
+                rp_dn = layers[l].tp2_stile_dn;
                 // Load only this rank's row-half of every expert, strictly in VRAM.
                 const size_t gu_half = layers[l].up_off;                    // 256 GU rows
                 const size_t dn_half = bsz - layers[l].dn_off;              // 1024 DN rows
@@ -2960,11 +3023,26 @@ struct Qwen4IQEngine {
                         for (int e = e0; e < e1; ++e) {
                             uint8_t* ptr = layer_buf.data() + (size_t)e * bsz;
                             if (rp_gu) {
-                                repack_moe_matrix_to_stile_host(l_gu_t, ptr, MOE_INTER / 2, HIDDEN_SIZE);
-                                repack_moe_matrix_to_stile_host(l_gu_t, ptr + up_off_l, MOE_INTER / 2, HIDDEN_SIZE);
+                                if (l_gu_t == GGML_TYPE_Q8_0) {
+                                    if (!repack_q8_0_matrix_to_stile_host(ptr, MOE_INTER / 2, HIDDEN_SIZE) ||
+                                        !repack_q8_0_matrix_to_stile_host(ptr + up_off_l, MOE_INTER / 2, HIDDEN_SIZE)) {
+                                        std::fprintf(stderr, "ERROR: [TP2] Q8_0 GU repack validation failed at layer %d expert %d\n", l, e);
+                                        std::exit(1);
+                                    }
+                                } else {
+                                    repack_moe_matrix_to_stile_host(l_gu_t, ptr, MOE_INTER / 2, HIDDEN_SIZE);
+                                    repack_moe_matrix_to_stile_host(l_gu_t, ptr + up_off_l, MOE_INTER / 2, HIDDEN_SIZE);
+                                }
                             }
                             if (rp_dn) {
-                                repack_moe_matrix_to_stile_host(l_dn_t, ptr + dn_off_l, HIDDEN_SIZE / 2, MOE_INTER);
+                                if (l_dn_t == GGML_TYPE_Q8_0) {
+                                    if (!repack_q8_0_matrix_to_stile_host(ptr + dn_off_l, HIDDEN_SIZE / 2, MOE_INTER)) {
+                                        std::fprintf(stderr, "ERROR: [TP2] Q8_0 DN repack validation failed at layer %d expert %d\n", l, e);
+                                        std::exit(1);
+                                    }
+                                } else {
+                                    repack_moe_matrix_to_stile_host(l_dn_t, ptr + dn_off_l, HIDDEN_SIZE / 2, MOE_INTER);
+                                }
                             }
                         }
                     };
@@ -4170,9 +4248,34 @@ struct Qwen4IQEngine {
                 d_topk_ids, B, d_exp_cnt, d_exp_off, d_act_exp, d_n_act, d_sorted_tok, d_sorted_slot,
                 nullptr, nullptr, nullptr, nullptr);
 
-            const bool use_stile_gu = gtype_supports_moe_stile(lw.gu_type);
-            const bool use_stile_dn = gtype_supports_moe_stile(lw.dn_type);
-            const bool t1_branch = (B == 1 && !use_stile_gu && !use_stile_dn);
+            const bool use_stile_gu = lw.tp2_stile_gu;
+            const bool use_stile_dn = lw.tp2_stile_dn;
+            // Q4SM_TP2_Q8_STILE only adds Q8_0 to the pre-existing TP2 stile
+            // set. These are therefore the choices with that opt-in removed.
+            const bool reference_stile_gu = gtype_supports_moe_stile(lw.gu_type);
+            const bool reference_stile_dn = gtype_supports_moe_stile(lw.dn_type);
+            const tp2_b1_stile_policy b1_policy = make_tp2_b1_stile_policy(
+                use_stile_gu, use_stile_dn, reference_stile_gu, reference_stile_dn);
+            const bool t1_branch = (B == 1 && b1_policy.t1_exchange);
+            const bool raw_gu_t1 = (B == 1 && b1_policy.raw_gu_t1);
+            // Select the epilogue of the flag-off reference independently of
+            // the actual exchange/DN branch (notably raw GU + new stile DN).
+            const int raw_t1_epilogue = (B == 1 && b1_policy.raw_t1_epilogue) ? 1 : 0;
+            #define DISPATCH_TP2_MOE_STILE_TYPE(GTYPE_VAR, MACRO_CALL) \
+                switch (GTYPE_VAR) { \
+                    case GGML_TYPE_Q8_0:    MACRO_CALL(GGML_TYPE_Q8_0);    break; \
+                    case GGML_TYPE_IQ4_XS:  MACRO_CALL(GGML_TYPE_IQ4_XS);  break; \
+                    case GGML_TYPE_Q4_K:    MACRO_CALL(GGML_TYPE_Q4_K);    break; \
+                    case GGML_TYPE_IQ3_XXS: MACRO_CALL(GGML_TYPE_IQ3_XXS); break; \
+                    case GGML_TYPE_IQ3_S:   MACRO_CALL(GGML_TYPE_IQ3_S);   break; \
+                    case GGML_TYPE_IQ2_S:   MACRO_CALL(GGML_TYPE_IQ2_S);   break; \
+                    case GGML_TYPE_IQ2_XS:  MACRO_CALL(GGML_TYPE_IQ2_XS);  break; \
+                    case GGML_TYPE_IQ2_XXS: MACRO_CALL(GGML_TYPE_IQ2_XXS); break; \
+                    default: \
+                        std::fprintf(stderr, "ERROR: [TP2] unsupported stile type %u\n", \
+                                     (unsigned)(GTYPE_VAR)); \
+                        std::exit(1); \
+                }
             // EXP-013 opt: grouped GU/DN index one CTA per active expert and
             // n_act <= 8*B (top-8 per row), so cap the grid at that strict
             // bound for verify sizes (B4: 4096 DN CTAs instead of 8192, B6:
@@ -4180,10 +4283,10 @@ struct Qwen4IQEngine {
             int me = (B == 1) ? 8 : ((B <= 8) ? std::min(64, 8 * B) : ((B <= 16) ? 128 : 256));
             if (use_stile_gu) {
                 int gu_grid = (B == 1) ? std::max(128, num_sms * 2) : (num_sms * 4);
-                #define CALL_TP2_GU_ST(GT) k_tp2_moe_gu_silu_s8tc_stile<GT, 36><<<gu_grid, 256, 0, stream>>>(lw.d_exp_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_q8_2048, d_tp2_gu_local_canon, lw.up_off)
-                DISPATCH_MOE_STILE_TYPE(lw.gu_type, CALL_TP2_GU_ST);
+                #define CALL_TP2_GU_ST(GT) k_tp2_moe_gu_silu_s8tc_stile<GT, 36><<<gu_grid, 256, 0, stream>>>(lw.d_exp_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_q8_2048, d_tp2_gu_local_canon, lw.up_off, raw_t1_epilogue, nullptr, nullptr, nullptr)
+                DISPATCH_TP2_MOE_STILE_TYPE(lw.gu_type, CALL_TP2_GU_ST);
                 #undef CALL_TP2_GU_ST
-            } else if (t1_branch) {
+            } else if (raw_gu_t1) {
                 #define CALL_TP2_GU_T1(GT) k_tp2_moe_gu_silu_q8_t1<GT><<<dim3(8, 8), 256, 0, stream>>>(lw.d_exp_ptrs, d_topk_ids, d_q8_2048, d_tp2_gu_local_canon, lw.gu_row_bytes, lw.up_off)
                 DISPATCH_GGML_TYPE(lw.gu_type, CALL_TP2_GU_T1);
                 #undef CALL_TP2_GU_T1
@@ -4201,7 +4304,7 @@ struct Qwen4IQEngine {
             if (use_stile_dn) {
                 int dn_grid = (B == 1) ? std::max(256, num_sms * 6) : (num_sms * 8);
                 #define CALL_TP2_DN_ST(GT) k_tp2_moe_down_s8tc_stile<GT><<<dn_grid, 128, 0, stream>>>(lw.d_exp_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_off)
-                DISPATCH_MOE_STILE_TYPE(lw.dn_type, CALL_TP2_DN_ST);
+                DISPATCH_TP2_MOE_STILE_TYPE(lw.dn_type, CALL_TP2_DN_ST);
                 #undef CALL_TP2_DN_ST
             } else if (t1_branch) {
                 #define CALL_TP2_DN_T1(GT) k_moe_down_t1<GT><<<dim3(8, 128), 128, 0, stream>>>(lw.d_exp_ptrs, d_topk_ids, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off)
@@ -4212,6 +4315,7 @@ struct Qwen4IQEngine {
                 DISPATCH_GGML_TYPE(lw.dn_type, CALL_TP2_DN_GRP);
                 #undef CALL_TP2_DN_GRP
             }
+            #undef DISPATCH_TP2_MOE_STILE_TYPE
             if (par_shared) CUDA_CHECK(cudaStreamWaitEvent(stream, ev_join, 0));
             k_moe_reduce8_shared_iq<<<dim3(B, 2), 64, 0, stream>>>(
                 d_moe_part8, d_sh_out + tp2_rank * 1024, d_sh_gate_f32,
