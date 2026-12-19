@@ -1536,8 +1536,16 @@ __global__ void __launch_bounds__(128) k_tp2_gu_merge_scatter(
 #define Q4TP2_GU_START start
 #define Q4TP2_GU_CNT cnt
 #endif
+// Q6_K needs two extra K=16 MMA accumulator quads, four FP32 row scales and
+// the 6-bit unpack per raw-order step; at the 80-register (3 CTA) cap ptxas
+// spills, so Q6_K uses a 2-CTA bound (16 warps/SM, still 2x the 8 warps/SM of
+// the raw q8_pf consumer it replaces, which is register-limited to one CTA:
+// 181 registers with CUDA 13.5, 192 with CUDA 12.8).
+template<int GTYPE>
+struct tp2_gu_stile_min_ctas { static constexpr int value = (GTYPE == GGML_TYPE_Q6_K) ? 2 : 3; };
+
 template<int GTYPE, int SSTRIDE = 36, bool DEBUG = false>
-__global__ void __launch_bounds__(256, 3) k_tp2_moe_gu_silu_s8tc_stile(
+__global__ void __launch_bounds__(256, tp2_gu_stile_min_ctas<GTYPE>::value) k_tp2_moe_gu_silu_s8tc_stile(
     const uint8_t* const* __restrict__ exp_ptrs,
     const int* __restrict__ active_exps,
     const int* __restrict__ n_active_ptr,
@@ -1552,7 +1560,9 @@ __global__ void __launch_bounds__(256, 3) k_tp2_moe_gu_silu_s8tc_stile(
     float* __restrict__ dbg_u,
     float* __restrict__ dbg_v
 ) {
-    if constexpr (GTYPE == GGML_TYPE_Q8_0) {
+    // Q8_0 and Q6_K use the raw-association MMA order (0-diff vs the raw
+    // TP2 q8_pf/t1 consumers); the remaining types keep the sequential path.
+    if constexpr (GTYPE == GGML_TYPE_Q8_0 || GTYPE == GGML_TYPE_Q6_K) {
         int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
         int gid = lane >> 2, gth = lane & 3;
         int wid_r  = wid & 1;
@@ -1618,8 +1628,8 @@ __global__ void __launch_bounds__(256, 3) k_tp2_moe_gu_silu_s8tc_stile(
                 const block_q8_1* x1 = x_q8 + (size_t)tok_1 * 64;
 
                 float acc[4] = {};
-                stile_q8_0_gu_raw_order(base, st0, m, lane, gid, gth, t0, t1,
-                                        xg, x0, x1, acc);
+                stile_gu_raw_order<GTYPE>(base, st0, m, lane, gid, gth, t0, t1,
+                                          xg, x0, x1, acc);
                 float (*dst_sm)[SSTRIDE] = wid_gu ? s_u[wid_k] : s_g[wid_k];
                 int lr0 = wid_r * 16 + gid, lr1 = lr0 + 8;
                 if (t0 < m) { dst_sm[t0][lr0] = acc[0]; dst_sm[t0][lr1] = acc[2]; }
@@ -1786,9 +1796,9 @@ __global__ void __launch_bounds__(128) k_tp2_moe_down_s8tc_stile(
             const block_q8_1* x1 = inter_q8 + (size_t)(start + chunk + min(t1,  m - 1)) * 16;
 
             float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            if constexpr (GTYPE == GGML_TYPE_Q8_0) {
-                stile_q8_0_dn_raw_order(base, st0, m, lane, gid, gth, t0, t1,
-                                        xg, x0, x1, acc);
+            if constexpr (GTYPE == GGML_TYPE_Q8_0 || GTYPE == GGML_TYPE_Q6_K) {
+                stile_dn_raw_order<GTYPE>(base, st0, m, lane, gid, gth, t0, t1,
+                                          xg, x0, x1, acc);
             } else {
                 #pragma unroll
                 for (int kbx = 0; kbx < 2; ++kbx) {
