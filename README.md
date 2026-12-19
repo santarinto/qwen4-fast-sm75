@@ -12,7 +12,7 @@ This fork optimizes the inference engine for **NVIDIA Turing (compute capability
 
 ### Planned
 
-- **2× GPU / NVLink** — heavy quantizations fully resident across two cards (measured 2× llama.cpp reference numbers: [BENCHMARKS-SM75.md](docs/BENCHMARKS-SM75.md)).
+- **2× GPU / NVLink** — TP2 nospec + linear DFlash2 path is in `main`; first 2× TP2 results and 2× llama.cpp reference numbers are below and in [BENCHMARKS-SM75.md](docs/BENCHMARKS-SM75.md).
 - **GLM-5.3-Flash** and **HY4-Flash** — planned sm_75 targets; no sm_75 bring-up in this engine yet (reference numbers in [BENCHMARKS-SM75.md](docs/BENCHMARKS-SM75.md)). **DeepSeek-V4.1-Flash** (UD-IQ1_S/IQ1_M) is likewise reference-only for now: measured with llama.cpp on 2× RTX 6000 (see the benchmarks doc), no sm_75 bring-up yet.
 
 Apart from the explicitly linked Turing measurements below, benchmark figures in the inherited documentation and web dashboard are **upstream results** (Ampere or newer, or Apple Silicon/Metal) and must not be used as sm_75 claims. The original upstream README is preserved in [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md).
@@ -21,20 +21,39 @@ Apart from the explicitly linked Turing measurements below, benchmark figures in
 
 All qwen4-fast-sm75 numbers below were measured on a single Quadro RTX 6000 (sm_75). This is bring-up and research evidence, not a release qualification.
 
-| Quant | Baseline before (Strata/llama.cpp, same quant) | Ours before (nospec) | Ours after (DFlash2) |
+| Quant | Baseline (Prefill / Decode, tok/s) | Ours nospec (Prefill / Decode) | Ours DFlash2 (Prefill / Decode) |
 |---|---:|---:|---:|
-| UD-IQ2_XS (12.286 GiB, 1× VRAM) | Prefill 1876.3 · Decode 69.0 (llama.cpp 1×) | Prefill 1081.2 · Decode 100.8 | Prefill 1078.1 · Decode 130.1 (**+89% / 1.89× vs llama.cpp**) |
-| GSQ-RCO-IQ3_XXS (14.008 GiB, 1× VRAM) | — TBD | Prefill 1064.1 · Decode 103.1 | Prefill 1058.9 · Decode 199.1 (**+93% / 1.93×**) |
-| UD-IQ4_XS (19.170 GiB, 1× VRAM; panel protocol) | Prefill 1372.5 (no-MTP) · Decode 77.1 (no-MTP) / 102.8 (MTP, accept 2.62) (llama.cpp, same panel) | Prefill 1819.4 · Decode 111.5 | Prefill 1753.1 · Decode 189.9, accept 2.79 (**1.85× llama.cpp MTP decode on the same panel**) |
-| Cyber-Q4_K_M (20.362 GiB, 1× VRAM, fine-tune) | Prefill 2095.2 · Decode 67.5 (llama.cpp 1×) | Prefill 882.1 · Decode 90.4 | Prefill 878.3 · Decode 193.3 (**+186% / 2.86× vs llama.cpp**) |
-| UD-Q4_K_XL (23.143 GiB, 1× RAM offload) | Prefill 1408.5 · Decode 53.2 (llama.cpp 1×) | Prefill 595.5 · Decode 61.3 | Prefill 544.7 · Decode 63.6 (**+20% / 1.20× vs llama.cpp**) |
-| UD-Q5_K_XL (25.820 GiB, 1× RAM offload) | Prefill 1037.4 · Decode 47.1 (llama.cpp 1×) | Prefill 253.0 · Decode 32.1 | Prefill 246.2 · Decode 40.3 (**−14% / 0.86× vs llama.cpp**) |
-| UD-Q6_K (26.883 GiB, 1× RAM offload) | Prefill 902.4 · Decode 42.8 (llama.cpp 1×) | Prefill 213.4 · Decode 28.2 | Prefill 205.9 · Decode 32.2 (**−25% / 0.75× vs llama.cpp**) |
-| Uncensored-Q8_0 (fine-tune) | Prefill 461.6 · Decode 33.2 (llama.cpp 1×) | — pack failed | — pack failed |
+| UD-IQ2_XS (12.286 GiB, 1× VRAM) | 1876.3 / 69.0 (llama.cpp 1×) | 1081.2 / 100.8 | 1078.1 / 130.1 (**+89%**) |
+| GSQ-RCO-IQ3_XXS (14.008 GiB, 1× VRAM) | — TBD | 1064.1 / 103.1 | 1058.9 / 199.1 (**+93%**) |
+| UD-IQ4_XS (19.170 GiB, 1× VRAM; panel protocol) | 1372.5 / 77.1 (llama.cpp 1×, MTP 102.8) | 1819.4 / 111.5 | 1753.1 / 189.9 (**+85%**) |
+| Cyber-Q4_K_M (20.362 GiB, 1× VRAM, fine-tune) | 2095.2 / 67.5 (llama.cpp 1×) | 882.1 / 90.4 | 878.3 / 193.3 (**+186%**) |
+| UD-Q4_K_XL (23.143 GiB, 1× RAM offload) | 1408.5 / 53.2 (llama.cpp 1×) | 595.5 / 61.3 | 544.7 / 63.6 (**+20%**) |
+| UD-Q5_K_XL (25.820 GiB, 1× RAM offload) | 1037.4 / 47.1 (llama.cpp 1×) | 253.0 / 32.1 | 246.2 / 40.3 (**−14%**) |
+| UD-Q6_K (26.883 GiB, 1× RAM offload) | 902.4 / 42.8 (llama.cpp 1×) | 213.4 / 28.2 | 205.9 / 32.2 (**−25%**) |
+| Uncensored-Q8_0 (fine-tune) | 461.6 / 33.2 (llama.cpp 1×) | — | — |
 
-Prefill/Decode are tok/s means across the 2K and 4K cells (32 generated tokens, INT8 KV; each column's prefill is from its own mode's runs; the speedup in Ours after is DFlash2 decode vs the paired llama.cpp decode where a baseline is shown, and vs our nospec decode where the baseline is still TBD — Uncensored-Q8_0 has a llama.cpp baseline but no measured run of ours). Baseline: llama.cpp on 1× RTX 6000 at the matched protocol where measured ([record](benchmarks/sm75/q4sm38-llamacpp-baseline.json)). The llama.cpp cells use length-matched synthetic prompts (same prompt lengths, different token ids per engine), so the resulting ratios — especially the DFlash2 speedups, which hinge on draft acceptance for the specific prompt — are prompt-dependent estimates, not universal constants. The GSQ row remains TBD (no IQ3_XXS llama.cpp cell in the record), and Strata is blocked on this host (see the benchmarks doc). Older cross-engine landscape figures (different quants/contexts/GPU counts) have moved to [docs/BENCHMARKS-SM75.md](docs/BENCHMARKS-SM75.md), together with the full per-context tables, acceptance/residency details, the exact speed protocol, and the quality suites (GSM8K-200, KLD, repeatability, Gate A parity) with links to every JSON record.
+Prefill/Decode are tok/s means across the 2K and 4K cells (32 generated tokens, INT8 KV; each column's prefill is from its own mode's runs). The percentage in the DFlash2 column is DFlash2 decode vs the paired baseline decode where a baseline is shown, and vs our nospec decode where the baseline is TBD. Baseline: llama.cpp on 1× RTX 6000 at the matched protocol where measured ([record](benchmarks/sm75/q4sm38-llamacpp-baseline.json)). The llama.cpp cells use length-matched synthetic prompts (same prompt lengths, different token ids per engine), so the percentages — especially the DFlash2 ones, which hinge on draft acceptance for the specific prompt — are prompt-dependent estimates, not universal constants. The GSQ row remains TBD (no IQ3_XXS llama.cpp cell in the record), and Strata is blocked on this host (see the benchmarks doc). Uncensored-Q8_0 has only the llama.cpp baseline here; layer-sharded GGUF packing support merged in PR #37, but no measured Qwen4 engine run for that fine-tune is available yet. Older cross-engine landscape figures (different quants/contexts/GPU counts) have moved to [docs/BENCHMARKS-SM75.md](docs/BENCHMARKS-SM75.md), together with the full per-context tables, acceptance/residency details, the exact speed protocol, and the quality suites (GSM8K-200, KLD, repeatability, Gate A parity) with links to every JSON record.
 
-The UD-IQ4_XS row above is the exception: it reports the `panel-engine_rc5-v1` protocol below, not the synthetic-cell protocol of the other rows; its speedup is DFlash2 decode vs llama.cpp MTP decode on the same panel.
+The UD-IQ4_XS row above is the exception: it reports the `panel-engine_rc5-v1` protocol below, not the synthetic-cell protocol of the other rows; its percentage is DFlash2 decode (189.9 tok/s, accept 2.79) vs llama.cpp MTP decode (102.8 tok/s, accept 2.62) on the same panel.
+
+## Measured results — 2× Quadro RTX 6000 (NVLink / TP2)
+
+Baseline cells are the saved 2× llama.cpp / project-maya records at the matched synthetic 2K/4K protocol ([record](benchmarks/sm75/q4sm38-llamacpp-baseline.json)). Ours cells are real 2× NVLink TP2 DFlash2 measurements where available (short3 panel `panel-engine_rc5-v1`: 14 Spec-Bench prompts, 42 measured responses per configuration, `max_new=128`, greedy, INT8 KV, BF16 PLE). Baseline and Ours columns use different protocols; do not read them as head-to-head speedup ratios. `TBD` marks rows with no 2× engine measurement yet.
+
+| Model / quant | Baseline (Prefill / Decode, tok/s) | Ours TP2 DFlash2 (Prefill / Decode / E2E, tok/s) |
+|---|---:|---:|
+| Qwen4 UD-Q4_K_XL (heavy offload) | 2510.2 / 67.6 (llama.cpp 2×) | TBD |
+| Qwen4 UD-Q5_K_XL (heavy offload) | 2476.0 / 67.1 (llama.cpp 2×) | TBD |
+| Qwen4 UD-Q6_K (heavy offload) | 2486.2 / 66.6 (llama.cpp 2×) | 1188.5 / 186.4 / 442.8 |
+| Qwen4 Q8_0 (base pack, PR #36) | — (2× baseline row is the Uncensored-Q8_0 fine-tune) | 1264.7 → 1383.9 / 183.0 → 188.2 / 443.5 → 462.9 (base → `gu+dn`) |
+| Qwen4 Uncensored-Q8_0 (fine-tune) | 2403.5 / 65.5 (llama.cpp 2×) | TBD |
+| GLM-5.3-Flash-Q2_K_S | 108.8 / 10.7 (llama.cpp 2×) | TBD |
+| GLM-5.3-Flash Maya-M-IQ2_S | 387.3 / 25.7 (project-maya 2×) | TBD |
+| HY4-Flash-IQ2_S | 463.6 / 35.5 (project-maya 2×) | TBD |
+| DeepSeek-V4.1-Flash UD-IQ1_S | 91.8 / 8.9 (llama.cpp 2×) | TBD |
+| DeepSeek-V4.1-Flash UD-IQ1_M | 90.1 / 8.5 (llama.cpp 2×) | TBD |
+
+Baseline Prefill/Decode are tok/s means across the 2K and 4K cells (32 generated tokens, llama.cpp `-ctk q8_0 -ctv q8_0`, 1 warm-up + 3 measured runs); HY4-IQ2_S and Maya-M-IQ2_S were measured with project-maya v1.1.85. Ours cells: UD-Q6_K and Q8_0 TP2 numbers are from the short3 panel (`panel-engine_rc5-v1`, 14 prompts × 3 rounds = 42 measured responses, `max_new=128`, greedy, INT8 KV, BF16 PLE, DFlash2). The Q8_0 row is the base `Qwen4-35B-A3B-Q8_0` pack, not the Uncensored-Q8_0 fine-tune; arrows show `Q4SM_TP2_Q8_STILE=0` (base) → `gu+dn` from PR #36: prefill 1264.7 → 1383.9 tok/s (+9.4%), decode 183.0 → 188.2 tok/s (+2.8%), E2E 443.5 → 462.9 tok/s (+4.4%), avg_accept 2.8638 unchanged. UD-Q6_K and the UD-IQ4_XS control (1780.5 / 220.0 / 552.5 prefill / decode / E2E) are from PR #34 Stage B.1.1 on the same short3 panel; `TBD` rows have no 2× engine measurement yet.
 
 ## Per-quant panel results (panel-engine_rc5-v1)
 
@@ -50,11 +69,11 @@ Protocol `panel-engine_rc5-v1`: 1× Quadro RTX 6000 24 GB (sm_75), 14 Spec-Bench
 | UD-Q6_K | 30.1 | 29.6 | 153.0 | 2.991 | 76.9 / 75.1 | 46.0 | 47.1 | 332.6 | 2.396 |
 | Q8_0 | — | — | — | — | — | 30.8 | 30.2 | 145.4 | 2.337 |
 
-Prefill/Decode values are ratio-of-sums tok/s on this panel; the JSON stores, per cell, the median of the 14 per-prompt medians (secondary metric). The prefill columns show qwen4-fast-sm75 nospec prefill and llama.cpp no-MTP prefill (DFlash2 and MTP prefill are in the JSON). Accept is the mean accepted tokens per verify step reported by each harness (DFlash2 for qwen4-fast-sm75, draft-MTP for llama.cpp). Experts in VRAM are the qwen4-fast-sm75 resident routed experts as a percentage of the total, given for nospec / DFlash2. `Q8_0` is the Uncensored-Q8_0 fine-tune; the qwen4-fast-sm75 packer fails on its layer-sharded GGUF, so no qwen4-fast-sm75 numbers are available. `Cyber-Q4_K_M` has no MTP layers, so llama.cpp MTP is unavailable.
+Prefill/Decode values are ratio-of-sums tok/s on this panel; the JSON stores, per cell, the median of the 14 per-prompt medians (secondary metric). The prefill columns show qwen4-fast-sm75 nospec prefill and llama.cpp no-MTP prefill (DFlash2 and MTP prefill are in the JSON). Accept is the mean accepted tokens per verify step reported by each harness (DFlash2 for qwen4-fast-sm75, draft-MTP for llama.cpp). Experts in VRAM are the qwen4-fast-sm75 resident routed experts as a percentage of the total, given for nospec / DFlash2. `Q8_0` is the Uncensored-Q8_0 fine-tune; layer-sharded GGUF packing support merged in PR #37, but no qwen4-fast-sm75 benchmark row for this fine-tune is available yet (the 2× Q8_0 TP2 results above use the base Q8_0 pack). `Cyber-Q4_K_M` has no MTP layers, so llama.cpp MTP is unavailable.
 
 ## Reference Hardware / Test Bench
 
-- 2× Quadro RTX 6000 (24 GB VRAM each, sm_75); current measured runs use a single Quadro RTX 6000, and multi-GPU is next.
+- 2× Quadro RTX 6000 (24 GB VRAM each, sm_75); saved runs include single-card sweeps and 2× NVLink TP2 panel runs.
 - **System RAM:** upgrading to 256 GB (additional DIMMs on hand, to be installed alongside the NVLink bridge).
 
 ## Current work
