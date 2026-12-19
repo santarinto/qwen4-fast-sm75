@@ -4,7 +4,7 @@ S0 adds ISA adapters in `csrc/kernels_iq_sm75.cuh`. The existing Ampere instruct
 
 **Inference on sm_75 is disabled at host initialization before streams, cuBLAS, weights or graph capture.** Native BF16 MMA, BF16-TC GEMV and WY have trap-only device bodies for this target. These are explicit unsupported paths, not numerical fallbacks. S1 must implement FP32 BF16 compute and safe loader/warmup/prefill/capture dispatch before removing the host guard. Do not treat successful compilation as a validated Turing backend.
 
-Reproduce the CPU-only checks with CUDA 12.8.1 and a supported host compiler:
+Reproduce the CPU-only checks with CUDA 13.5.1 and a supported host compiler:
 
 ```bash
 (
@@ -41,7 +41,7 @@ cuobjdump --list-elf qwen4_fast_iq
 )
 ```
 
-The [local compilation receipt](../benchmarks/sm75/s0_compile_receipt.txt) records successful cubins and host linking for sm_75/80/86/89: 686 kernel entries per architecture, all with STACK/LOCAL=0 (sm_75 includes explicit unsupported trap entries). Ampere PTX matches main after normalizing only the internal filename hash. The four probes also have STACK/LOCAL=0. The host needed an isolated GCC 14 toolchain with glibc 2.40 headers and explicit system GCC runtime library search paths because its system GCC 16/new glibc are incompatible with CUDA 12.8; no system files were modified. Numerical tile/lane tests, BF16 edge cases, Gate A/B, sampling, occupancy and memory checks remain for the orchestrator's stand (internal report §7, Q4SM-13). No performance or runtime correctness claim follows from S0. Fork validation in this PR covers sm_75/80/86/89. Historical upstream Blackwell resource logs are retained as references; this PR neither builds sm_120a nor claims that gate passed. Metal/Blackwell release exclusion is handled in the separate Q4SM-14 PR.
+The historical [local compilation receipt](../benchmarks/sm75/s0_compile_receipt.txt) records the earlier S0 build with CUDA 12.8.1 and an isolated GCC 14 / glibc 2.40 host toolchain: successful cubins and host linking for sm_75/80/86/89, 686 kernel entries per architecture, all with STACK/LOCAL=0 (sm_75 includes explicit unsupported trap entries), and all four probes at STACK/LOCAL=0. The fork now uses a single CUDA 13.5.1 toolchain: Linux CI runs the official `nvidia/cuda:13.5.1-devel-ubuntu22.04` image (`nvcc` 13.5.79), and the Windows release workflow installs the NVIDIA CUDA 13.5.1 network installer. The old dual 12.8.1 + 13.5 toolchain setup is retired. Numerical tile/lane tests, BF16 edge cases, Gate A/B, sampling, occupancy and memory checks remain separate stand validation (internal report §7, Q4SM-13). Fork validation covers sm_75/80/86/89. Historical upstream Blackwell resource logs are retained as references; this workflow neither builds sm_120a nor claims that gate passed. Metal/Blackwell release exclusion is handled separately.
 
 ## CI cadence and required checks (Q4SM-18)
 

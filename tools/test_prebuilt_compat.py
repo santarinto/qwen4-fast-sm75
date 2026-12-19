@@ -79,6 +79,25 @@ class PrebuiltCompatibilityTests(unittest.TestCase):
         targets = set(re.findall(r"code=sm_(\d+)", workflow))
         self.assertEqual(targets, {cc.replace(".", "") for cc in SUPPORTED})
 
+    def test_workflows_pin_single_cuda_13_5_toolchain(self):
+        compile75 = (ROOT / ".github/workflows/compile-iq-sm75.yml").read_text()
+        extended = (ROOT / ".github/workflows/compile-iq-extended.yml").read_text()
+        release = (ROOT / ".github/workflows/build-release.yml").read_text()
+        for name, text in (("compile-iq-sm75", compile75),
+                           ("compile-iq-extended", extended),
+                           ("build-release", release)):
+            with self.subTest(workflow=name):
+                self.assertNotIn("12.8", text)
+                self.assertNotIn("cu12", text)
+        self.assertEqual(compile75.count("nvidia/cuda:13.5.1-devel-ubuntu22.04"), 2)
+        self.assertEqual(extended.count("nvidia/cuda:13.5.1-devel-ubuntu22.04"), 1)
+        self.assertEqual(release.count("nvidia/cuda:13.5.1-devel-ubuntu22.04"), 1)
+        self.assertIn("cuda_13.5.1_windows_x86_64_network.exe", release)
+        self.assertIn('"nvcc_13.5"', release)
+        self.assertIn('"cudart_13.5"', release)
+        self.assertIn("cudart64_13.dll", release)
+        self.assertNotIn("Jimver/cuda-toolkit", release)
+
     def run_installer_prefix(self, powershell=False):
         # Execute only detection/selection, ending before the first install or download.
         with tempfile.TemporaryDirectory() as td:

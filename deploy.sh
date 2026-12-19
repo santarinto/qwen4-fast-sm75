@@ -492,7 +492,7 @@ if (( NEED_BIN == 1 )); then
   fi
   if (( GOT_BIN == 0 )); then
     if ! command -v nvcc >/dev/null 2>&1; then
-      echo "ERROR: Prebuilt binary unavailable for $(uname -m) and nvcc not found. Install CUDA Toolkit 12.8+." >&2
+      echo "ERROR: Prebuilt binary unavailable for $(uname -m) and nvcc not found. Install CUDA Toolkit 13.5+." >&2
       exit 1
     fi
     echo "  Compiling qwen4_fast_iq for sm_${SM_NUM}..."
@@ -505,10 +505,10 @@ if (( NEED_BIN == 1 )); then
   fi
 fi
 
-# Ensure libcublas.so.12 / libcudart.so.12 are resolvable even without system CUDA Toolkit
+# Ensure libcublas.so.13 / libcudart.so.13 are resolvable even without system CUDA Toolkit
 if [[ -x "./${TARGET_BIN}" ]] && command -v ldd >/dev/null 2>&1 && ldd "./${TARGET_BIN}" 2>/dev/null | grep -q "libcublas.*not found"; then
-  echo "  Installing lightweight CUDA runtime wheels (nvidia-cublas-cu12) into Python runtime..."
-  "${PY_BIN}" -m pip install -q --prefer-binary nvidia-cublas-cu12 nvidia-cuda-runtime-cu12 2>/dev/null || true
+  echo "  Installing lightweight CUDA runtime wheels (nvidia-cublas) into Python runtime..."
+  "${PY_BIN}" -m pip install -q --prefer-binary nvidia-cublas nvidia-cuda-runtime 2>/dev/null || true
 fi
 
 # ----------------------------------------------------------------------------

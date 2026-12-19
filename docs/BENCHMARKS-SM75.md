@@ -9,7 +9,7 @@ Identical protocol for the hot-resident sweep (Q4SM-33) and the heavy-quant offl
 - Greedy (`temp=0`), INT8 KV at `max_seq 65536`, 32 generated tokens, `--stop-ids -1`, `--embed-uva`, matmul mode `s8tc`, prefill chunk 64.
 - Synthetic prompts of 2048 and 4096 tokens (`id[i] = 198 + 31*i % 8192`); one warm-up plus three measured requests per cell; reported rates are means of the three post-warm-up rows. Prefill columns show nospec-run aggregates (DFlash2-run prefill rows are in the records).
 - Modes: `nospec` and linear DFlash2 (`--no-tree`) with the same drafter pack (`dflash2_q4.q4iq`, RadixArk/Qwen4-35B-A3B-Dflash2, sha256 `315ed661c82d1be9ca05885bb631689ac075f2e732137939a26d355168d4d208`).
-- Engine built for sm_75 with CUDA 12.8.1, driver 620.73.04; STACK/LOCAL=0 across 693 entries, zero ptxas spills. Power limit 250 W, clocks unlocked (sampled 1275–1620 MHz under load).
+- Engine built for sm_75 with CUDA 12.8.1, driver 620.73.04; STACK/LOCAL=0 across 693 entries, zero ptxas spills. Power limit 250 W, clocks unlocked (sampled 1275–1620 MHz under load). These are historical Q4SM-33/35 sweep records; the fork's current single toolchain is CUDA 13.5.1.
 - Q4SM-33 engine commit: `d9cc1ed856c099d61021d447bec24556a8b440e2`. Q4SM-35 engine commit: `61e86ec82ccd046cbb833f1eba08a3c255575895`.
 - DFlash2 acceptance (`avg_accept`) on these synthetic prompts is context-dependent; compare it within a cell, not across contexts.
 
