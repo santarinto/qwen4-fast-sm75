@@ -16,6 +16,7 @@ import argparse
 import json
 import mmap
 import os
+import re
 import struct
 import time
 import numpy as np
@@ -391,15 +392,56 @@ class GGUFReaderFast:
             self.f.close()
 
 
+_GGUF_SHARD_NAME_RE = re.compile(
+    r"^(?P<prefix>.*)-(?P<no>\d+)-of-(?P<count>\d+)\.gguf$")
+
+
+def expand_gguf_shard_paths(paths):
+    """Expand a single llama.cpp/gguf-split shard name to its full shard set.
+
+    A path whose basename ends with -NNNNN-of-MMMMM.gguf is expanded to all
+    M siblings in numeric order (so --gguf <first-shard> works as before);
+    explicit shard lists and non-split names are returned unchanged.
+    """
+    if isinstance(paths, (str, os.PathLike)):
+        paths = [paths]
+    paths = [str(p) for p in paths]
+    if len(paths) != 1:
+        return paths
+    path = paths[0]
+    match = _GGUF_SHARD_NAME_RE.match(os.path.basename(path))
+    if match is None:
+        return paths
+    count = int(match.group("count"))
+    no = int(match.group("no"))
+    if count <= 1 or no < 1 or no > count:
+        return paths
+    prefix = match.group("prefix")
+    count_text = match.group("count")
+    no_width = len(match.group("no"))
+    directory = os.path.dirname(path)
+    expanded = []
+    missing = []
+    for i in range(1, count + 1):
+        name = f"{prefix}-{i:0{no_width}d}-of-{count_text}.gguf"
+        shard = os.path.join(directory, name) if directory else name
+        if not os.path.isfile(shard):
+            missing.append(shard)
+        expanded.append(shard)
+    if missing:
+        raise ValueError(
+            f"incomplete GGUF split set: filename expects {count} shards, "
+            f"missing {missing[0]}")
+    return expanded
+
+
 class GGUFMultiReader:
     """Global tensor table over one or more GGUF shards:
     tensor -> (shard, local data_start, local tensor offset, nbytes, dims, type).
     Also keeps legacy GGUFReaderFast-compatible .tensors/.kv/.get_view().
     """
     def __init__(self, paths):
-        if isinstance(paths, (str, os.PathLike)):
-            paths = [paths]
-        paths = [str(p) for p in paths]
+        paths = expand_gguf_shard_paths(paths)
         if not paths:
             raise ValueError("empty GGUF shard set")
         real = [os.path.realpath(p) for p in paths]
@@ -1090,7 +1132,8 @@ def validate_target_gguf_set(gguf_paths):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--gguf",       action="append",
-                    help="Path to Qwen4-35B-A3B GGUF; repeat --gguf for split shard sets")
+                    help="Path to Qwen4-35B-A3B GGUF; a -00001-of-0000N.gguf "
+                         "name auto-expands to all shards, or repeat --gguf")
     ap.add_argument("--validate-only", action="store_true",
                     help="Read-only structural validation and per-layer memory budget (no pack)")
     ap.add_argument("--out",        default="/root/models/qwen4_iq.q4iq")
