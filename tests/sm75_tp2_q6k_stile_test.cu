@@ -25,9 +25,11 @@
 //           Q8_1 block has finite ds halves and d > 0, except an all-zero
 //           token whose blocks must be 36 zero bytes. Also runs the coupled
 //           GU -> merge -> DN chain (two different GU halves, both rank
-//           orders, raw grouped DN = "gu" and stile DN = "gu+dn"), and in the
-//           B=1 fixture (eight different expert IDs) the mixed Q5_K raw T1 GU
-//           -> sorted merge -> Q6_K DN handoff.
+//           orders, raw grouped DN and stile DN on the real merged buffer),
+//           and in the B=1 fixture (eight different, permuted expert IDs,
+//           sorted_slot = [1,3,5,7,2,6,0,4]) the mixed Q5_K raw T1 GU ->
+//           merge -> Q6_K DN handoff, including the engine's B=1 "gu" path
+//           (canonical T1 merge -> raw T1 DN).
 //   edge    directed extreme codes/scales, different templates for G/U/D.
 //   fusion  one nonzero Q6_K sub8 term per matrix whose FP32 result differs
 //           between low- and high-half FMA fusion; G/U/DN results are
@@ -35,8 +37,12 @@
 //   vec-*   grouped-GU vectors with known Q8_1 output bytes (RNE quantizer,
 //           inner FMA placement, outer FMA with nonzero acc), checked on the
 //           raw and stile production outputs in production and debug builds.
-// Every fixture runs GU and DN twice with output sentinels 0xa5 and 0x5a and
-// checks the exact write mask. Engine-size cases run raw grouped DN at
+// Two-sentinel write masks (outputs run with 0xa5 and 0x5a; written units
+// must be fully overwritten, all others keep their sentinel) cover the main
+// GU and DN runs of every fixture, the rank-1 GU half, both Q5_K GU halves,
+// the merged buffers and DN outputs of every chain run, and the engine-size
+// DN outputs. The ds sanity check is always paired with a mask check,
+// because an untouched 0xa5a5 sentinel is a finite negative half. Engine-size cases run raw grouped DN at
 // B=C=64 with an exact production-size d_moe_inter_q8 and the last expert's
 // cnt = 3, 5, 6, 7 (over-reading tails) and 8 (control).
 //
@@ -616,8 +622,10 @@ struct ExpertSet {
     }
 };
 
-// Fill (and repack) `experts` blobs; matrices with use_gu/use_dn false keep
-// the copied raw bytes. Returns false if the repack or round trip fails.
+// Fill and repack `experts` blobs (G, U and D, all Q6_K) and check the
+// byte-exact stile round trip. The raw set feeds the raw kernels and the
+// raw-layout oracles; the stile set feeds the stile kernels and the
+// stile-layout oracles. Returns false if the repack or round trip fails.
 bool build_blobs(AlignedBuffer& raw, AlignedBuffer& stile, int experts, int count, int data,
                  uint32_t seed_base, const char* kind) {
     AlignedBuffer decoded((size_t)experts * BLOB_BYTES);
@@ -660,7 +668,9 @@ bool run_count(int count, int data, bool t1_fixture = false, bool instrument = f
     // Multi-expert fixtures split count over three experts (count=7 -> 3/2/2),
     // so the per-expert chunk tails m=1..8 are exercised by the single-expert
     // fixtures, where m = count % 8 (or 8) is the real per-expert tail. The
-    // B=1 fixture routes its eight slots to eight different experts.
+    // B=1 fixture routes its eight slots to eight different experts in a
+    // permuted order, so sorted position != slot (sorted_slot =
+    // [1,3,5,7,2,6,0,4]) and a canonical/sorted mix-up changes addresses.
     const int experts = t1_fixture ? 8 : (single_expert ? 1 : std::min(3, count));
     const size_t blob_bytes = (size_t)experts * BLOB_BYTES;
     std::printf("CASE experts=%d sorted=grouped-by-expert\n", experts);
@@ -676,7 +686,8 @@ bool run_count(int count, int data, bool t1_fixture = false, bool instrument = f
     // permuted into expert-major order, as k_moe_group_tokens produces.
     std::vector<int> exp_h(count), order;
     order.reserve(count);
-    for (int p = 0; p < count; ++p) exp_h[p] = p % experts;
+    constexpr int t1_ids[8] = {6, 0, 4, 1, 7, 2, 5, 3};
+    for (int p = 0; p < count; ++p) exp_h[p] = t1_fixture ? t1_ids[p] : p % experts;
     for (int e = 0; e < experts; ++e)
         for (int p = 0; p < count; ++p) if (exp_h[p] == e) order.push_back(p);
     std::vector<int> active_h(256, 0), nact_h(1, experts), offsets_h(257, 0);
@@ -695,6 +706,10 @@ bool run_count(int count, int data, bool t1_fixture = false, bool instrument = f
         topkw_h[t1_fixture ? (size_t)p : (size_t)p * 8] =
             0.01f * (float)(1 + p % 5);
         if (t1_fixture) topk_h[p] = exp_h[p];
+    }
+    if (t1_fixture) {
+        const int want_slot[8] = {1, 3, 5, 7, 2, 6, 0, 4};
+        for (int pos = 0; pos < count; ++pos) if (slot_h[pos] != want_slot[pos]) std::abort();
     }
     DeviceArray<int> active(256), nact(1), offsets(257), sorted_exp(count),
         sorted_tok(count), sorted_slot(count), topk_ids(8);
@@ -738,7 +753,8 @@ bool run_count(int count, int data, bool t1_fixture = false, bool instrument = f
         dnx_t1.from_host(t1_h);
     }
 
-    const size_t canon_n = (size_t)count * 64;
+    // Canonical GU output [B][8 slots][8 blocks]; B = 1 for the T1 fixture.
+    const size_t canon_n = (t1_fixture ? (size_t)1 : (size_t)count) * 64;
     DeviceArray<block_q8_1> raw_canon(canon_n), stile_canon(canon_n);
     DeviceArray<block_q8_1> raw_oracle_canon(canon_n), stile_oracle_canon(canon_n);
     // Debug outputs use canonical (tok,slot) addressing, just like canon_out.
@@ -818,6 +834,72 @@ bool run_count(int count, int data, bool t1_fixture = false, bool instrument = f
         for (int blk = 0; blk < 8; ++blk) gu_written[assign * 8 + blk] = 1;
     }
 
+    // Q8_1 scale sanity on the canonical blocks this fixture writes. An
+    // untouched 0xa5a5 sentinel is a finite negative half, so this check is
+    // always paired with the two-sentinel write mask. Finite set: both ds
+    // halves finite and d > 0 (ds.y = d*sum(q) may legitimately be 0); the
+    // all-zero token must produce 36 zero bytes per block. Other sets only
+    // report the counts (random saturates to Inf by design).
+    auto check_ds = [&](const char* stage, const std::vector<block_q8_1>& canon_h, bool require) {
+        if (canon_h.size() != canon_n) { ok = false; return; }
+        long long nonfinite = 0, nonpos_d = 0, bad_zero_tok = 0, written = 0;
+        for (int pos = 0; pos < count; ++pos) {
+            const size_t assign = (size_t)tok_h[pos] * 8 + slot_h[pos];
+            for (int blk = 0; blk < 8; ++blk) {
+                const block_q8_1& b = canon_h[assign * 8 + blk];
+                uint16_t ds[2];
+                std::memcpy(ds, &b.ds, sizeof(ds));
+                ++written;
+                nonfinite += !half_bits_finite(ds[0]) || !half_bits_finite(ds[1]);
+                if (tok_h[pos] == zero_tok) {
+                    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&b);
+                    bool all_zero = true;
+                    for (size_t i = 0; i < sizeof(block_q8_1); ++i) all_zero &= bytes[i] == 0;
+                    bad_zero_tok += !all_zero;
+                } else {
+                    nonpos_d += !half_bits_positive(ds[0]);
+                }
+            }
+        }
+        std::printf("STAGE %s.ds blocks=%lld nonfinite=%lld d-not-positive=%lld zero-token-bad=%lld\n",
+                    stage, written, nonfinite, nonpos_d, bad_zero_tok);
+        if (require && data == DATA_FINITE) ok &= nonfinite == 0 && nonpos_d == 0 && bad_zero_tok == 0;
+    };
+    // Two GU halves must differ on at least one written block (unwritten
+    // canonical entries hold run-specific sentinels and are ignored).
+    auto written_blocks_differ = [&](const std::vector<block_q8_1>& a, const std::vector<block_q8_1>& b) {
+        if (a.size() != canon_n || b.size() != canon_n) std::abort();
+        for (size_t i = 0; i < canon_n; ++i)
+            if (gu_written[i] && std::memcmp(&a[i], &b[i], sizeof(block_q8_1)) != 0) return true;
+        return false;
+    };
+    // Production GU on any weight set, run with sentinels 0xa5 and 0x5a:
+    // raw-vs-stile bitwise, write mask for both outputs, and ds sanity.
+    // Returns the stile output of the second run.
+    auto gu_half_two_sentinels = [&](const char* stage, const uint8_t* const* rexps,
+                                     const uint8_t* const* sexps, bool t1_mode) {
+        DeviceArray<block_q8_1> r(canon_n), st(canon_n);
+        std::vector<block_q8_1> ra, sa;
+        for (uint8_t sent : {(uint8_t)0xa5, (uint8_t)0x5a}) {
+            r.set_bytes(sent); st.set_bytes(sent);
+            launch_gu_production(rexps, sexps, t1_mode, false, r.ptr, st.ptr);
+            Q6_CHECK(cudaGetLastError());
+            Q6_CHECK(cudaDeviceSynchronize());
+            const long long n = byte_mismatches(r.to_host(), st.to_host());
+            std::printf("STAGE %s.q8_1.raw-production-vs-stile-production sentinel=0x%02x mismatches=%lld\n",
+                        stage, sent, n);
+            ok &= n == 0;
+            if (sent == 0xa5) { ra = r.to_host(); sa = st.to_host(); }
+        }
+        const std::vector<block_q8_1> rb = r.to_host(), sb = st.to_host();
+        const long long mr = mask_mismatches(ra, rb, gu_written, 0xa5, 0x5a);
+        const long long ms = mask_mismatches(sa, sb, gu_written, 0xa5, 0x5a);
+        std::printf("STAGE %s.q8_1.write-mask raw=%lld stile=%lld (blocks)\n", stage, mr, ms);
+        ok &= mr == 0 && ms == 0;
+        check_ds(stage, sb, true);
+        return sb;
+    };
+
     auto run_gu = [&](bool t1_mode, uint8_t sentinel) {
         std::printf("CASE GU count=%d weights=%s mode=%s sentinel=0x%02x\n", count, kind,
                     t1_mode ? "raw-t1" : "raw-pf", sentinel);
@@ -872,33 +954,7 @@ bool run_count(int count, int data, bool t1_fixture = false, bool instrument = f
         check_blocks("GU.q8_1.stile-production-vs-stile-oracle", stile_canon, stile_oracle_canon);
         check_blocks("GU.q8_1.raw-production-vs-stile-production", raw_canon, stile_canon);
 
-        // Q8_1 scale sanity on the blocks this fixture writes. Identical Inf
-        // scales compare equal bitwise, so the finite set must keep both ds
-        // halves finite and d > 0 (ds.y = d*sum(q) may legitimately be 0).
-        // The all-zero token must produce 36 zero bytes per block.
-        const std::vector<block_q8_1> canon_h = raw_canon.to_host();
-        long long nonfinite = 0, nonpos_d = 0, bad_zero_tok = 0, written = 0;
-        for (int pos = 0; pos < count; ++pos) {
-            const size_t assign = (size_t)tok_h[pos] * 8 + slot_h[pos];
-            for (int blk = 0; blk < 8; ++blk) {
-                const block_q8_1& b = canon_h[assign * 8 + blk];
-                uint16_t ds[2];
-                std::memcpy(ds, &b.ds, sizeof(ds));
-                ++written;
-                nonfinite += !half_bits_finite(ds[0]) || !half_bits_finite(ds[1]);
-                if (tok_h[pos] == zero_tok) {
-                    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&b);
-                    bool all_zero = true;
-                    for (size_t i = 0; i < sizeof(block_q8_1); ++i) all_zero &= bytes[i] == 0;
-                    bad_zero_tok += !all_zero;
-                } else {
-                    nonpos_d += !half_bits_positive(ds[0]);
-                }
-            }
-        }
-        std::printf("STAGE GU.q8_1.ds blocks=%lld nonfinite=%lld d-not-positive=%lld zero-token-bad=%lld\n",
-                    written, nonfinite, nonpos_d, bad_zero_tok);
-        if (data == DATA_FINITE) ok &= nonfinite == 0 && nonpos_d == 0 && bad_zero_tok == 0;
+        check_ds("GU.q8_1", raw_canon.to_host(), true);
 
         if (data == DATA_FUSION) {
             const FusionExpect fe = fusion_expect();
@@ -1098,16 +1154,37 @@ bool run_count(int count, int data, bool t1_fixture = false, bool instrument = f
 
     // ------------------------------------------------------------------
     // Coupled GU -> merge -> DN check (finite set). Two different valid GU
-    // halves (rank 0: this fixture's weights; rank 1: a second weight set)
-    // go through the real merge for both rank orders; the real merged buffer
-    // (allocated with the engine formula, pad zeroed) feeds raw grouped DN
-    // (= Q4SM_TP2_Q6_STILE=gu, raw D) and stile DN (= gu+dn). The reference
-    // is assembled on the host from the canonical halves and fed to the
-    // independent DN oracles; everything is compared bitwise up to part8.
+    // halves (rank 0: this fixture's weights; rank 1: a second Q6_K weight
+    // set, or two Q5_K sets for the mixed-pack case) go through the real
+    // merge for both rank orders. The merged buffer is allocated with the
+    // engine formula; its tail pad is filled with the run's sentinel (the
+    // engine zeroes it), so pad bytes provably cannot reach any result. The
+    // merged buffer feeds raw grouped DN and stile DN (the stile path of
+    // Q4SM_TP2_Q6_STILE=gu+dn). The reference is assembled on the host from
+    // the canonical halves and fed to the independent DN oracles; merged
+    // bytes and part8 are compared bitwise. Each rank order runs with
+    // sentinels 0xa5 and 0x5a and checks the merged and part8 write masks.
+    //
+    // D comes from this fixture's separate raw/stile Q6_K sets. For grouped
+    // fixtures raw grouped DN is the engine's "gu" DN. For B=1 the engine's
+    // "gu" path is raw T1 GU -> canonical (T1) merge -> raw T1 DN, which is
+    // run here as well and compared with the sorted results; raw grouped DN
+    // on the sorted buffer is an extra control there.
     // ------------------------------------------------------------------
     if (data == DATA_FINITE) {
         auto run_chain = [&](const char* tag, const std::vector<block_q8_1>& half_a,
                              const std::vector<block_q8_1>& half_b) {
+            // The halves must differ on a written block; negative control: a
+            // copy of half_a whose unwritten entries carry another sentinel
+            // must not count as different.
+            std::vector<block_q8_1> same_a = half_a;
+            for (size_t i = 0; i < canon_n; ++i)
+                if (!gu_written[i]) std::memset(static_cast<void*>(&same_a[i]), 0x3c, sizeof(block_q8_1));
+            const bool distinct = written_blocks_differ(half_a, half_b);
+            const bool control = written_blocks_differ(half_a, same_a);
+            std::printf("STAGE CHAIN.%s.halves written-distinct=%d negative-control=%d\n", tag, distinct, control);
+            ok &= distinct && !control;
+
             std::vector<block_q8_1> ref_h(dn_alloc_pos * 16);
             std::memset(static_cast<void*>(ref_h.data()), 0, ref_h.size() * sizeof(block_q8_1));
             for (int pos = 0; pos < count; ++pos) {
@@ -1118,56 +1195,108 @@ bool run_count(int count, int data, bool t1_fixture = false, bool instrument = f
             DeviceArray<block_q8_1> ref(ref_h.size());
             ref.from_host(ref_h);
             const std::vector<block_q8_1> ref_logical(ref_h.begin(), ref_h.begin() + (size_t)count * 16);
+            // B=1: canonical (slot-indexed) layout of the same halves. It must
+            // differ from the sorted layout, otherwise a T1/sorted merge
+            // mix-up would be invisible.
+            std::vector<block_q8_1> ref_canon;
+            if (t1_fixture) {
+                ref_canon.resize((size_t)count * 16);
+                for (int p = 0; p < count; ++p)
+                    for (int blk = 0; blk < 16; ++blk)
+                        ref_canon[(size_t)p * 16 + blk] = (blk < 8 ? half_a : half_b)[(size_t)p * 8 + (blk & 7)];
+                const long long nd = byte_mismatches(ref_canon, ref_logical);
+                std::printf("STAGE CHAIN.%s.canonical-vs-sorted-layout differing-bytes=%lld\n", tag, nd);
+                ok &= nd > 0;
+            }
+            std::vector<char> merged_written(dn_alloc_pos * 16, 0);
+            std::fill(merged_written.begin(), merged_written.begin() + (size_t)count * 16, 1);
+
             DeviceArray<block_q8_1> local(canon_n);
             DeviceArray<uint8_t> inbox(2 * TP2_INBOX_SLOT_BYTES);
-            DeviceArray<block_q8_1> merged(dn_alloc_pos * 16);
-            DeviceArray<float> p_raw(part_n), p_st(part_n), p_ref_raw(part_n), p_ref_st(part_n);
+            DeviceArray<block_q8_1> merged(dn_alloc_pos * 16), merged_t1(dn_alloc_pos * 16);
+            DeviceArray<float> p_raw(part_n), p_st(part_n), p_ref_raw(part_n), p_ref_st(part_n), p_t1(part_n);
             for (int rank = 0; rank < 2; ++rank) {
                 local.from_host(rank == 0 ? half_a : half_b);
                 inbox.from_host(make_inbox(rank == 0 ? half_b : half_a));
-                merged.set_bytes(0);
-                k_tp2_gu_merge_scatter<<<count, 128>>>
-                    (local.ptr, inbox.ptr, cur_seq.ptr, sorted_tok.ptr, sorted_slot.ptr,
-                     merged.ptr, t1_fixture ? 1 : count, count, 0, rank);
-                for (DeviceArray<float>* a : {&p_raw, &p_st, &p_ref_raw, &p_ref_st}) a->set_bytes(0xa5);
-                launch_dn(merged.ptr, ref.ptr, p_raw.ptr, p_st.ptr, p_ref_raw.ptr, p_ref_st.ptr);
-                Q6_CHECK(cudaGetLastError());
-                Q6_CHECK(cudaDeviceSynchronize());
-                std::vector<block_q8_1> merged_h = merged.to_host();
-                merged_h.resize((size_t)count * 16);
-                const long long nm = byte_mismatches(merged_h, ref_logical);
-                const long long n1 = float_mismatches(p_raw.to_host(), p_ref_raw.to_host());
-                const long long n2 = float_mismatches(p_st.to_host(), p_ref_st.to_host());
-                const long long n3 = float_mismatches(p_ref_raw.to_host(), p_ref_st.to_host());
-                const long long n4 = float_mismatches(p_raw.to_host(), p_st.to_host());
-                std::printf("STAGE CHAIN.%s.rank%d merged-vs-host=%lld raw-grouped-DN(gu)-vs-oracle=%lld "
-                            "stile-DN(gu+dn)-vs-oracle=%lld oracles=%lld raw-vs-stile=%lld\n",
-                            tag, rank, nm, n1, n2, n3, n4);
-                ok &= nm == 0 && n1 == 0 && n2 == 0 && n3 == 0 && n4 == 0;
+                std::vector<block_q8_1> merged_a, merged_t1_a;
+                std::vector<float> raw_a, st_a, t1_a;
+                for (uint8_t sent : {(uint8_t)0xa5, (uint8_t)0x5a}) {
+                    merged.set_bytes(sent); merged_t1.set_bytes(sent);
+                    k_tp2_gu_merge_scatter<<<count, 128>>>
+                        (local.ptr, inbox.ptr, cur_seq.ptr, sorted_tok.ptr, sorted_slot.ptr,
+                         merged.ptr, t1_fixture ? 1 : count, count, 0, rank);
+                    for (DeviceArray<float>* a : {&p_raw, &p_st, &p_ref_raw, &p_ref_st, &p_t1}) a->set_bytes(sent);
+                    launch_dn(merged.ptr, ref.ptr, p_raw.ptr, p_st.ptr, p_ref_raw.ptr, p_ref_st.ptr);
+                    if (t1_fixture) {
+                        k_tp2_gu_merge_scatter<<<count, 128>>>
+                            (local.ptr, inbox.ptr, cur_seq.ptr, sorted_tok.ptr, sorted_slot.ptr,
+                             merged_t1.ptr, 1, count, 1, rank);
+                        k_moe_down_t1<GGML_TYPE_Q6_K><<<dim3(8, 128), 128>>>
+                            (raw_exps_ptr, topk_ids.ptr, topkw.ptr, merged_t1.ptr, p_t1.ptr, DN_RB, DN_OFF);
+                    }
+                    Q6_CHECK(cudaGetLastError());
+                    Q6_CHECK(cudaDeviceSynchronize());
+                    std::vector<block_q8_1> merged_h = merged.to_host();
+                    const std::vector<block_q8_1> merged_full = merged_h;
+                    merged_h.resize((size_t)count * 16);
+                    const long long nm = byte_mismatches(merged_h, ref_logical);
+                    const long long n1 = float_mismatches(p_raw.to_host(), p_ref_raw.to_host());
+                    const long long n2 = float_mismatches(p_st.to_host(), p_ref_st.to_host());
+                    const long long n3 = float_mismatches(p_ref_raw.to_host(), p_ref_st.to_host());
+                    const long long n4 = float_mismatches(p_raw.to_host(), p_st.to_host());
+                    std::printf("STAGE CHAIN.%s.rank%d.sentinel=0x%02x merged-vs-host=%lld "
+                                "raw-grouped-DN-vs-oracle=%lld stile-DN(gu+dn)-vs-oracle=%lld "
+                                "oracles=%lld raw-vs-stile=%lld\n",
+                                tag, rank, sent, nm, n1, n2, n3, n4);
+                    ok &= nm == 0 && n1 == 0 && n2 == 0 && n3 == 0 && n4 == 0;
+                    if (t1_fixture) {
+                        std::vector<block_q8_1> mt1 = merged_t1.to_host();
+                        if (sent == 0xa5) merged_t1_a = mt1;
+                        else {
+                            const long long mk = mask_mismatches(merged_t1_a, mt1, merged_written, 0xa5, 0x5a);
+                            std::printf("STAGE CHAIN.%s.rank%d.t1-merged.write-mask=%lld (blocks)\n", tag, rank, mk);
+                            ok &= mk == 0;
+                        }
+                        mt1.resize((size_t)count * 16);
+                        const long long nc = byte_mismatches(mt1, ref_canon);
+                        const long long n5 = float_mismatches(p_t1.to_host(), p_ref_raw.to_host());
+                        const long long n6 = float_mismatches(p_t1.to_host(), p_st.to_host());
+                        std::printf("STAGE CHAIN.%s.rank%d.sentinel=0x%02x t1-merged-vs-host-canonical=%lld "
+                                    "raw-T1-DN(gu)-vs-sorted-oracle=%lld raw-T1-DN-vs-stile-DN=%lld\n",
+                                    tag, rank, sent, nc, n5, n6);
+                        ok &= nc == 0 && n5 == 0 && n6 == 0;
+                    }
+                    if (sent == 0xa5) {
+                        merged_a = merged_full;
+                        raw_a = p_raw.to_host(); st_a = p_st.to_host();
+                        if (t1_fixture) t1_a = p_t1.to_host();
+                    } else {
+                        const long long mm = mask_mismatches(merged_a, merged_full, merged_written, 0xa5, 0x5a);
+                        const long long mr = mask_mismatches(raw_a, p_raw.to_host(), dn_written, 0xa5, 0x5a);
+                        const long long ms = mask_mismatches(st_a, p_st.to_host(), dn_written, 0xa5, 0x5a);
+                        const long long mt = t1_fixture ? mask_mismatches(t1_a, p_t1.to_host(), dn_written, 0xa5, 0x5a) : 0;
+                        std::printf("STAGE CHAIN.%s.rank%d.write-mask merged=%lld raw-DN=%lld stile-DN=%lld raw-T1-DN=%lld\n",
+                                    tag, rank, mm, mr, ms, mt);
+                        ok &= mm == 0 && mr == 0 && ms == 0 && mt == 0;
+                    }
+                }
             }
         };
 
-        // Rank-1 half: same tokens, second Q6_K weight set, stile GU (the
-        // production output already matched raw for the rank-0 half; check
-        // the second half raw-vs-stile too).
+        // Rank-1 half: same tokens, second Q6_K weight set; raw and stile
+        // production GU with two sentinels (bitwise, write mask, ds sanity).
         AlignedBuffer raw2(blob_bytes), stile2(blob_bytes);
         if (!build_blobs(raw2, stile2, experts, count, data, 7000, kind)) return false;
         ExpertSet set2(raw2, stile2, experts, ident);
-        DeviceArray<block_q8_1> canon_b_raw(canon_n), canon_b_st(canon_n);
-        canon_b_raw.set_bytes(0xa5); canon_b_st.set_bytes(0xa5);
-        launch_gu_production(set2.raw_exps.ptr, set2.stile_exps.ptr, t1_fixture, false,
-                             canon_b_raw.ptr, canon_b_st.ptr);
-        Q6_CHECK(cudaGetLastError());
-        Q6_CHECK(cudaDeviceSynchronize());
-        check_blocks("CHAIN.half1.q8_1.raw-production-vs-stile-production", canon_b_raw, canon_b_st);
-        const std::vector<block_q8_1> half_a = stile_canon.to_host(), half_b = canon_b_st.to_host();
-        ok &= byte_mismatches(half_a, half_b) != 0;  // the halves must differ
+        const std::vector<block_q8_1> half_a = stile_canon.to_host();
+        const std::vector<block_q8_1> half_b =
+            gu_half_two_sentinels("CHAIN.half1", set2.raw_exps.ptr, set2.stile_exps.ptr, t1_fixture);
         run_chain(t1_fixture ? "q6-t1" : "q6-grouped", half_a, half_b);
 
         if (t1_fixture) {
             // Mixed pack layer: Q5_K GU (raw T1, no Q5_K stile) on both ranks
-            // -> sorted merge -> Q6_K DN (raw grouped or stile). Eight
-            // different expert IDs on the eight B=1 slots.
+            // -> merge -> Q6_K DN. Eight different, permuted expert IDs on the
+            // eight B=1 slots.
             constexpr size_t Q5_RB = (GU_K / 256) * sizeof(block_q5_K);
             constexpr size_t Q5_UP = (size_t)GU_N * Q5_RB;
             constexpr size_t Q5_BLOB = 2 * Q5_UP;
@@ -1185,24 +1314,24 @@ bool run_count(int count, int data, bool t1_fixture = false, bool instrument = f
                 DeviceArray<const uint8_t*> q5_exps(experts);
                 q5_exps.from_host(q5_ptrs);
                 DeviceArray<block_q8_1> q5_canon(canon_n);
-                q5_canon.set_bytes(0xa5);
-                k_tp2_moe_gu_silu_q8_t1<GGML_TYPE_Q5_K, false><<<dim3(8, 8), 256>>>
-                    (q5_exps.ptr, topk_ids.ptr, gux.ptr, q5_canon.ptr, Q5_RB, Q5_UP,
-                     nullptr, nullptr, nullptr);
-                Q6_CHECK(cudaGetLastError());
-                Q6_CHECK(cudaDeviceSynchronize());
+                std::vector<block_q8_1> first;
+                for (uint8_t sent : {(uint8_t)0xa5, (uint8_t)0x5a}) {
+                    q5_canon.set_bytes(sent);
+                    k_tp2_moe_gu_silu_q8_t1<GGML_TYPE_Q5_K, false><<<dim3(8, 8), 256>>>
+                        (q5_exps.ptr, topk_ids.ptr, gux.ptr, q5_canon.ptr, Q5_RB, Q5_UP,
+                         nullptr, nullptr, nullptr);
+                    Q6_CHECK(cudaGetLastError());
+                    Q6_CHECK(cudaDeviceSynchronize());
+                    if (sent == 0xa5) first = q5_canon.to_host();
+                }
                 q5_half[r] = q5_canon.to_host();
-                long long nonfinite = 0;
-                for (int p = 0; p < 8; ++p)
-                    for (int blk = 0; blk < 8; ++blk) {
-                        uint16_t ds[2];
-                        std::memcpy(ds, &q5_half[r][(size_t)p * 8 + blk].ds, sizeof(ds));
-                        nonfinite += !half_bits_finite(ds[0]) || !half_bits_finite(ds[1]);
-                    }
-                std::printf("STAGE CHAIN.q5k-t1.rank%d.gu.ds nonfinite=%lld\n", r, nonfinite);
-                ok &= nonfinite == 0;
+                char stage[64];
+                std::snprintf(stage, sizeof(stage), "CHAIN.q5k-t1.rank%d.gu", r);
+                const long long mk = mask_mismatches(first, q5_half[r], gu_written, 0xa5, 0x5a);
+                std::printf("STAGE %s.q8_1.write-mask=%lld (blocks)\n", stage, mk);
+                ok &= mk == 0;
+                check_ds(stage, q5_half[r], true);
             }
-            ok &= byte_mismatches(q5_half[0], q5_half[1]) != 0;
             run_chain("q5k-t1-gu+q6k-dn", q5_half[0], q5_half[1]);
         }
     }
@@ -1270,26 +1399,38 @@ bool run_engine_size_case(int m) {
     DeviceArray<float> topkw((size_t)B * 8); topkw.from_host(topkw_h);
     const size_t part_n = (size_t)B * 8 * HIDDEN_SIZE;
     DeviceArray<float> p_raw(part_n), p_st(part_n), p_or(part_n), p_os(part_n);
-    for (DeviceArray<float>* a : {&p_raw, &p_st, &p_or, &p_os}) a->set_bytes(0xa5);
-    k_moe_down_grouped<GGML_TYPE_Q6_K><<<dim3(9, 128), 128>>>
-        (set.raw_exps.ptr, active.ptr, nact.ptr, offsets.ptr, sorted_tok.ptr, sorted_slot.ptr,
-         topkw.ptr, x.ptr, p_raw.ptr, DN_RB, DN_OFF);
-    k_tp2_moe_down_s8tc_stile<GGML_TYPE_Q6_K><<<36, 128>>>
-        (set.stile_exps.ptr, active.ptr, nact.ptr, offsets.ptr, sorted_tok.ptr, sorted_slot.ptr,
-         topkw.ptr, x.ptr, p_st.ptr, DN_OFF);
-    k_dn_oracle<false><<<dim3((unsigned)n_pos, 128), 128>>>
-        (set.raw_exps.ptr, sorted_exp.ptr, sorted_tok.ptr, sorted_slot.ptr, topkw.ptr, x.ptr, p_or.ptr, DN_OFF);
-    k_dn_oracle<true><<<dim3((unsigned)n_pos, 128), 128>>>
-        (set.stile_exps.ptr, sorted_exp.ptr, sorted_tok.ptr, sorted_slot.ptr, topkw.ptr, x.ptr, p_os.ptr, DN_OFF);
-    Q6_CHECK(cudaGetLastError());
-    Q6_CHECK(cudaDeviceSynchronize());
-    const long long n1 = float_mismatches(p_raw.to_host(), p_or.to_host());
-    const long long n2 = float_mismatches(p_st.to_host(), p_os.to_host());
-    const long long n3 = float_mismatches(p_or.to_host(), p_os.to_host());
-    const long long n4 = float_mismatches(p_raw.to_host(), p_st.to_host());
-    std::printf("STAGE ENGINE-SIZE.m%d raw-grouped-vs-oracle=%lld stile-vs-oracle=%lld oracles=%lld raw-vs-stile=%lld\n",
-                m, n1, n2, n3, n4);
-    ok &= n1 == 0 && n2 == 0 && n3 == 0 && n4 == 0;
+    // Every (tok, slot) assignment writes local rows 0..DN_N-1.
+    std::vector<char> written(part_n, 0);
+    for (size_t a = 0; a < (size_t)B * 8; ++a)
+        for (int row = 0; row < DN_N; ++row) written[a * HIDDEN_SIZE + row] = 1;
+    std::vector<float> raw_a, st_a;
+    for (uint8_t sent : {(uint8_t)0xa5, (uint8_t)0x5a}) {
+        for (DeviceArray<float>* a : {&p_raw, &p_st, &p_or, &p_os}) a->set_bytes(sent);
+        k_moe_down_grouped<GGML_TYPE_Q6_K><<<dim3(9, 128), 128>>>
+            (set.raw_exps.ptr, active.ptr, nact.ptr, offsets.ptr, sorted_tok.ptr, sorted_slot.ptr,
+             topkw.ptr, x.ptr, p_raw.ptr, DN_RB, DN_OFF);
+        k_tp2_moe_down_s8tc_stile<GGML_TYPE_Q6_K><<<36, 128>>>
+            (set.stile_exps.ptr, active.ptr, nact.ptr, offsets.ptr, sorted_tok.ptr, sorted_slot.ptr,
+             topkw.ptr, x.ptr, p_st.ptr, DN_OFF);
+        k_dn_oracle<false><<<dim3((unsigned)n_pos, 128), 128>>>
+            (set.raw_exps.ptr, sorted_exp.ptr, sorted_tok.ptr, sorted_slot.ptr, topkw.ptr, x.ptr, p_or.ptr, DN_OFF);
+        k_dn_oracle<true><<<dim3((unsigned)n_pos, 128), 128>>>
+            (set.stile_exps.ptr, sorted_exp.ptr, sorted_tok.ptr, sorted_slot.ptr, topkw.ptr, x.ptr, p_os.ptr, DN_OFF);
+        Q6_CHECK(cudaGetLastError());
+        Q6_CHECK(cudaDeviceSynchronize());
+        const long long n1 = float_mismatches(p_raw.to_host(), p_or.to_host());
+        const long long n2 = float_mismatches(p_st.to_host(), p_os.to_host());
+        const long long n3 = float_mismatches(p_or.to_host(), p_os.to_host());
+        const long long n4 = float_mismatches(p_raw.to_host(), p_st.to_host());
+        std::printf("STAGE ENGINE-SIZE.m%d.sentinel=0x%02x raw-grouped-vs-oracle=%lld stile-vs-oracle=%lld "
+                    "oracles=%lld raw-vs-stile=%lld\n", m, sent, n1, n2, n3, n4);
+        ok &= n1 == 0 && n2 == 0 && n3 == 0 && n4 == 0;
+        if (sent == 0xa5) { raw_a = p_raw.to_host(); st_a = p_st.to_host(); }
+    }
+    const long long mr = mask_mismatches(raw_a, p_raw.to_host(), written, 0xa5, 0x5a);
+    const long long ms = mask_mismatches(st_a, p_st.to_host(), written, 0xa5, 0x5a);
+    std::printf("STAGE ENGINE-SIZE.m%d.write-mask raw=%lld stile=%lld (floats)\n", m, mr, ms);
+    ok &= mr == 0 && ms == 0;
     return ok;
 }
 
