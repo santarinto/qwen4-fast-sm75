@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cmath>
 #include "kernels_iq_sm75.cuh"
+#include "moe_q8_stile.hpp"
 
 namespace q4iq {
 
@@ -27,6 +28,11 @@ struct alignas(16) s8tc_tile_q8_0 {
     half  d[16];     //  32 B
 };
 static_assert(sizeof(s8tc_tile_q8_0) == 544, "s8tc_tile_q8_0 size");
+static_assert(sizeof(block_q8_0_wire) == sizeof(block_q8_0), "Q8_0 wire block compatibility");
+static_assert(offsetof(block_q8_0_wire, qs) == offsetof(block_q8_0, qs), "Q8_0 wire code offset");
+static_assert(sizeof(s8tc_stile_q8_0_tile) == sizeof(s8tc_tile_q8_0), "Q8_0 dense/stile tile compatibility");
+static_assert(offsetof(s8tc_stile_q8_0_tile, q) == offsetof(s8tc_tile_q8_0, q), "Q8_0 tile code offset");
+static_assert(offsetof(s8tc_stile_q8_0_tile, d) == offsetof(s8tc_tile_q8_0, d), "Q8_0 tile scale offset");
 
 struct alignas(16) s8tc_tile_q4_0 {
     uint2 q[32];     // 256 B: q.x = r0 (lo=a0, hi=a2), q.y = r1 (lo=a1, hi=a3)
@@ -5189,13 +5195,50 @@ __device__ __forceinline__ int iq_expand_sign4(uint32_t sg, int sh) {
     return __vcmpne4((int)(((n & 0x03u) << 7) | ((n & 0x0Cu) << 21)), 0);
 }
 
+// One Q8_0 32-weight step in a 16x256 stile. The integer MMA result is exact;
+// the FP32 expression intentionally matches dot256_sub8_q8_0 in the raw path.
+__device__ __forceinline__ void stile_q8_0_mma_sub8(
+    const uint8_t* __restrict__ base, int st_idx, int kbx, int sub8,
+    int m, int lane, int gid, int gth, int t0, int t1,
+    const block_q8_1* __restrict__ xg, const block_q8_1* __restrict__ x0,
+    const block_q8_1* __restrict__ x1, float acc[4]
+) {
+    const s8tc_stile_q8_0* st = reinterpret_cast<const s8tc_stile_q8_0*>(base) + st_idx;
+    const s8tc_stile_q8_0_tile& tile = st->tile[sub8];
+    const uint4 qv = reinterpret_cast<const uint4*>(tile.q)[lane];
+    const half* d = reinterpret_cast<const half*>(tile.d);
+    const float dw0 = __half2float(d[gid]);
+    const float dw1 = __half2float(d[gid + 8]);
+    const int blk_k = kbx * 8 + sub8;
+    uint32_t xb0 = 0u, xb1 = 0u;
+    if (gid < m) {
+        const int* xq = reinterpret_cast<const int*>(xg[blk_k].qs);
+        xb0 = (uint32_t)xq[gth];
+        xb1 = (uint32_t)xq[gth + 4];
+    }
+    int id0 = 0, id1 = 0, id2 = 0, id3 = 0;
+    mma_m16n8k32_s8(id0, id1, id2, id3, qv.x, qv.y, qv.z, qv.w, xb0, xb1);
+    const float dx0 = (t0 < m) ? __low2float(x0[blk_k].ds) : 0.0f;
+    const float dx1 = (t1 < m) ? __low2float(x1[blk_k].ds) : 0.0f;
+    acc[0] += dw0 * dx0 * (float)id0;
+    acc[1] += dw0 * dx1 * (float)id1;
+    acc[2] += dw1 * dx0 * (float)id2;
+    acc[3] += dw1 * dx1 * (float)id3;
+}
+
 template<int GTYPE>
 __device__ __forceinline__ void stile_kbx_mma_1x8(
     const uint8_t* __restrict__ base, int st_idx, int kbx, int m, int lane, int gid, int gth, int t0, int t1,
     const block_q8_1* __restrict__ xg, const block_q8_1* __restrict__ x0, const block_q8_1* __restrict__ x1,
     float acc[4]
 ) {
-    if constexpr (GTYPE == GGML_TYPE_IQ4_XS) {
+    if constexpr (GTYPE == GGML_TYPE_Q8_0) {
+        #pragma unroll
+        for (int sub8 = 0; sub8 < 8; ++sub8) {
+            stile_q8_0_mma_sub8(base, st_idx, kbx, sub8, m, lane, gid, gth, t0, t1,
+                                xg, x0, x1, acc);
+        }
+    } else if constexpr (GTYPE == GGML_TYPE_IQ4_XS) {
         const s8tc_stile_iq4_xs* st = reinterpret_cast<const s8tc_stile_iq4_xs*>(base) + st_idx;
         float d0 = __half2float(st->d[gid]), d1 = __half2float(st->d[gid + 8]);
         uint32_t sh0 = (uint32_t)st->sh[gid], sh1 = (uint32_t)st->sh[gid + 8];
@@ -5456,6 +5499,116 @@ __device__ __forceinline__ void stile_kbx_mma_1x8(
             acc[3] = fmaf((float)id3, dw1 * dx1, acc[3]);
         }
     }
+}
+
+// Raw-association Q8_0 reductions for TP2. These helpers deliberately do not
+// use the generic sequential-kbx accumulation above. All array indices are
+// constant after inlining so the accumulators remain in registers.
+
+// Form the eight raw GU lane partials for one sub8, then reproduce shuffle
+// offsets 16 and 8: (p0+p2)+(p1+p3). kbx calls are explicit to preserve the
+// raw per-lane order kbx=sb0 followed by kbx=sb0+4.
+__device__ __forceinline__ void stile_q8_0_gu_sub8_raw(
+    const uint8_t* __restrict__ base, int st_idx, int sub8,
+    int m, int lane, int gid, int gth, int t0, int t1,
+    const block_q8_1* __restrict__ xg, const block_q8_1* __restrict__ x0,
+    const block_q8_1* __restrict__ x1, float b[4]
+) {
+    float p[4][4] = {};
+    stile_q8_0_mma_sub8(base, st_idx + 0, 0, sub8, m, lane, gid, gth, t0, t1, xg, x0, x1, p[0]);
+    stile_q8_0_mma_sub8(base, st_idx + 1, 1, sub8, m, lane, gid, gth, t0, t1, xg, x0, x1, p[1]);
+    stile_q8_0_mma_sub8(base, st_idx + 2, 2, sub8, m, lane, gid, gth, t0, t1, xg, x0, x1, p[2]);
+    stile_q8_0_mma_sub8(base, st_idx + 3, 3, sub8, m, lane, gid, gth, t0, t1, xg, x0, x1, p[3]);
+    stile_q8_0_mma_sub8(base, st_idx + 4, 4, sub8, m, lane, gid, gth, t0, t1, xg, x0, x1, p[0]);
+    stile_q8_0_mma_sub8(base, st_idx + 5, 5, sub8, m, lane, gid, gth, t0, t1, xg, x0, x1, p[1]);
+    stile_q8_0_mma_sub8(base, st_idx + 6, 6, sub8, m, lane, gid, gth, t0, t1, xg, x0, x1, p[2]);
+    stile_q8_0_mma_sub8(base, st_idx + 7, 7, sub8, m, lane, gid, gth, t0, t1, xg, x0, x1, p[3]);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float lo = __fadd_rn(p[0][j], p[2][j]);
+        const float hi = __fadd_rn(p[1][j], p[3][j]);
+        b[j] = __fadd_rn(lo, hi);
+    }
+}
+
+// Form one raw DN sub8 result. Raw DN lanes own one kbx each and the first
+// shuffle (offset 8) adds the kbx=0 and kbx=1 accumulators.
+__device__ __forceinline__ void stile_q8_0_dn_sub8_raw(
+    const uint8_t* __restrict__ base, int st_idx, int sub8,
+    int m, int lane, int gid, int gth, int t0, int t1,
+    const block_q8_1* __restrict__ xg, const block_q8_1* __restrict__ x0,
+    const block_q8_1* __restrict__ x1, float b[4]
+) {
+    float p0[4] = {}, p1[4] = {};
+    stile_q8_0_mma_sub8(base, st_idx + 0, 0, sub8, m, lane, gid, gth, t0, t1, xg, x0, x1, p0);
+    stile_q8_0_mma_sub8(base, st_idx + 1, 1, sub8, m, lane, gid, gth, t0, t1, xg, x0, x1, p1);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) b[j] = __fadd_rn(p0[j], p1[j]);
+}
+
+// Reproduce the remaining raw shuffle offsets 4, 2, and 1 across sub8. On
+// entry r[j] holds b[j]+b[j+4] for j=0..3 for each of the four MMA outputs.
+__device__ __forceinline__ void stile_q8_0_sub8_tree(float r[4][4], float acc[4]) {
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float lo = __fadd_rn(r[0][j], r[2][j]);
+        const float hi = __fadd_rn(r[1][j], r[3][j]);
+        acc[j] = __fadd_rn(lo, hi);
+    }
+}
+
+__device__ __forceinline__ void stile_q8_0_gu_raw_order(
+    const uint8_t* __restrict__ base, int st_idx,
+    int m, int lane, int gid, int gth, int t0, int t1,
+    const block_q8_1* __restrict__ xg, const block_q8_1* __restrict__ x0,
+    const block_q8_1* __restrict__ x1, float acc[4]
+) {
+    float r[4][4];
+    float b[4];
+    stile_q8_0_gu_sub8_raw(base, st_idx, 0, m, lane, gid, gth, t0, t1, xg, x0, x1, r[0]);
+    stile_q8_0_gu_sub8_raw(base, st_idx, 1, m, lane, gid, gth, t0, t1, xg, x0, x1, r[1]);
+    stile_q8_0_gu_sub8_raw(base, st_idx, 2, m, lane, gid, gth, t0, t1, xg, x0, x1, r[2]);
+    stile_q8_0_gu_sub8_raw(base, st_idx, 3, m, lane, gid, gth, t0, t1, xg, x0, x1, r[3]);
+    stile_q8_0_gu_sub8_raw(base, st_idx, 4, m, lane, gid, gth, t0, t1, xg, x0, x1, b);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) r[0][j] = __fadd_rn(r[0][j], b[j]);
+    stile_q8_0_gu_sub8_raw(base, st_idx, 5, m, lane, gid, gth, t0, t1, xg, x0, x1, b);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) r[1][j] = __fadd_rn(r[1][j], b[j]);
+    stile_q8_0_gu_sub8_raw(base, st_idx, 6, m, lane, gid, gth, t0, t1, xg, x0, x1, b);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) r[2][j] = __fadd_rn(r[2][j], b[j]);
+    stile_q8_0_gu_sub8_raw(base, st_idx, 7, m, lane, gid, gth, t0, t1, xg, x0, x1, b);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) r[3][j] = __fadd_rn(r[3][j], b[j]);
+    stile_q8_0_sub8_tree(r, acc);
+}
+
+__device__ __forceinline__ void stile_q8_0_dn_raw_order(
+    const uint8_t* __restrict__ base, int st_idx,
+    int m, int lane, int gid, int gth, int t0, int t1,
+    const block_q8_1* __restrict__ xg, const block_q8_1* __restrict__ x0,
+    const block_q8_1* __restrict__ x1, float acc[4]
+) {
+    float r[4][4];
+    float b[4];
+    stile_q8_0_dn_sub8_raw(base, st_idx, 0, m, lane, gid, gth, t0, t1, xg, x0, x1, r[0]);
+    stile_q8_0_dn_sub8_raw(base, st_idx, 1, m, lane, gid, gth, t0, t1, xg, x0, x1, r[1]);
+    stile_q8_0_dn_sub8_raw(base, st_idx, 2, m, lane, gid, gth, t0, t1, xg, x0, x1, r[2]);
+    stile_q8_0_dn_sub8_raw(base, st_idx, 3, m, lane, gid, gth, t0, t1, xg, x0, x1, r[3]);
+    stile_q8_0_dn_sub8_raw(base, st_idx, 4, m, lane, gid, gth, t0, t1, xg, x0, x1, b);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) r[0][j] = __fadd_rn(r[0][j], b[j]);
+    stile_q8_0_dn_sub8_raw(base, st_idx, 5, m, lane, gid, gth, t0, t1, xg, x0, x1, b);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) r[1][j] = __fadd_rn(r[1][j], b[j]);
+    stile_q8_0_dn_sub8_raw(base, st_idx, 6, m, lane, gid, gth, t0, t1, xg, x0, x1, b);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) r[2][j] = __fadd_rn(r[2][j], b[j]);
+    stile_q8_0_dn_sub8_raw(base, st_idx, 7, m, lane, gid, gth, t0, t1, xg, x0, x1, b);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) r[3][j] = __fadd_rn(r[3][j], b[j]);
+    stile_q8_0_sub8_tree(r, acc);
 }
 
 template<int GTYPE>
@@ -5785,6 +5938,23 @@ __device__ __forceinline__ void stile_gu_silu_q8_epilogue_exact(
     float amax = warp_reduce_max(fabsf(v));
     float d = amax * (1.0f / 127.0f);
     int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * __fdiv_rn(127.0f, amax)))) : 0;
+    int sum_q = q;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+    dst->qs[lane] = (int8_t)q;
+    if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
+}
+
+// Numeric twin of the raw TP2 B=1 T1 epilogue, used only by the Q8_0 stile
+// instantiation when its flag-off reference would have taken that raw branch.
+__device__ __forceinline__ void stile_gu_silu_q8_epilogue_raw_t1(
+    float g, float u, block_q8_1* dst, int lane
+) {
+    float v = __bfloat162float(__float2bfloat16(silu_f32(g) * u));
+    float amax = warp_reduce_max(fabsf(v));
+    float d = amax * (1.0f / 127.0f);
+    int q = (amax > 0.0f) ? __float2int_rn(v * (127.0f / amax)) : 0;
+    q = max(-127, min(127, q));
     int sum_q = q;
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);

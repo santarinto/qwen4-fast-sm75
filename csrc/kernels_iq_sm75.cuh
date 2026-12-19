@@ -1,7 +1,11 @@
 #pragma once
 // Turing ISA adapters. Operand order follows the existing sm_80 fragment layout.
-// This is S0 compilation support, not a numerically validated inference backend.
-// Lane-by-lane integer/FP16 comparisons are required on the test stand in S1/S2.
+// Native sm_75 integer MMA is m8n8k16: A row=groupID and
+// col=4*threadID_in_group+byte; B is transposed; C row=groupID and
+// col=2*threadID_in_group+{0,1}. The m16 wrappers run the lower/upper M=8
+// halves with shared B, and the K32 wrapper accumulates a second K=16 slice.
+// This is compilation/static-layout support, not a numerically validated
+// inference backend. Lane-by-lane integer/FP16 comparisons remain required.
 #include <cstdint>
 
 namespace q4iq {

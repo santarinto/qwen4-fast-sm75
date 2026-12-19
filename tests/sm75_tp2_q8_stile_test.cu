@@ -1,0 +1,655 @@
+// TP2-local Q8_0 stile parity test for one sm_75 device.
+//
+// The test uses the production raw TP2 GU/DN kernels and the production Q8_0
+// TP2 stile kernels at the real local shapes (G/U 256x2048, D 1024x512).
+// Independent scalar oracles check the raw and stile byte layouts, per-lane
+// K-half terms, FP32 G/U before SiLU, BF16 products, Q8_1 blocks, and DN
+// partials. Merge/scatter payload addressing is tested with a simulated peer
+// inbox; the two-rank exchange protocol and performance are not measured.
+//
+// Build (sm_75):
+//   nvcc -O3 -std=c++17 --use_fast_math -Icsrc -arch=sm_75 \
+//     -Xptxas=-v,-warn-spills tests/sm75_tp2_q8_stile_test.cu \
+//     -o sm75_tp2_q8_stile_test
+// Run (one visible sm_75 device):
+//   ./sm75_tp2_q8_stile_test
+//
+// Output: one CASE line per weight/count fixture, STAGE lines with an exact
+// mismatches=N count, and a final PASS or FAIL summary. Any mismatch exits 1.
+
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#include "../csrc/kernels_iq_sm86.cuh" // includes kernels_iq_w4.cuh
+#include "../csrc/kernels_tp2.cuh"
+#include "sm75_quant_reference.hpp"
+#include "sm75_tile_reference.hpp"
+
+using namespace q4iq;
+
+#define Q8_CHECK(call) do { cudaError_t e_ = (call); if (e_ != cudaSuccess) { \
+    std::fprintf(stderr, "CUDA ERROR %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(e_)); \
+    std::exit(2); } } while (0)
+
+namespace {
+
+constexpr int GU_N = 256, GU_K = 2048;
+constexpr int DN_N = 1024, DN_K = 512;
+constexpr size_t GU_RB = (GU_K / 32) * sizeof(block_q8_0_wire);
+constexpr size_t DN_RB = (DN_K / 32) * sizeof(block_q8_0_wire);
+constexpr size_t GU_BYTES = (size_t)GU_N * GU_RB;
+constexpr size_t DN_BYTES = (size_t)DN_N * DN_RB;
+constexpr size_t UP_OFF = GU_BYTES;
+constexpr size_t DN_OFF = 2 * GU_BYTES;
+constexpr size_t BLOB_BYTES = DN_OFF + DN_BYTES;
+static_assert(GU_RB == 2176 && DN_RB == 544, "TP2 Q8_0 row sizes");
+static_assert(GU_BYTES == 557056 && DN_BYTES == 557056, "TP2 local matrix sizes");
+static_assert(BLOB_BYTES == 1671168, "TP2 local blob size");
+
+struct AlignedBuffer {
+    std::vector<uint8_t> storage;
+    uint8_t* ptr = nullptr;
+    size_t bytes = 0;
+    explicit AlignedBuffer(size_t n) : storage(n + 64), bytes(n) {
+        uintptr_t p = reinterpret_cast<uintptr_t>(storage.data());
+        ptr = reinterpret_cast<uint8_t*>((p + 15u) & ~uintptr_t(15u));
+    }
+};
+
+template<class T>
+struct DeviceArray {
+    T* ptr = nullptr;
+    size_t count = 0;
+    explicit DeviceArray(size_t n) : count(n) {
+        void* p = nullptr;
+        Q8_CHECK(cudaMalloc(&p, count * sizeof(T)));
+        ptr = reinterpret_cast<T*>(p);
+    }
+    ~DeviceArray() { if (ptr) cudaFree(ptr); }
+    DeviceArray(const DeviceArray&) = delete;
+    DeviceArray& operator=(const DeviceArray&) = delete;
+    void from_host(const T* src) {
+        Q8_CHECK(cudaMemcpy(ptr, src, count * sizeof(T), cudaMemcpyHostToDevice));
+    }
+    void from_host(const std::vector<T>& src) {
+        if (src.size() != count) std::abort();
+        from_host(src.data());
+    }
+    std::vector<T> to_host() const {
+        std::vector<T> dst(count);
+        Q8_CHECK(cudaMemcpy(dst.data(), ptr, count * sizeof(T), cudaMemcpyDeviceToHost));
+        return dst;
+    }
+    void set_bytes(uint8_t v) { Q8_CHECK(cudaMemset(ptr, v, count * sizeof(T))); }
+};
+
+uint32_t rng_state = 1;
+uint32_t next_u32() {
+    rng_state ^= rng_state << 13;
+    rng_state ^= rng_state >> 17;
+    rng_state ^= rng_state << 5;
+    return rng_state;
+}
+
+void fill_matrix(uint8_t* mat, int N, int K, uint32_t seed, bool edge) {
+    rng_state = seed;
+    const size_t rb = q8_0_stile_row_bytes(K);
+    const uint16_t scales[] = {
+        0x0000, 0x8000, 0x0001, 0x0002, 0x03ff, 0x0400,
+        0x3555, 0x3c00, 0xbc00, 0x7bff, 0xfbff, 0x4000
+    };
+    for (int r = 0; r < N; ++r) {
+        block_q8_0_wire* row = reinterpret_cast<block_q8_0_wire*>(mat + (size_t)r * rb);
+        for (int b = 0; b < (K >> 5); ++b) {
+            row[b].d = edge ? scales[(r * 5 + b * 7) % 12]
+                            : (uint16_t)(0x2800u + next_u32() % 0x1000u);
+            for (int q = 0; q < 32; ++q) {
+                if (!edge) row[b].qs[q] = (int8_t)next_u32();
+                else {
+                    switch ((r + 3 * b + q) % 6) {
+                        case 0: row[b].qs[q] = 0; break;
+                        case 1: row[b].qs[q] = -128; break;
+                        case 2: row[b].qs[q] = 127; break;
+                        case 3: row[b].qs[q] = -1; break;
+                        case 4: row[b].qs[q] = 1; break;
+                        default: row[b].qs[q] = (int8_t)(q * 17 + r); break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+void fill_activations(std::vector<block_q8_1>& x, uint32_t seed, bool edge) {
+    rng_state = seed;
+    const uint16_t scales[] = {0x0000, 0x8000, 0x0001, 0x3c00, 0x4000, 0x4800, 0xbc00};
+    for (size_t i = 0; i < x.size(); ++i) {
+        bool zero = edge && (i % 19 == 0);
+        for (int q = 0; q < 32; ++q) {
+            if (zero) x[i].qs[q] = 0;
+            else if (!edge) x[i].qs[q] = (int8_t)next_u32();
+            else {
+                switch ((i + q) % 5) {
+                    case 0: x[i].qs[q] = -128; break;
+                    case 1: x[i].qs[q] = 127; break;
+                    case 2: x[i].qs[q] = 0; break;
+                    default: x[i].qs[q] = (int8_t)(q * 29 + i * 7); break;
+                }
+            }
+        }
+        uint16_t ds[2];
+        ds[0] = zero ? 0 : (edge ? scales[(i * 3) % 7]
+                                : (uint16_t)(0x3000u + next_u32() % 0x1000u));
+        ds[1] = ds[0];
+        std::memcpy(&x[i].ds, ds, sizeof(ds));
+    }
+}
+
+// Independent stile decoder used for the full-blob round-trip check.
+void decode_stile(const uint8_t* stile, uint8_t* raw, int N, int K) {
+    const size_t rb = q8_0_stile_row_bytes(K);
+    const int n_kbx = K >> 8;
+    for (int rt = 0; rt < (N >> 4); ++rt) {
+        const size_t band_bytes = (size_t)16 * rb;
+        const uint8_t* band = stile + (size_t)rt * band_bytes;
+        uint8_t* raw_band = raw + (size_t)rt * band_bytes;
+        for (int kbx = 0; kbx < n_kbx; ++kbx) {
+            const s8tc_stile_q8_0& st =
+                *reinterpret_cast<const s8tc_stile_q8_0*>(band + (size_t)kbx * sizeof(st));
+            for (int sub8 = 0; sub8 < 8; ++sub8) {
+                const int block = kbx * 8 + sub8;
+                const s8tc_stile_q8_0_tile& tile = st.tile[sub8];
+                for (int r = 0; r < 16; ++r) {
+                    block_q8_0_wire* b =
+                        reinterpret_cast<block_q8_0_wire*>(raw_band + (size_t)r * rb) + block;
+                    std::memcpy(&b->d, &tile.d[r], sizeof(b->d));
+                }
+                for (int lane = 0; lane < 32; ++lane) {
+                    const int gid = lane >> 2, gth = lane & 3;
+                    block_q8_0_wire* b0 =
+                        reinterpret_cast<block_q8_0_wire*>(raw_band + (size_t)gid * rb) + block;
+                    block_q8_0_wire* b1 =
+                        reinterpret_cast<block_q8_0_wire*>(raw_band + (size_t)(gid + 8) * rb) + block;
+                    std::memcpy(b0->qs + gth * 4, &tile.q[lane][0], 4);
+                    std::memcpy(b1->qs + gth * 4, &tile.q[lane][1], 4);
+                    std::memcpy(b0->qs + (gth + 4) * 4, &tile.q[lane][2], 4);
+                    std::memcpy(b1->qs + (gth + 4) * 4, &tile.q[lane][3], 4);
+                }
+            }
+        }
+    }
+}
+
+// Scalar logical-K decode for the independent arithmetic oracle. STILE=false
+// reads a raw Q8_0 block; STILE=true reverses the documented lane mapping.
+// The eight DP4A operations and FP32 expression match the raw Q8_0 helper.
+template<bool STILE>
+__device__ __forceinline__ void oracle_term_strided(
+    const uint8_t* __restrict__ base, int row, size_t row_bytes,
+    int n_kbx, int kbx, int sub8, const block_q8_1* __restrict__ x, float& acc
+) {
+    int v[8];
+    float dw;
+    if constexpr (STILE) {
+        const int st_idx = (row >> 4) * n_kbx + kbx;
+        const s8tc_stile_q8_0* st = reinterpret_cast<const s8tc_stile_q8_0*>(base) + st_idx;
+        const s8tc_stile_q8_0_tile& tile = st->tile[sub8];
+        const int ri = row & 15, gid = ri & 7, hi = ri >> 3;
+        dw = __half2float(reinterpret_cast<const half*>(tile.d)[ri]);
+        #pragma unroll
+        for (int gth = 0; gth < 4; ++gth) {
+            v[gth] = (int)tile.q[gid * 4 + gth][hi ? 1 : 0];
+            v[gth + 4] = (int)tile.q[gid * 4 + gth][hi ? 3 : 2];
+        }
+    } else {
+        const block_q8_0_wire* b =
+            reinterpret_cast<const block_q8_0_wire*>(base + (size_t)row * row_bytes) + kbx * 8 + sub8;
+        dw = __half2float(reinterpret_cast<const half*>(&b->d)[0]);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = get_int_b2(b->qs, i);
+    }
+    int sumi = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) sumi = __dp4a(v[i], get_int_b4(x->qs, i), sumi);
+    acc += dw * __low2float(x->ds) * (float)sumi;
+}
+
+template<bool STILE>
+__global__ void __launch_bounds__(256) k_gu_oracle(
+    const uint8_t* const* __restrict__ exp_ptrs,
+    const int* __restrict__ sorted_exp,
+    const int* __restrict__ sorted_tok, const int* __restrict__ sorted_slot,
+    const block_q8_1* __restrict__ x_q8, block_q8_1* __restrict__ canon_out,
+    size_t up_off, int raw_t1_epilogue,
+    float* __restrict__ glo, float* __restrict__ ghi,
+    float* __restrict__ ulo, float* __restrict__ uhi,
+    float* __restrict__ dg, float* __restrict__ du, float* __restrict__ dv
+) {
+    const int pos = blockIdx.x, blk = blockIdx.y;
+    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int sb0 = lane >> 3, sub8 = lane & 7;
+    const int tok = sorted_tok[pos], slot = sorted_slot[pos];
+    const block_q8_1* x = x_q8 + (size_t)tok * 64;
+    const uint8_t* base_g = exp_ptrs[sorted_exp[pos]];
+    const uint8_t* base_u = base_g + up_off;
+    __shared__ float s_act[32];
+
+    #pragma unroll
+    for (int r = wid; r < 32; r += 8) {
+        const int row = blk * 32 + r;
+        float ag = 0.0f, au = 0.0f;
+        float aglo = 0.0f, aghi = 0.0f, aulo = 0.0f, auhi = 0.0f;
+        oracle_term_strided<STILE>(base_g, row, GU_RB, 8, sb0, sub8, x + sb0 * 8 + sub8, ag);
+        oracle_term_strided<STILE>(base_u, row, GU_RB, 8, sb0, sub8, x + sb0 * 8 + sub8, au);
+        oracle_term_strided<STILE>(base_g, row, GU_RB, 8, sb0 + 4, sub8, x + (sb0 + 4) * 8 + sub8, ag);
+        oracle_term_strided<STILE>(base_u, row, GU_RB, 8, sb0 + 4, sub8, x + (sb0 + 4) * 8 + sub8, au);
+        oracle_term_strided<STILE>(base_g, row, GU_RB, 8, sb0, sub8, x + sb0 * 8 + sub8, aglo);
+        oracle_term_strided<STILE>(base_g, row, GU_RB, 8, sb0 + 4, sub8, x + (sb0 + 4) * 8 + sub8, aghi);
+        oracle_term_strided<STILE>(base_u, row, GU_RB, 8, sb0, sub8, x + sb0 * 8 + sub8, aulo);
+        oracle_term_strided<STILE>(base_u, row, GU_RB, 8, sb0 + 4, sub8, x + (sb0 + 4) * 8 + sub8, auhi);
+        const size_t li = ((size_t)pos * 256 + row) * 32 + lane;
+        glo[li] = aglo; ghi[li] = aghi; ulo[li] = aulo; uhi[li] = auhi;
+        const float g = warp_reduce_sum(ag), u = warp_reduce_sum(au);
+        if (lane == 0) {
+            const size_t di = ((size_t)tok * 8 + slot) * 256 + row;
+            dg[di] = g; du[di] = u;
+            const float sg = raw_t1_epilogue ? silu_f32(g) : silu_bitexact_f32(g);
+            const float v = __bfloat162float(__float2bfloat16(sg * u));
+            dv[di] = v;
+            s_act[r] = v;
+        }
+    }
+    __syncthreads();
+    if (wid == 0) {
+        const float v = s_act[lane];
+        const float amax = warp_reduce_max(fabsf(v));
+        const float d = amax * (1.0f / 127.0f);
+        int q = raw_t1_epilogue
+            ? ((amax > 0.0f) ? __float2int_rn(v * (127.0f / amax)) : 0)
+            : ((amax > 0.0f) ? __float2int_rn(v * __fdiv_rn(127.0f, amax)) : 0);
+        q = max(-127, min(127, q));
+        int sum_q = q;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+        block_q8_1* dst = canon_out + ((size_t)tok * 8 + slot) * 8 + blk;
+        dst->qs[lane] = (int8_t)q;
+        if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
+    }
+}
+
+template<bool STILE>
+__global__ void __launch_bounds__(128) k_dn_oracle(
+    const uint8_t* const* __restrict__ exp_ptrs,
+    const int* __restrict__ sorted_exp,
+    const int* __restrict__ sorted_tok, const int* __restrict__ sorted_slot,
+    const float* __restrict__ topk_w, const block_q8_1* __restrict__ inter_q8,
+    float* __restrict__ part8, size_t dn_off
+) {
+    const int pos = blockIdx.x;
+    const int local_row = threadIdx.x >> 4, lane = threadIdx.x & 15;
+    const int row = blockIdx.y * 8 + local_row;
+    const int sub8 = lane & 7, kbx = lane >> 3;
+    const int tok = sorted_tok[pos], slot = sorted_slot[pos];
+    const uint8_t* base = exp_ptrs[sorted_exp[pos]] + dn_off;
+    const block_q8_1* x = inter_q8 + (size_t)pos * 16 + kbx * 8 + sub8;
+    float acc = 0.0f;
+    oracle_term_strided<STILE>(base, row, DN_RB, 2, kbx, sub8, x, acc);
+    float s = acc;
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) s += __shfl_xor_sync(0xFFFFFFFFu, s, off);
+    if (lane == 0) {
+        const size_t out = ((size_t)tok * 8 + slot) * HIDDEN_SIZE + row;
+        part8[out] = s * topk_w[(size_t)tok * 8 + slot];
+    }
+}
+
+long long byte_mismatches(const std::vector<block_q8_1>& a, const std::vector<block_q8_1>& b) {
+    if (a.size() != b.size()) return -1;
+    const uint8_t* pa = reinterpret_cast<const uint8_t*>(a.data());
+    const uint8_t* pb = reinterpret_cast<const uint8_t*>(b.data());
+    long long n = 0;
+    for (size_t i = 0; i < a.size() * sizeof(block_q8_1); ++i) n += pa[i] != pb[i];
+    return n;
+}
+
+long long float_mismatches(const std::vector<float>& a, const std::vector<float>& b) {
+    if (a.size() != b.size()) return -1;
+    long long n = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        n += sm75_test::copy_bits<uint32_t>(a[i]) != sm75_test::copy_bits<uint32_t>(b[i]);
+    }
+    return n;
+}
+
+bool run_count(int count, bool edge, bool t1_fixture = false, bool instrument = false) {
+    const char* kind = edge ? "edge" : "random";
+    if (t1_fixture && count != 8) std::abort();
+    std::printf("CASE count=%d weights=%s mode=%s instrumentation=%s\n", count, kind,
+                t1_fixture ? "B1-eight-slots" : "grouped", instrument ? "debug" : "production");
+    bool ok = true;
+    const int experts = std::min(3, count);
+    const size_t blob_bytes = (size_t)experts * BLOB_BYTES;
+    std::printf("CASE experts=%d sorted=grouped-by-expert\n", experts);
+    AlignedBuffer raw(blob_bytes), stile(blob_bytes), decoded(blob_bytes);
+    for (int e = 0; e < experts; ++e) {
+        uint8_t* dst = raw.ptr + (size_t)e * BLOB_BYTES;
+        fill_matrix(dst, GU_N, GU_K, 1000 + 17 * e + count + (edge ? 100 : 0), edge);
+        fill_matrix(dst + UP_OFF, GU_N, GU_K, 2000 + 17 * e + count + (edge ? 100 : 0), edge);
+        fill_matrix(dst + DN_OFF, DN_N, DN_K, 3000 + 17 * e + count + (edge ? 100 : 0), edge);
+    }
+    std::memcpy(stile.ptr, raw.ptr, blob_bytes);
+    std::memset(decoded.ptr, 0, blob_bytes);
+    for (int e = 0; e < experts; ++e) {
+        uint8_t* dst = stile.ptr + (size_t)e * BLOB_BYTES;
+        uint8_t* dec = decoded.ptr + (size_t)e * BLOB_BYTES;
+        if (!repack_q8_0_matrix_to_stile_host(dst, GU_N, GU_K) ||
+            !repack_q8_0_matrix_to_stile_host(dst + UP_OFF, GU_N, GU_K) ||
+            !repack_q8_0_matrix_to_stile_host(dst + DN_OFF, DN_N, DN_K)) {
+            std::fprintf(stderr, "FAIL repack rejected count=%d weights=%s expert=%d\n", count, kind, e);
+            return false;
+        }
+        decode_stile(dst, dec, GU_N, GU_K);
+        decode_stile(dst + UP_OFF, dec + UP_OFF, GU_N, GU_K);
+        decode_stile(dst + DN_OFF, dec + DN_OFF, DN_N, DN_K);
+    }
+    const long long repack_bad = std::memcmp(raw.ptr, decoded.ptr, blob_bytes) == 0 ? 0 : 1;
+    std::printf("STAGE repack_roundtrip mismatches=%lld\n", repack_bad);
+    ok &= repack_bad == 0;
+    if (!ok) return false;
+
+    DeviceArray<uint8_t> raw_dev(blob_bytes), stile_dev(blob_bytes);
+    raw_dev.from_host(raw.ptr); stile_dev.from_host(stile.ptr);
+    DeviceArray<const uint8_t*> raw_exps(experts), stile_exps(experts);
+    std::vector<const uint8_t*> raw_ptrs(experts), stile_ptrs(experts);
+    for (int e = 0; e < experts; ++e) {
+        raw_ptrs[e] = raw_dev.ptr + (size_t)e * BLOB_BYTES;
+        stile_ptrs[e] = stile_dev.ptr + (size_t)e * BLOB_BYTES;
+    }
+    raw_exps.from_host(raw_ptrs); stile_exps.from_host(stile_ptrs);
+
+    // Canonical position p belongs to expert p%experts. Sorted positions are
+    // permuted into expert-major order, as k_moe_group_tokens produces.
+    std::vector<int> exp_h(count), order;
+    order.reserve(count);
+    for (int p = 0; p < count; ++p) exp_h[p] = p % experts;
+    for (int e = 0; e < experts; ++e)
+        for (int p = 0; p < count; ++p) if (exp_h[p] == e) order.push_back(p);
+    std::vector<int> active_h(256, 0), nact_h(1, experts), offsets_h(257, 0);
+    std::vector<int> tok_h(count), slot_h(count, 0), exp_sorted_h(count), topk_h(8, 0);
+    std::vector<float> topkw_h((size_t)count * 8, 0.0f);
+    for (int e = 0; e < experts; ++e) active_h[e] = e;
+    for (int e = 0; e < 256; ++e) {
+        const int cnt = e < experts ? (int)std::count(exp_h.begin(), exp_h.end(), e) : 0;
+        offsets_h[e + 1] = offsets_h[e] + cnt;
+    }
+    for (int pos = 0; pos < count; ++pos) {
+        const int p = order[pos];
+        tok_h[pos] = t1_fixture ? 0 : p;
+        slot_h[pos] = t1_fixture ? p : 0;
+        exp_sorted_h[pos] = exp_h[p];
+        topkw_h[t1_fixture ? (size_t)p : (size_t)p * 8] =
+            0.01f * (float)(1 + p % 5);
+        if (t1_fixture) topk_h[p] = exp_h[p];
+    }
+    DeviceArray<int> active(256), nact(1), offsets(257), sorted_exp(count),
+        sorted_tok(count), sorted_slot(count), topk_ids(8);
+    active.from_host(active_h); nact.from_host(nact_h); offsets.from_host(offsets_h);
+    sorted_exp.from_host(exp_sorted_h); sorted_tok.from_host(tok_h);
+    sorted_slot.from_host(slot_h); topk_ids.from_host(topk_h);
+    DeviceArray<float> topkw((size_t)count * 8); topkw.from_host(topkw_h);
+
+    std::vector<block_q8_1> gux_h((size_t)count * 64), dnx_h((size_t)count * 16);
+    fill_activations(gux_h, 4000 + count + (edge ? 100 : 0), edge);
+    fill_activations(dnx_h, 5000 + count + (edge ? 100 : 0), edge);
+    DeviceArray<block_q8_1> gux(gux_h.size()), dnx(dnx_h.size()), dnx_t1(dnx_h.size());
+    gux.from_host(gux_h); dnx.from_host(dnx_h);
+    if (t1_fixture) {
+        // Grouped DN reads sorted-position activations; raw T1 reads canonical
+        // slot activations. Supply the same logical values in both layouts.
+        std::vector<block_q8_1> t1_h(dnx_h.size());
+        for (int pos = 0; pos < count; ++pos) {
+            const int p = order[pos];
+            std::copy_n(dnx_h.data() + (size_t)pos * 16, 16,
+                        t1_h.data() + (size_t)p * 16);
+        }
+        dnx_t1.from_host(t1_h);
+    }
+
+    const size_t canon_n = (size_t)count * 64;
+    DeviceArray<block_q8_1> raw_canon(canon_n), stile_canon(canon_n);
+    DeviceArray<block_q8_1> raw_oracle_canon(canon_n), stile_oracle_canon(canon_n);
+    // Debug outputs use canonical (tok,slot) addressing, just like canon_out.
+    // Grouped fixtures use slot zero, so their canonical stride is eight times
+    // the sorted-position count. Initialize every buffer to make untouched
+    // canonical entries identical instead of comparing uninitialized memory.
+    const size_t debug_n = (size_t)count * 8 * 256, lane_n = (size_t)count * 256 * 32;
+    DeviceArray<float> prod_g(debug_n), prod_u(debug_n), prod_v(debug_n);
+    DeviceArray<float> raw_prod_g(debug_n), raw_prod_u(debug_n), raw_prod_v(debug_n);
+    DeviceArray<float> raw_g(debug_n), raw_u(debug_n), raw_v(debug_n);
+    DeviceArray<float> stile_g(debug_n), stile_u(debug_n), stile_v(debug_n);
+    DeviceArray<float> raw_glo(lane_n), raw_ghi(lane_n), raw_ulo(lane_n), raw_uhi(lane_n);
+    DeviceArray<float> stile_glo(lane_n), stile_ghi(lane_n), stile_ulo(lane_n), stile_uhi(lane_n);
+    for (DeviceArray<float>* a : {&prod_g, &prod_u, &prod_v,
+             &raw_prod_g, &raw_prod_u, &raw_prod_v,
+             &raw_g, &raw_u, &raw_v, &stile_g, &stile_u, &stile_v,
+             &raw_glo, &raw_ghi, &raw_ulo, &raw_uhi,
+             &stile_glo, &stile_ghi, &stile_ulo, &stile_uhi}) {
+        a->set_bytes(0xa5);
+    }
+
+    auto check_floats = [&](const char* stage, DeviceArray<float>& a, DeviceArray<float>& b) {
+        long long n = float_mismatches(a.to_host(), b.to_host());
+        std::printf("STAGE %s mismatches=%lld\n", stage, n);
+        ok &= n == 0;
+    };
+    auto check_blocks = [&](const char* stage, DeviceArray<block_q8_1>& a, DeviceArray<block_q8_1>& b) {
+        long long n = byte_mismatches(a.to_host(), b.to_host());
+        std::printf("STAGE %s mismatches=%lld\n", stage, n);
+        ok &= n == 0;
+    };
+
+    auto run_gu = [&](bool t1_mode) {
+        std::printf("CASE GU count=%d weights=%s mode=%s\n", count, kind, t1_mode ? "raw-t1" : "raw-pf");
+        raw_canon.set_bytes(0xa5); stile_canon.set_bytes(0xa5);
+        raw_oracle_canon.set_bytes(0xa5); stile_oracle_canon.set_bytes(0xa5);
+        if (t1_mode) {
+            if (instrument) {
+                k_tp2_moe_gu_silu_q8_t1<GGML_TYPE_Q8_0, true><<<dim3(8, 8), 256>>>
+                    (raw_exps.ptr, topk_ids.ptr, gux.ptr, raw_canon.ptr, GU_RB, UP_OFF,
+                     raw_prod_g.ptr, raw_prod_u.ptr, raw_prod_v.ptr);
+            } else {
+                k_tp2_moe_gu_silu_q8_t1<GGML_TYPE_Q8_0, false><<<dim3(8, 8), 256>>>
+                    (raw_exps.ptr, topk_ids.ptr, gux.ptr, raw_canon.ptr, GU_RB, UP_OFF,
+                     nullptr, nullptr, nullptr);
+            }
+        } else {
+            if (instrument) {
+                k_tp2_moe_gu_silu_q8_pf<GGML_TYPE_Q8_0, true><<<dim3(experts, 8), 256>>>
+                    (raw_exps.ptr, active.ptr, nact.ptr, offsets.ptr, sorted_tok.ptr, sorted_slot.ptr,
+                     gux.ptr, raw_canon.ptr, GU_RB, UP_OFF,
+                     raw_prod_g.ptr, raw_prod_u.ptr, raw_prod_v.ptr);
+            } else {
+                k_tp2_moe_gu_silu_q8_pf<GGML_TYPE_Q8_0, false><<<dim3(experts, 8), 256>>>
+                    (raw_exps.ptr, active.ptr, nact.ptr, offsets.ptr, sorted_tok.ptr, sorted_slot.ptr,
+                     gux.ptr, raw_canon.ptr, GU_RB, UP_OFF,
+                     nullptr, nullptr, nullptr);
+            }
+        }
+        if (instrument) {
+            k_tp2_moe_gu_silu_s8tc_stile<GGML_TYPE_Q8_0, 36, true><<<3, 256>>>
+                (stile_exps.ptr, active.ptr, nact.ptr, offsets.ptr, sorted_tok.ptr, sorted_slot.ptr,
+                 gux.ptr, stile_canon.ptr, UP_OFF, t1_mode ? 1 : 0,
+                 prod_g.ptr, prod_u.ptr, prod_v.ptr);
+        } else {
+            k_tp2_moe_gu_silu_s8tc_stile<GGML_TYPE_Q8_0, 36, false><<<3, 256>>>
+                (stile_exps.ptr, active.ptr, nact.ptr, offsets.ptr, sorted_tok.ptr, sorted_slot.ptr,
+                 gux.ptr, stile_canon.ptr, UP_OFF, t1_mode ? 1 : 0,
+                 nullptr, nullptr, nullptr);
+        }
+        k_gu_oracle<false><<<dim3(count, 8), 256>>>
+            (raw_exps.ptr, sorted_exp.ptr, sorted_tok.ptr, sorted_slot.ptr, gux.ptr, raw_oracle_canon.ptr,
+             UP_OFF, t1_mode ? 1 : 0, raw_glo.ptr, raw_ghi.ptr, raw_ulo.ptr, raw_uhi.ptr,
+             raw_g.ptr, raw_u.ptr, raw_v.ptr);
+        k_gu_oracle<true><<<dim3(count, 8), 256>>>
+            (stile_exps.ptr, sorted_exp.ptr, sorted_tok.ptr, sorted_slot.ptr, gux.ptr, stile_oracle_canon.ptr,
+             UP_OFF, t1_mode ? 1 : 0, stile_glo.ptr, stile_ghi.ptr, stile_ulo.ptr, stile_uhi.ptr,
+             stile_g.ptr, stile_u.ptr, stile_v.ptr);
+        Q8_CHECK(cudaGetLastError());
+        Q8_CHECK(cudaDeviceSynchronize());
+
+        // Both production and oracle buffers start with the same sentinel.
+        // Require the independent oracle to overwrite it, otherwise a common
+        // no-op/launch-geometry failure could make every equality check pass.
+        const std::vector<block_q8_1> raw_oracle_h = raw_oracle_canon.to_host();
+        const uint8_t* raw_oracle_bytes = reinterpret_cast<const uint8_t*>(raw_oracle_h.data());
+        long long non_sentinel = 0;
+        for (size_t i = 0; i < raw_oracle_h.size() * sizeof(block_q8_1); ++i)
+            non_sentinel += raw_oracle_bytes[i] != 0xa5;
+        std::printf("STAGE GU.raw-oracle.non-sentinel-bytes=%lld\n", non_sentinel);
+
+        ok &= non_sentinel > 0;
+
+        check_floats("GU.khalf.g.lo.raw-vs-stile-oracle", raw_glo, stile_glo);
+        check_floats("GU.khalf.g.hi.raw-vs-stile-oracle", raw_ghi, stile_ghi);
+        check_floats("GU.khalf.u.lo.raw-vs-stile-oracle", raw_ulo, stile_ulo);
+        check_floats("GU.khalf.u.hi.raw-vs-stile-oracle", raw_uhi, stile_uhi);
+        check_floats("GU.fp32.g.raw-oracle-vs-stile-oracle", raw_g, stile_g);
+        check_floats("GU.fp32.u.raw-oracle-vs-stile-oracle", raw_u, stile_u);
+        check_floats("GU.bf16.raw-oracle-vs-stile-oracle", raw_v, stile_v);
+        if (instrument) {
+            check_floats("GU.fp32.g.raw-production-vs-raw-oracle", raw_prod_g, raw_g);
+            check_floats("GU.fp32.u.raw-production-vs-raw-oracle", raw_prod_u, raw_u);
+            check_floats("GU.fp32.g.stile-production-vs-stile-oracle", prod_g, stile_g);
+            check_floats("GU.fp32.u.stile-production-vs-stile-oracle", prod_u, stile_u);
+            check_floats("GU.fp32.g.raw-production-vs-stile-production", raw_prod_g, prod_g);
+            check_floats("GU.fp32.u.raw-production-vs-stile-production", raw_prod_u, prod_u);
+            check_floats("GU.bf16.raw-production-vs-raw-oracle", raw_prod_v, raw_v);
+            check_floats("GU.bf16.stile-production-vs-stile-oracle", prod_v, stile_v);
+            check_floats("GU.bf16.raw-production-vs-stile-production", raw_prod_v, prod_v);
+        }
+        check_blocks("GU.q8_1.raw-production-vs-raw-oracle", raw_canon, raw_oracle_canon);
+        check_blocks("GU.q8_1.stile-production-vs-stile-oracle", stile_canon, stile_oracle_canon);
+        check_blocks("GU.q8_1.raw-production-vs-stile-production", raw_canon, stile_canon);
+    };
+
+    run_gu(t1_fixture);
+
+    // Feed the production canonical GU output through sorted merge/scatter.
+    // In the B=1 fixture this is specifically the raw-T1 -> grouped-exchange
+    // handoff used when raw GU is paired with newly enabled stile DN. The
+    // simulated inbox contains the peer's canonical half at sequence slot 1.
+    const std::vector<block_q8_1> local_h = raw_canon.to_host();
+    std::vector<block_q8_1> peer_h(canon_n);
+    uint8_t* peer_bytes = reinterpret_cast<uint8_t*>(peer_h.data());
+    for (size_t i = 0; i < peer_h.size() * sizeof(block_q8_1); ++i)
+        peer_bytes[i] = (uint8_t)(37 * i + 11);
+    if (peer_h.size() * sizeof(block_q8_1) > TP2_INBOX_SLOT_BYTES) std::abort();
+    std::vector<uint8_t> inbox_h(2 * TP2_INBOX_SLOT_BYTES, 0xa5);
+    std::memcpy(inbox_h.data() + TP2_INBOX_SLOT_BYTES, peer_h.data(),
+                peer_h.size() * sizeof(block_q8_1));
+    DeviceArray<uint8_t> inbox(inbox_h.size());
+    inbox.from_host(inbox_h);
+    const uint64_t seq_h = 1;
+    DeviceArray<uint64_t> cur_seq(1);
+    cur_seq.from_host(&seq_h);
+    DeviceArray<block_q8_1> merged((size_t)count * 16);
+    for (int rank = 0; rank < 2; ++rank) {
+        merged.set_bytes(0x5a);
+        k_tp2_gu_merge_scatter<<<count, 128>>>
+            (raw_canon.ptr, inbox.ptr, cur_seq.ptr, sorted_tok.ptr, sorted_slot.ptr,
+             merged.ptr, t1_fixture ? 1 : count, count, 0, rank);
+        Q8_CHECK(cudaGetLastError());
+        Q8_CHECK(cudaDeviceSynchronize());
+        std::vector<block_q8_1> expected((size_t)count * 16);
+        for (int pos = 0; pos < count; ++pos) {
+            const size_t assign = (size_t)tok_h[pos] * 8 + slot_h[pos];
+            for (int blk = 0; blk < 16; ++blk) {
+                const int half = blk >> 3;
+                const std::vector<block_q8_1>& src = (half == rank) ? local_h : peer_h;
+                expected[(size_t)pos * 16 + blk] = src[assign * 8 + (blk & 7)];
+            }
+        }
+        const long long n = byte_mismatches(merged.to_host(), expected);
+        std::printf("STAGE GU.merge_scatter.rank%d.sorted-from-canonical mismatches=%lld\n", rank, n);
+        ok &= n == 0;
+    }
+
+    const size_t part_n = (size_t)count * 8 * HIDDEN_SIZE;
+    DeviceArray<float> raw_part(part_n), stile_part(part_n), raw_oracle_part(part_n);
+    DeviceArray<float> stile_oracle_part(part_n), t1_part(part_n);
+    raw_part.set_bytes(0xa5); stile_part.set_bytes(0xa5);
+    raw_oracle_part.set_bytes(0xa5); stile_oracle_part.set_bytes(0xa5); t1_part.set_bytes(0xa5);
+    k_moe_down_grouped<GGML_TYPE_Q8_0><<<dim3(experts, 128), 128>>>
+        (raw_exps.ptr, active.ptr, nact.ptr, offsets.ptr, sorted_tok.ptr, sorted_slot.ptr,
+         topkw.ptr, dnx.ptr, raw_part.ptr, DN_RB, DN_OFF);
+    k_tp2_moe_down_s8tc_stile<GGML_TYPE_Q8_0><<<3, 128>>>
+        (stile_exps.ptr, active.ptr, nact.ptr, offsets.ptr, sorted_tok.ptr, sorted_slot.ptr,
+         topkw.ptr, dnx.ptr, stile_part.ptr, DN_OFF);
+    k_dn_oracle<false><<<dim3(count, 128), 128>>>
+        (raw_exps.ptr, sorted_exp.ptr, sorted_tok.ptr, sorted_slot.ptr, topkw.ptr, dnx.ptr, raw_oracle_part.ptr, DN_OFF);
+    k_dn_oracle<true><<<dim3(count, 128), 128>>>
+        (stile_exps.ptr, sorted_exp.ptr, sorted_tok.ptr, sorted_slot.ptr, topkw.ptr, dnx.ptr, stile_oracle_part.ptr, DN_OFF);
+    if (t1_fixture) {
+        k_moe_down_t1<GGML_TYPE_Q8_0><<<dim3(8, 128), 128>>>
+            (raw_exps.ptr, topk_ids.ptr, topkw.ptr, dnx_t1.ptr, t1_part.ptr, DN_RB, DN_OFF);
+    }
+    Q8_CHECK(cudaGetLastError());
+    Q8_CHECK(cudaDeviceSynchronize());
+    const std::vector<float> raw_dn_oracle_h = raw_oracle_part.to_host();
+    long long dn_non_sentinel = 0;
+    for (float v : raw_dn_oracle_h)
+        dn_non_sentinel += sm75_test::copy_bits<uint32_t>(v) != 0xa5a5a5a5u;
+    std::printf("STAGE DN.raw-oracle.non-sentinel-values=%lld\n", dn_non_sentinel);
+    ok &= dn_non_sentinel > 0;
+    check_floats("DN.part8.raw-oracle-vs-stile-oracle", raw_oracle_part, stile_oracle_part);
+    check_floats("DN.part8.raw-production-vs-raw-oracle", raw_part, raw_oracle_part);
+    check_floats("DN.part8.stile-production-vs-stile-oracle", stile_part, stile_oracle_part);
+    check_floats("DN.part8.raw-production-vs-stile-production", raw_part, stile_part);
+    if (t1_fixture) {
+        check_floats("DN.part8.raw-t1-vs-raw-oracle", t1_part, raw_oracle_part);
+        check_floats("DN.part8.raw-t1-vs-raw-grouped", t1_part, raw_part);
+        check_floats("DN.part8.raw-t1-vs-stile-production", t1_part, stile_part);
+    }
+    return ok;
+}
+
+} // namespace
+
+int main() {
+    cudaDeviceProp prop{};
+    Q8_CHECK(cudaGetDeviceProperties(&prop, 0));
+    if (prop.major != 7 || prop.minor != 5) {
+        std::fprintf(stderr, "Expected sm_75 on device 0, found sm_%d%d\n", prop.major, prop.minor);
+        return 2;
+    }
+    Q8_CHECK(cudaSetDevice(0));
+    const int counts[] = {1, 2, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65};
+    bool ok = true;
+    int cases = 0;
+    for (int edge = 0; edge <= 1; ++edge) {
+        for (int count : counts) {
+            ok &= run_count(count, edge != 0);
+            ++cases;
+        }
+        ok &= run_count(8, edge != 0, true);
+        ++cases;
+    }
+    // Stage diagnostics use instrumented instantiations only for selected
+    // fixtures; every case above already tested the normal production path.
+    ok &= run_count(8, false, false, true); ++cases;
+    ok &= run_count(7, true, false, true); ++cases;
+    ok &= run_count(8, false, true, true); ++cases;
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: TP2 Q8_0 stile parity (cases=%d)\n", cases);
+        return 1;
+    }
+    std::printf("PASS: TP2 Q8_0 stile parity (cases=%d, production counts=1..65, multi-expert, selected debug stages)\n", cases);
+    return 0;
+}

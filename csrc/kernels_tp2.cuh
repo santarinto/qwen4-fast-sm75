@@ -1522,7 +1522,20 @@ __global__ void __launch_bounds__(128) k_tp2_gu_merge_scatter(
 // Local expert blobs are repacked in-place with the same 16-row stile layout as
 // the full engine; the only difference is the work mapping (local 256 GU rows
 // -> 8 blocks of 32; local 1024 DN rows -> 16 tiles of 64).
-template<int GTYPE, int SSTRIDE = 36>
+// CUDA 13.0 ptxas needs different live-range placement at the same 80-register
+// cap: sm_86+ spills expert metadata in the compact form, while sm_75 spills the
+// outer induction variable when all metadata is shared.  Keep the three-CTA
+// launch bound on every target and share metadata only where the target needs it.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860
+#define Q4TP2_GU_SHARED_EXPERT_METADATA 1
+#define Q4TP2_GU_START s_start
+#define Q4TP2_GU_CNT s_cnt
+#else
+#define Q4TP2_GU_SHARED_EXPERT_METADATA 0
+#define Q4TP2_GU_START start
+#define Q4TP2_GU_CNT cnt
+#endif
+template<int GTYPE, int SSTRIDE = 36, bool DEBUG = false>
 __global__ void __launch_bounds__(256, 3) k_tp2_moe_gu_silu_s8tc_stile(
     const uint8_t* const* __restrict__ exp_ptrs,
     const int* __restrict__ active_exps,
@@ -1532,8 +1545,117 @@ __global__ void __launch_bounds__(256, 3) k_tp2_moe_gu_silu_s8tc_stile(
     const int* __restrict__ sorted_slot,
     const block_q8_1* __restrict__ x_q8,
     block_q8_1* __restrict__ canon_out,
-    size_t up_off
+    size_t up_off,
+    int raw_t1_epilogue,
+    float* __restrict__ dbg_g,
+    float* __restrict__ dbg_u,
+    float* __restrict__ dbg_v
 ) {
+    if constexpr (GTYPE == GGML_TYPE_Q8_0) {
+        int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+        int gid = lane >> 2, gth = lane & 3;
+        int wid_r  = wid & 1;
+        int wid_gu = (wid >> 1) & 1;
+        int wid_k  = wid >> 2; // selects one of two adjacent output blocks
+
+        __shared__ int   s_tok[8];
+        __shared__ int   s_total_work;
+#if Q4TP2_GU_SHARED_EXPERT_METADATA
+        __shared__ int   s_exp_id, s_start, s_cnt;
+#endif
+        __shared__ float s_g[2][8][SSTRIDE];
+        __shared__ float s_u[2][8][SSTRIDE];
+
+        int t0 = 2 * gth + 0, t1 = 2 * gth + 1;
+        // Publish the CTA-uniform trip count once.  Keeping it live in a
+        // register across the raw-order MMA loop makes sm_80 ptxas spill loop
+        // metadata; this read-only copy preserves the 80-register launch bound.
+        if (tid == 0) s_total_work = n_active_ptr[0] * 8;
+        __syncthreads();
+        for (int work0 = blockIdx.x * 2; work0 < s_total_work; work0 += gridDim.x * 2) {
+            int act_idx = work0 >> 3;
+            int blk0 = work0 & 7; // even; work0+1 is in the same expert
+#if Q4TP2_GU_SHARED_EXPERT_METADATA
+            if (tid == 0) {
+                int exp_id = active_exps[act_idx];
+                s_exp_id = exp_id;
+                s_start = exp_offsets[exp_id];
+                s_cnt = exp_offsets[exp_id + 1] - s_start;
+            }
+            __syncthreads();
+            if (s_cnt <= 0) {
+                // Match the metadata barrier even when no chunk barrier runs.
+                __syncthreads();
+                continue;
+            }
+#else
+            int exp_id = active_exps[act_idx];
+            int start = exp_offsets[exp_id];
+            int cnt = exp_offsets[exp_id + 1] - start;
+            if (cnt <= 0) continue;
+#endif
+
+            int blk = blk0 + wid_k;
+#if !Q4TP2_GU_SHARED_EXPERT_METADATA
+            const uint8_t* base = exp_ptrs[exp_id] + (wid_gu ? up_off : 0);
+#endif
+            int st0 = (blk * 2 + wid_r) * 8;
+            for (int chunk = 0; chunk < Q4TP2_GU_CNT; chunk += 8) {
+                int m = min(8, Q4TP2_GU_CNT - chunk);
+                if (tid < m) s_tok[tid] = sorted_tok[Q4TP2_GU_START + chunk + tid];
+                __syncthreads();
+#if Q4TP2_GU_SHARED_EXPERT_METADATA
+                // End the base-pointer live range before the MMA barrier.
+                const uint8_t* base = exp_ptrs[s_exp_id] + (wid_gu ? up_off : 0);
+#endif
+
+                int tok_g = (gid < m) ? s_tok[gid] : 0;
+                int tok_0 = (t0 < m) ? s_tok[t0] : 0;
+                int tok_1 = (t1 < m) ? s_tok[t1] : 0;
+                const block_q8_1* xg = x_q8 + (size_t)tok_g * 64;
+                const block_q8_1* x0 = x_q8 + (size_t)tok_0 * 64;
+                const block_q8_1* x1 = x_q8 + (size_t)tok_1 * 64;
+
+                float acc[4] = {};
+                stile_q8_0_gu_raw_order(base, st0, m, lane, gid, gth, t0, t1,
+                                        xg, x0, x1, acc);
+                float (*dst_sm)[SSTRIDE] = wid_gu ? s_u[wid_k] : s_g[wid_k];
+                int lr0 = wid_r * 16 + gid, lr1 = lr0 + 8;
+                if (t0 < m) { dst_sm[t0][lr0] = acc[0]; dst_sm[t0][lr1] = acc[2]; }
+                if (t1 < m) { dst_sm[t1][lr0] = acc[1]; dst_sm[t1][lr1] = acc[3]; }
+                __syncthreads();
+
+                #pragma unroll
+                for (int rep = 0; rep < 2; ++rep) {
+                    int ep = wid + rep * 8;
+                    int sblk = ep & 1;
+                    int t = ep >> 1;
+                    if (t < m) {
+                        float g = s_g[sblk][t][lane];
+                        float u = s_u[sblk][t][lane];
+                        int pos = Q4TP2_GU_START + chunk + t;
+                        int tok = sorted_tok[pos];
+                        int slot = sorted_slot[pos];
+                        int out_blk = blk0 + sblk;
+                        block_q8_1* dst = canon_out + ((size_t)tok * 8 + slot) * 8 + out_blk;
+                        if constexpr (DEBUG) {
+                            if (dbg_g != nullptr && dbg_u != nullptr && dbg_v != nullptr) {
+                                size_t di = ((size_t)tok * 8 + slot) * 256 +
+                                            (size_t)out_blk * 32 + lane;
+                                dbg_g[di] = g;
+                                dbg_u[di] = u;
+                                float sg = raw_t1_epilogue ? silu_f32(g) : silu_bitexact_f32(g);
+                                dbg_v[di] = __bfloat162float(__float2bfloat16(sg * u));
+                            }
+                        }
+                        if (raw_t1_epilogue) stile_gu_silu_q8_epilogue_raw_t1(g, u, dst, lane);
+                        else                 stile_gu_silu_q8_epilogue_exact(g, u, dst, lane);
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    } else {
     int n_act = n_active_ptr[0];
     int total_work = n_act * 8; // local half: 8 blocks of 32 output channels
     int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
@@ -1597,7 +1719,12 @@ __global__ void __launch_bounds__(256, 3) k_tp2_moe_gu_silu_s8tc_stile(
             __syncthreads();
         }
     }
+    }
 }
+
+#undef Q4TP2_GU_CNT
+#undef Q4TP2_GU_START
+#undef Q4TP2_GU_SHARED_EXPERT_METADATA
 
 template<int GTYPE>
 __global__ void __launch_bounds__(128) k_tp2_moe_down_s8tc_stile(
@@ -1651,9 +1778,14 @@ __global__ void __launch_bounds__(128) k_tp2_moe_down_s8tc_stile(
             const block_q8_1* x1 = inter_q8 + (size_t)(start + chunk + min(t1,  m - 1)) * 16;
 
             float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            #pragma unroll
-            for (int kbx = 0; kbx < 2; ++kbx) {
-                stile_kbx_mma_1x8<GTYPE>(base, st0 + kbx, kbx, m, lane, gid, gth, t0, t1, xg, x0, x1, acc);
+            if constexpr (GTYPE == GGML_TYPE_Q8_0) {
+                stile_q8_0_dn_raw_order(base, st0, m, lane, gid, gth, t0, t1,
+                                        xg, x0, x1, acc);
+            } else {
+                #pragma unroll
+                for (int kbx = 0; kbx < 2; ++kbx) {
+                    stile_kbx_mma_1x8<GTYPE>(base, st0 + kbx, kbx, m, lane, gid, gth, t0, t1, xg, x0, x1, acc);
+                }
             }
 
             if (t0 < m) {
@@ -1675,13 +1807,29 @@ __global__ void __launch_bounds__(128) k_tp2_moe_down_s8tc_stile(
 
 
 // ---------------- TP2 raw MoE GU kernels writing canonical (tok,slot) directly ----------------
-template<int GU_TYPE>
+// Test-only instrumentation is compiled out unless DEBUG is explicitly true.
+__device__ __forceinline__ void tp2_gu_debug_dump(
+    float g, float u, size_t assign, int row, bool raw_t1,
+    float* __restrict__ dbg_g, float* __restrict__ dbg_u, float* __restrict__ dbg_v
+) {
+    if (dbg_g == nullptr || dbg_u == nullptr || dbg_v == nullptr) return;
+    const size_t di = assign * 256 + (size_t)row;
+    dbg_g[di] = g;
+    dbg_u[di] = u;
+    const float sg = raw_t1 ? silu_f32(g) : silu_bitexact_f32(g);
+    dbg_v[di] = __bfloat162float(__float2bfloat16(sg * u));
+}
+
+template<int GU_TYPE, bool DEBUG = false>
 __global__ void __launch_bounds__(256) k_tp2_moe_gu_silu_q8_t1(
     const uint8_t* const* __restrict__ exp_ptrs, // [256] device/UVA pointers!
     const int* __restrict__ topk_ids,            // [8]
     const block_q8_1* __restrict__ x_q8,         // [64] (2048/32)
     block_q8_1* __restrict__ canon_out,          // canonical [B,8 slots,8 blocks]
-    size_t gu_row_bytes, size_t up_off
+    size_t gu_row_bytes, size_t up_off,
+    float* __restrict__ dbg_g = nullptr,
+    float* __restrict__ dbg_u = nullptr,
+    float* __restrict__ dbg_v = nullptr
 ) {
     int k   = blockIdx.x;       // 0..7
     int blk = blockIdx.y;       // 0..15 (each blk = 32 output rows = 1 block_q8_1!)
@@ -1713,6 +1861,12 @@ __global__ void __launch_bounds__(256) k_tp2_moe_gu_silu_q8_t1(
         float u = warp_reduce_sum(au[0]);
         if (lane == 0) {
             s_act[r] = __bfloat162float(__float2bfloat16(silu_f32(g) * u));
+            if constexpr (DEBUG) {
+                // This kernel is B=1-only: canonical (tok=0, slot=k), so the
+                // canonical assignment index is exactly k (not sorted position).
+                tp2_gu_debug_dump(g, u, (size_t)k, blk * 32 + r, true,
+                                  dbg_g, dbg_u, dbg_v);
+            }
         }
     }
     __syncthreads();
@@ -1733,7 +1887,7 @@ __global__ void __launch_bounds__(256) k_tp2_moe_gu_silu_q8_t1(
 }
 
 
-template<int GU_TYPE>
+template<int GU_TYPE, bool DEBUG = false>
 __global__ void __launch_bounds__(256) k_tp2_moe_gu_silu_q8_pf(
     const uint8_t* const* __restrict__ exp_ptrs,
     const int* __restrict__ active_exps,
@@ -1743,7 +1897,10 @@ __global__ void __launch_bounds__(256) k_tp2_moe_gu_silu_q8_pf(
     const int* __restrict__ sorted_slot,
     const block_q8_1* __restrict__ x_q8,
     block_q8_1* __restrict__ canon_out,
-    size_t gu_row_bytes, size_t up_off
+    size_t gu_row_bytes, size_t up_off,
+    float* __restrict__ dbg_g = nullptr,
+    float* __restrict__ dbg_u = nullptr,
+    float* __restrict__ dbg_v = nullptr
 ) {
     int act_idx = blockIdx.x;
     if (act_idx >= n_active_ptr[0]) return;
@@ -1786,7 +1943,15 @@ __global__ void __launch_bounds__(256) k_tp2_moe_gu_silu_q8_pf(
                     dot256_sub8_typed<GU_TYPE, 1>(up, kbx, sub8, &s_x[0][0], 64, au);
                 }
                 float g = warp_reduce_sum(ag[0]), u = warp_reduce_sum(au[0]);
-                if (lane == 0) s_act[0][r] = __bfloat162float(__float2bfloat16(silu_bitexact_f32(g) * u));
+                if (lane == 0) {
+                    s_act[0][r] = __bfloat162float(__float2bfloat16(silu_bitexact_f32(g) * u));
+                    if constexpr (DEBUG) {
+                        int pos = start + chunk;
+                        size_t assign = (size_t)sorted_tok[pos] * 8 + sorted_slot[pos];
+                        tp2_gu_debug_dump(g, u, assign, blk * 32 + r, false,
+                                          dbg_g, dbg_u, dbg_v);
+                    }
+                }
             } else if (m == 2) {
                 float ag[2] = {0.0f, 0.0f}, au[2] = {0.0f, 0.0f};
                 #pragma unroll
@@ -1797,7 +1962,15 @@ __global__ void __launch_bounds__(256) k_tp2_moe_gu_silu_q8_pf(
                 #pragma unroll
                 for (int t = 0; t < 2; ++t) {
                     float g = warp_reduce_sum(ag[t]), u = warp_reduce_sum(au[t]);
-                    if (lane == 0) s_act[t][r] = __bfloat162float(__float2bfloat16(silu_bitexact_f32(g) * u));
+                    if (lane == 0) {
+                        s_act[t][r] = __bfloat162float(__float2bfloat16(silu_bitexact_f32(g) * u));
+                        if constexpr (DEBUG) {
+                            int pos = start + chunk + t;
+                            size_t assign = (size_t)sorted_tok[pos] * 8 + sorted_slot[pos];
+                            tp2_gu_debug_dump(g, u, assign, blk * 32 + r, false,
+                                              dbg_g, dbg_u, dbg_v);
+                        }
+                    }
                 }
             } else if (m <= 4) {
                 float ag[4] = {0,0,0,0}, au[4] = {0,0,0,0};
@@ -1809,7 +1982,15 @@ __global__ void __launch_bounds__(256) k_tp2_moe_gu_silu_q8_pf(
                 #pragma unroll
                 for (int t = 0; t < 4; ++t) {
                     float g = warp_reduce_sum(ag[t]), u = warp_reduce_sum(au[t]);
-                    if (lane == 0 && t < m) s_act[t][r] = __bfloat162float(__float2bfloat16(silu_bitexact_f32(g) * u));
+                    if (lane == 0 && t < m) {
+                        s_act[t][r] = __bfloat162float(__float2bfloat16(silu_bitexact_f32(g) * u));
+                        if constexpr (DEBUG) {
+                            int pos = start + chunk + t;
+                            size_t assign = (size_t)sorted_tok[pos] * 8 + sorted_slot[pos];
+                            tp2_gu_debug_dump(g, u, assign, blk * 32 + r, false,
+                                              dbg_g, dbg_u, dbg_v);
+                        }
+                    }
                 }
             } else if constexpr (GU_TYPE == GGML_TYPE_IQ3_S || GU_TYPE == GGML_TYPE_IQ2_XS) {
                 // Keep only four gate/up accumulator pairs live during weight unpack.
@@ -1825,8 +2006,15 @@ __global__ void __launch_bounds__(256) k_tp2_moe_gu_silu_q8_pf(
                     #pragma unroll
                     for (int t = 0; t < 4; ++t) {
                         float g = warp_reduce_sum(ag[t]), u = warp_reduce_sum(au[t]);
-                        if (lane == 0 && first + t < m)
+                        if (lane == 0 && first + t < m) {
                             s_act[first + t][r] = __bfloat162float(__float2bfloat16(silu_bitexact_f32(g) * u));
+                            if constexpr (DEBUG) {
+                                int pos = start + chunk + first + t;
+                                size_t assign = (size_t)sorted_tok[pos] * 8 + sorted_slot[pos];
+                                tp2_gu_debug_dump(g, u, assign, blk * 32 + r, false,
+                                                  dbg_g, dbg_u, dbg_v);
+                            }
+                        }
                     }
                 }
             } else {
@@ -1839,7 +2027,15 @@ __global__ void __launch_bounds__(256) k_tp2_moe_gu_silu_q8_pf(
                 #pragma unroll
                 for (int t = 0; t < 8; ++t) {
                     float g = warp_reduce_sum(ag[t]), u = warp_reduce_sum(au[t]);
-                    if (lane == 0 && t < m) s_act[t][r] = __bfloat162float(__float2bfloat16(silu_bitexact_f32(g) * u));
+                    if (lane == 0 && t < m) {
+                        s_act[t][r] = __bfloat162float(__float2bfloat16(silu_bitexact_f32(g) * u));
+                        if constexpr (DEBUG) {
+                            int pos = start + chunk + t;
+                            size_t assign = (size_t)sorted_tok[pos] * 8 + sorted_slot[pos];
+                            tp2_gu_debug_dump(g, u, assign, blk * 32 + r, false,
+                                              dbg_g, dbg_u, dbg_v);
+                        }
+                    }
                 }
             }
         }
