@@ -53,3 +53,7 @@ Saved 2× NVLink TP2 short3-panel records (Q4SM-51):
 - [Q8_0 TP2 stile short3 panel](q4sm51-q8-tp2-stile.json): base / `gu` /
   `gu+dn` measurements, deltas and Gate A parity for the PR #36 Q8_0 stile
   path (base Q8_0 pack, not the Uncensored fine-tune).
+- [Q6_K TP2 stile short3 panel](q4sm51-q6-tp2-stile.json): base / `gu` /
+  `gu+dn` measurements, deltas, coverage, memcheck and Gate A parity for the
+  PR #40 Q6_K stile path; `gu+dn` is the default on TP2 after the follow-up
+  (disable with `Q4SM_TP2_Q6_STILE=0`).

@@ -44,7 +44,7 @@ Baseline cells are the saved 2× llama.cpp / project-maya records at the matched
 |---|---:|---:|
 | Qwen4 UD-Q4_K_XL (heavy offload) | 2510.2 / 67.6 (llama.cpp 2×) | TBD |
 | Qwen4 UD-Q5_K_XL (heavy offload) | 2476.0 / 67.1 (llama.cpp 2×) | TBD |
-| Qwen4 UD-Q6_K (heavy offload) | 2486.2 / 66.6 (llama.cpp 2×) | 1188.5 / 186.4 / 442.8 |
+| Qwen4 UD-Q6_K (heavy offload) | 2486.2 / 66.6 (llama.cpp 2×) | 1191.0 → 1358.3 / 186.3 → 199.9 / 443.0 → 482.6 (`0` → default `gu+dn`) |
 | Qwen4 Q8_0 (base pack, PR #36) | — (2× baseline row is the Uncensored-Q8_0 fine-tune) | 1264.7 → 1383.9 / 183.0 → 188.2 / 443.5 → 462.9 (base → `gu+dn`) |
 | Qwen4 Uncensored-Q8_0 (fine-tune) | 2403.5 / 65.5 (llama.cpp 2×) | TBD |
 | GLM-5.3-Flash-Q2_K_S | 108.8 / 10.7 (llama.cpp 2×) | TBD |
@@ -53,7 +53,7 @@ Baseline cells are the saved 2× llama.cpp / project-maya records at the matched
 | DeepSeek-V4.1-Flash UD-IQ1_S | 91.8 / 8.9 (llama.cpp 2×) | TBD |
 | DeepSeek-V4.1-Flash UD-IQ1_M | 90.1 / 8.5 (llama.cpp 2×) | TBD |
 
-Baseline Prefill/Decode are tok/s means across the 2K and 4K cells (32 generated tokens, llama.cpp `-ctk q8_0 -ctv q8_0`, 1 warm-up + 3 measured runs); HY4-IQ2_S and Maya-M-IQ2_S were measured with project-maya v1.1.85. Ours cells: UD-Q6_K and Q8_0 TP2 numbers are from the short3 panel (`panel-engine_rc5-v1`, 14 prompts × 3 rounds = 42 measured responses, `max_new=128`, greedy, INT8 KV, BF16 PLE, DFlash2). The Q8_0 row is the base `Qwen4-35B-A3B-Q8_0` pack, not the Uncensored-Q8_0 fine-tune; arrows show `Q4SM_TP2_Q8_STILE=0` (base) → `gu+dn` from PR #36: prefill 1264.7 → 1383.9 tok/s (+9.4%), decode 183.0 → 188.2 tok/s (+2.8%), E2E 443.5 → 462.9 tok/s (+4.4%), avg_accept 2.8638 unchanged ([saved record](benchmarks/sm75/q4sm51-q8-tp2-stile.json)). UD-Q6_K and the UD-IQ4_XS control (1778.5 / 220.0 / 552.5 prefill / decode / E2E) are from PR #34 Stage B.1.1 on the same short3 panel ([saved record](benchmarks/sm75/q4sm51-tp2-stage-b1-1.json)); `TBD` rows have no 2× engine measurement yet.
+Baseline Prefill/Decode are tok/s means across the 2K and 4K cells (32 generated tokens, llama.cpp `-ctk q8_0 -ctv q8_0`, 1 warm-up + 3 measured runs); HY4-IQ2_S and Maya-M-IQ2_S were measured with project-maya v1.1.85. Ours cells: UD-Q6_K and Q8_0 TP2 numbers are from the short3 panel (`panel-engine_rc5-v1`, 14 prompts × 3 rounds = 42 measured responses, `max_new=128`, greedy, INT8 KV, BF16 PLE, DFlash2). The Q8_0 row is the base `Qwen4-35B-A3B-Q8_0` pack, not the Uncensored-Q8_0 fine-tune; arrows show `Q4SM_TP2_Q8_STILE=0` (base) → `gu+dn` from PR #36: prefill 1264.7 → 1383.9 tok/s (+9.4%), decode 183.0 → 188.2 tok/s (+2.8%), E2E 443.5 → 462.9 tok/s (+4.4%), avg_accept 2.8638 unchanged ([saved record](benchmarks/sm75/q4sm51-q8-tp2-stile.json)). The UD-Q6_K row is PR #40 on the same panel and protocol: arrows show `Q4SM_TP2_Q6_STILE=0` (base) → `gu+dn` — prefill 1191.0 → 1358.3 tok/s (+14.1%), decode 186.3 → 199.9 tok/s (+7.3%), E2E 443.0 → 482.6 tok/s (+8.9%), avg_accept 2.9911 unchanged ([saved record](benchmarks/sm75/q4sm51-q6-tp2-stile.json)); Q6_K stile `gu+dn` is enabled by default on TP2 after the PR #40 follow-up and can be disabled with `Q4SM_TP2_Q6_STILE=0` (`gu` and `gu+dn` remain explicit overrides). The UD-IQ4_XS control (1778.5 / 220.0 / 552.5 prefill / decode / E2E) is from PR #34 Stage B.1.1 on the same short3 panel ([saved record](benchmarks/sm75/q4sm51-tp2-stage-b1-1.json)); `TBD` rows have no 2× engine measurement yet.
 
 ## Per-quant panel results (panel-engine_rc5-v1)
 
