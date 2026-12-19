@@ -305,6 +305,36 @@ install_missing_cuda_runtime_wheels() {
   echo "  Installing lightweight CUDA ${cuda_major} runtime wheels (${cublas_wheel}) into Python runtime..."
   "${py_bin}" -m pip install -q --prefer-binary "${cublas_wheel}" "${cudart_wheel}" 2>/dev/null || true
 }
+export_cuda_wheel_library_path() {
+  local py_bin="$1"
+  local dirs=""
+  dirs="$("${py_bin}" -c '
+import site
+from pathlib import Path
+try:
+    roots = list(site.getsitepackages())
+except Exception:
+    roots = []
+try:
+    roots.append(site.getusersitepackages())
+except Exception:
+    pass
+seen = []
+for sp in roots:
+    nv = Path(sp) / "nvidia"
+    if nv.is_dir():
+        for d in sorted(nv.glob("*/lib")):
+            if d.is_dir() and str(d) not in seen:
+                seen.append(str(d))
+print(":".join(seen))
+' 2>/dev/null || true)"
+  [[ -n "${dirs}" ]] || return 0
+  if [[ -n "${LD_LIBRARY_PATH:-}" ]]; then
+    export LD_LIBRARY_PATH="${dirs}:${LD_LIBRARY_PATH}"
+  else
+    export LD_LIBRARY_PATH="${dirs}"
+  fi
+}
 # --- End CUDA runtime wheel fallback ---
 
 install_prebuilt_archive() {
@@ -538,6 +568,7 @@ fi
 
 # Ensure CUDA runtime libraries are resolvable even without a system CUDA Toolkit
 install_missing_cuda_runtime_wheels "./${TARGET_BIN}" "${PY_BIN}"
+export_cuda_wheel_library_path "${PY_BIN}"
 
 # ----------------------------------------------------------------------------
 # Step 3: Zero-double-download resumable weights with aggregate GiB / MB/s / ETA!

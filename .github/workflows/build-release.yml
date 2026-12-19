@@ -76,9 +76,17 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist_win | Out-Null
           Copy-Item qwen4_fast_iq.exe dist_win\
           $cudaBin = Join-Path $env:CUDA_PATH "bin"
+          $cudaDllDirs = @((Join-Path $cudaBin "x64"), $cudaBin)
           foreach ($dll in @("cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll")) {
-            $p = Join-Path $cudaBin $dll
-            if (Test-Path $p) { Copy-Item $p dist_win\ }
+            $found = $null
+            foreach ($dir in $cudaDllDirs) {
+              $candidate = Join-Path $dir $dll
+              if (Test-Path $candidate) { $found = $candidate; break }
+            }
+            if (-not $found) {
+              throw "Required CUDA 13 runtime DLL not found: $dll (searched $($cudaDllDirs -join ', '))"
+            }
+            Copy-Item $found dist_win\
           }
           Compress-Archive -Path dist_win\* -DestinationPath qwen4_fast-windows-x86_64.zip -Force
 

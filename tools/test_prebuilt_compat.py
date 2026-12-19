@@ -1,10 +1,13 @@
 """CPU-only regression checks for refusing incompatible release binaries."""
+import io
+import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -95,8 +98,141 @@ class PrebuiltCompatibilityTests(unittest.TestCase):
         self.assertIn("cuda_13.5.1_windows_x86_64_network.exe", release)
         self.assertIn('"nvcc_13.5"', release)
         self.assertIn('"cudart_13.5"', release)
-        self.assertIn("cudart64_13.dll", release)
-        self.assertNotIn("Jimver/cuda-toolkit", release)
+        self.assertIn('Join-Path $cudaBin "x64"', release)
+        self.assertIn("Required CUDA 13 runtime DLL not found", release)
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_deploy_exports_cuda_wheel_library_path(self):
+        source = (ROOT / "deploy.sh").read_text()
+        start = source.index("# --- CUDA runtime wheel fallback")
+        end = source.index("# --- End CUDA runtime wheel fallback ---") + len("# --- End CUDA runtime wheel fallback ---")
+        snippet = source[start:end]
+        with tempfile.TemporaryDirectory() as td:
+            temp = Path(td)
+            fake_py = temp / "python"
+            fake_py.write_text('#!/bin/sh\nif [ "$1" = "-c" ]; then printf "%s" "$Q4SM_WHEEL_DIRS"; fi\n')
+            fake_py.chmod(0o755)
+            script = temp / "run.sh"
+            script.write_text(
+                "set -euo pipefail\n" + snippet +
+                '\nexport_cuda_wheel_library_path "$1"\nprintf "%s" "${LD_LIBRARY_PATH:-}"\n')
+            for existing, expected in (
+                ("", "/w/cublas/lib:/w/cudart/lib"),
+                ("/opt/cuda/lib", "/w/cublas/lib:/w/cudart/lib:/opt/cuda/lib"),
+            ):
+                with self.subTest(existing=existing):
+                    env = dict(os.environ, Q4SM_WHEEL_DIRS="/w/cublas/lib:/w/cudart/lib",
+                               LD_LIBRARY_PATH=existing)
+                    result = subprocess.run(["bash", str(script), str(fake_py)], env=env,
+                                            text=True, capture_output=True, timeout=15)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, expected)
+
+    def test_scaffold_runtime_provisioning_uses_ldd_major(self):
+        missing_13 = "libcublas.so.13 => not found\nlibcudart.so.13 => not found\n"
+        missing_12 = "libcublas.so.12 => not found\nlibcudart.so.12 => not found\n"
+        resolved = "libcublas.so.13 => /w/lib/libcublas.so.13\nlibcudart.so.13 => /w/lib/libcudart.so.13\n"
+        ok = subprocess.CompletedProcess([], 0, "", "")
+        cases = [
+            ("cuda13", [missing_13, resolved], ["nvidia-cublas", "nvidia-cuda-runtime"]),
+            ("cuda12", [missing_12, resolved], ["nvidia-cublas-cu12", "nvidia-cuda-runtime-cu12"]),
+            ("already-resolved", [resolved], None),
+        ]
+        for name, ldd_results, expected in cases:
+            with self.subTest(case=name), \
+                 patch.object(scaffold, "_cuda_wheel_lib_dirs", return_value=["/w/lib"]), \
+                 patch.object(scaffold, "_ldd_output", side_effect=ldd_results), \
+                 patch.object(scaffold.subprocess, "run", return_value=ok) as pip_run:
+                self.assertTrue(scaffold._ensure_binary_runtime_libs(Path("/tmp/staged_engine")))
+                if expected is None:
+                    pip_run.assert_not_called()
+                else:
+                    pip_run.assert_called_once()
+                    args = pip_run.call_args.args[0]
+                    self.assertIn("-m", args)
+                    self.assertIn("pip", args)
+                    self.assertEqual(args[-2:], expected)
+
+        with patch.object(scaffold, "_cuda_wheel_lib_dirs", return_value=["/w/lib"]), \
+             patch.object(scaffold, "_ldd_output", return_value=missing_13), \
+             patch.object(scaffold.subprocess, "run",
+                          return_value=subprocess.CompletedProcess([], 1, "", "No matching distribution")):
+            self.assertFalse(scaffold._ensure_binary_runtime_libs(Path("/tmp/staged_engine")))
+
+    def _run_scaffold_update(self, provision_ok):
+        class Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        with tempfile.TemporaryDirectory() as td:
+            temp = Path(td)
+            repo = temp / "repo"
+            repo.mkdir()
+            engine = repo / "qwen4_fast_iq"
+            engine.write_bytes(b"working engine")
+            archive = temp / "asset.tar.gz"
+            payload = b"new engine"
+            with tarfile.open(archive, "w:gz") as tf:
+                info = tarfile.TarInfo("qwen4_fast_iq")
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
+            archive_bytes = archive.read_bytes()
+            rel = {
+                "tag_name": "v9.9.9",
+                "published_at": "2026-01-01T00:00:00Z",
+                "html_url": "https://example.invalid/releases/v9.9.9",
+                "assets": [{
+                    "name": "asset.tar.gz",
+                    "size": len(archive_bytes),
+                    "browser_download_url": "https://example.invalid/asset.tar.gz",
+                }],
+            }
+            events = []
+            def fake_urlopen(req, timeout=None):
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                if url.endswith("/releases/latest"):
+                    return Resp(json.dumps(rel).encode())
+                return Resp(archive_bytes)
+            def fake_stop():
+                events.append(("stop", engine.read_bytes()))
+                return True
+            def fake_provision(candidate):
+                events.append(("provision", candidate.read_bytes(), engine.read_bytes()))
+                return provision_ok
+            state_file = temp / "state.json"
+            server_file = temp / "server.json"
+            with patch.object(scaffold, "_detect_doctor_gpu",
+                              return_value={"kind": "cuda", "cc_raw": "8.6", "iq_prebuilt_compatible": True}), \
+                 patch.object(scaffold, "_platform_release_asset_name", return_value="asset.tar.gz"), \
+                 patch.object(scaffold, "STATE_FILE", state_file), \
+                 patch.object(scaffold, "SERVER_FILE", server_file), \
+                 patch.object(scaffold.urllib.request, "urlopen", side_effect=fake_urlopen), \
+                 patch.object(scaffold, "probe_qwen4_health", return_value=("qwen4_fast", {"pid": 123})), \
+                 patch.object(scaffold, "stop_daemon", side_effect=fake_stop), \
+                 patch.object(scaffold, "_ensure_binary_runtime_libs", side_effect=fake_provision):
+                if provision_ok:
+                    scaffold.cmd_update(repo, [])
+                else:
+                    with self.assertRaises(SystemExit) as exc:
+                        scaffold.cmd_update(repo, [])
+                    self.assertIn("Existing engine and daemon are unchanged", str(exc.exception))
+            return events, engine.read_bytes(), state_file.exists()
+
+    def test_update_provisions_runtime_before_stopping_and_swapping(self):
+        events, engine_bytes, state_exists = self._run_scaffold_update(provision_ok=False)
+        self.assertEqual(events, [("provision", b"new engine", b"working engine")])
+        self.assertEqual(engine_bytes, b"working engine")
+        self.assertFalse(state_exists)
+
+        events, engine_bytes, state_exists = self._run_scaffold_update(provision_ok=True)
+        self.assertEqual(events, [
+            ("provision", b"new engine", b"working engine"),
+            ("stop", b"working engine"),
+        ])
+        self.assertEqual(engine_bytes, b"new engine")
+        self.assertTrue(state_exists)
 
     @unittest.skipUnless(shutil.which("bash"), "bash is required")
     def test_deploy_runtime_wheel_fallback_matches_ldd_major(self):
