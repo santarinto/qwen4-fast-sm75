@@ -375,13 +375,17 @@ long long float_mismatches(const std::vector<float>& a, const std::vector<float>
     return n;
 }
 
-bool run_count(int count, bool edge, bool t1_fixture = false, bool instrument = false) {
+bool run_count(int count, bool edge, bool t1_fixture = false, bool instrument = false,
+               bool single_expert = false) {
     const char* kind = edge ? "edge" : "random";
     if (t1_fixture && count != 8) std::abort();
     std::printf("CASE count=%d weights=%s mode=%s instrumentation=%s\n", count, kind,
                 t1_fixture ? "B1-eight-slots" : "grouped", instrument ? "debug" : "production");
     bool ok = true;
-    const int experts = std::min(3, count);
+    // Multi-expert fixtures split count over three experts (count=7 -> 3/2/2),
+    // so the per-expert chunk tails m=1..8 are exercised by the single-expert
+    // fixtures, where m = count % 8 (or 8) is the real per-expert tail.
+    const int experts = single_expert ? 1 : std::min(3, count);
     const size_t blob_bytes = (size_t)experts * BLOB_BYTES;
     std::printf("CASE experts=%d sorted=grouped-by-expert\n", experts);
     AlignedBuffer raw(blob_bytes), stile(blob_bytes), decoded(blob_bytes);
@@ -694,16 +698,25 @@ int main() {
         }
         ok &= run_count(8, edge != 0, true);
         ++cases;
+        // Single-expert boundary fixtures: per-expert counts hit every chunk
+        // tail m=1..8 and the 8-wide chunk boundaries of both consumers.
+        const int single_counts[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 63, 64, 65};
+        for (int count : single_counts) {
+            ok &= run_count(count, edge != 0, false, false, true);
+            ++cases;
+        }
     }
     // Stage diagnostics use instrumented instantiations only for selected
     // fixtures; every case above already tested the normal production path.
     ok &= run_count(8, false, false, true); ++cases;
     ok &= run_count(7, true, false, true); ++cases;
     ok &= run_count(8, false, true, true); ++cases;
+    ok &= run_count(7, false, false, true, true); ++cases;
+    ok &= run_count(65, true, false, true, true); ++cases;
     if (!ok) {
         std::fprintf(stderr, "FAIL: TP2 Q6_K stile parity (cases=%d)\n", cases);
         return 1;
     }
-    std::printf("PASS: TP2 Q6_K stile parity (cases=%d, production counts=1..65, multi-expert, selected debug stages)\n", cases);
+    std::printf("PASS: TP2 Q6_K stile parity (cases=%d, production counts=1..65, multi- and single-expert tails m=1..8, selected debug stages)\n", cases);
     return 0;
 }

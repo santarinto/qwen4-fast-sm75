@@ -2429,6 +2429,7 @@ struct Qwen4IQEngine {
         w_ple_conv    = reinterpret_cast<const __nv_bfloat16*>(dev_ptrs.at("ple.conv1d"));
 
         size_t total_exp_bytes = 0;
+        int tp2_q6_gu_layers = 0, tp2_q6_dn_layers = 0;
         for (int l = 0; l < NUM_LAYERS; ++l) {
             auto& lw = layers[l];
             std::string lp = "L" + std::to_string(l) + ".";
@@ -2567,6 +2568,7 @@ struct Qwen4IQEngine {
                     if (lw.up_off != gu_half_expected || lw.dn_off != gu_full)
                         q6_layout_error("local G/U offsets do not match 256 rows");
                     lw.tp2_stile_gu = true;
+                    ++tp2_q6_gu_layers;
                 }
                 if (want_q6_dn) {
                     const size_t expected_rb = q6_K_stile_row_bytes(MOE_INTER);
@@ -2578,9 +2580,28 @@ struct Qwen4IQEngine {
                     if (lw.blob_bytes < lw.dn_off || lw.blob_bytes - lw.dn_off != dn_half_expected)
                         q6_layout_error("local D size does not match 1024 rows");
                     lw.tp2_stile_dn = true;
+                    ++tp2_q6_dn_layers;
                 }
             }
             total_exp_bytes += lw.blob_bytes * NUM_EXPERTS;
+        }
+        if (tp2_q6_gu_requested || tp2_q6_dn_requested) {
+            // Mixed-format layers keep their existing paths; report what the
+            // opt-in actually enabled so a flag-on A/B cannot silently be a no-op.
+            printf("[TP2] Q4SM_TP2_Q6_STILE=%s: Q6_K stile enabled on %d/%d GU and %d/%d DN layers\n",
+                   tp2_q6_dn_requested ? "gu+dn" : "gu",
+                   tp2_q6_gu_layers, NUM_LAYERS, tp2_q6_dn_layers, NUM_LAYERS);
+            if ((tp2_q6_gu_requested && tp2_q6_gu_layers == 0) ||
+                (tp2_q6_dn_requested && tp2_q6_dn_layers == 0)) {
+                std::fprintf(stderr,
+                    "WARNING: [TP2] Q4SM_TP2_Q6_STILE=%s requested, but no %s%s%s layer has Q6_K "
+                    "weights; that part of the opt-in has no effect.\n",
+                    tp2_q6_dn_requested ? "gu+dn" : "gu",
+                    (tp2_q6_gu_requested && tp2_q6_gu_layers == 0) ? "GU" : "",
+                    ((tp2_q6_gu_requested && tp2_q6_gu_layers == 0) &&
+                     (tp2_q6_dn_requested && tp2_q6_dn_layers == 0)) ? "/" : "",
+                    (tp2_q6_dn_requested && tp2_q6_dn_layers == 0) ? "DN" : "");
+            }
         }
         printf("Loaded dense weights (%.2f GiB raw + %.2f GiB s8tc_packed%s) in %.2fs\n",
                dense_slab_bytes / 1073741824.0, s8tc_slab_bytes / 1073741824.0,

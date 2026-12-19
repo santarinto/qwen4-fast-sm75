@@ -472,7 +472,11 @@ __device__ __forceinline__ void dot256_sub8_q6_K(
             s1 = __dp4a(v[i + 4], get_int_b4(bx->qs, i + 4), s1);
         }
         float d8 = __low2float(bx->ds);
-        acc[t] += d8 * (sc0 * (float)s0 + sc1 * (float)s1);
+        // Explicit form of acc += d8 * (sc0*s0 + sc1*s1) as nvcc already
+        // contracted it (PTX-identical). Pinned so the TP2 Q6_K stile MMA
+        // epilogue (stile_q6_K_mma_sub8) cannot diverge by a different
+        // compiler-chosen fusion of the low or high scale half.
+        acc[t] = fmaf(fmaf(sc0, (float)s0, sc1 * (float)s1), d8, acc[t]);
     }
 }
 
