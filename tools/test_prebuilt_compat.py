@@ -98,6 +98,62 @@ class PrebuiltCompatibilityTests(unittest.TestCase):
         self.assertIn("cudart64_13.dll", release)
         self.assertNotIn("Jimver/cuda-toolkit", release)
 
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_deploy_runtime_wheel_fallback_matches_ldd_major(self):
+        source = (ROOT / "deploy.sh").read_text()
+        start = source.index("# --- CUDA runtime wheel fallback")
+        end = source.index("# --- End CUDA runtime wheel fallback ---") + len("# --- End CUDA runtime wheel fallback ---")
+        snippet = source[start:end]
+        cases = [
+            ("cuda12",
+             "libcublas.so.12 => not found\n"
+             "libcublasLt.so.12 => not found\n"
+             "libcudart.so.12 => not found\n",
+             ["nvidia-cublas-cu12", "nvidia-cuda-runtime-cu12"]),
+            ("cuda13",
+             "libcublas.so.13 => not found\n"
+             "libcublasLt.so.13 => not found\n"
+             "libcudart.so.13 => not found\n",
+             ["nvidia-cublas", "nvidia-cuda-runtime"]),
+            ("cuda12-cudart-missing",
+             "libcublas.so.12 => /lib/libcublas.so.12\n"
+             "libcudart.so.12 => not found\n",
+             ["nvidia-cublas-cu12", "nvidia-cuda-runtime-cu12"]),
+            ("resolved",
+             "libcublas.so.13 => /lib/libcublas.so.13\n"
+             "libcudart.so.13 => /lib/libcudart.so.13\n",
+             None),
+        ]
+        for name, ldd_out, expected in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as td:
+                temp = Path(td)
+                target = temp / "qwen4_fast_iq"
+                target.write_text("engine")
+                target.chmod(0o755)
+                fake_ldd = temp / "ldd"
+                fake_ldd.write_text('#!/bin/sh\nprintf "%s" "$Q4SM_LDD_OUTPUT"\n')
+                fake_ldd.chmod(0o755)
+                pip_log = temp / "pip.log"
+                fake_py = temp / "python"
+                fake_py.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$Q4SM_PIP_LOG"\n')
+                fake_py.chmod(0o755)
+                script = temp / "run.sh"
+                script.write_text(
+                    "set -euo pipefail\n" + snippet +
+                    '\ninstall_missing_cuda_runtime_wheels "$1" "$2"\n')
+                env = dict(os.environ, PATH=str(temp) + os.pathsep + os.environ["PATH"],
+                           Q4SM_LDD_OUTPUT=ldd_out, Q4SM_PIP_LOG=str(pip_log))
+                result = subprocess.run(["bash", str(script), str(target), str(fake_py)],
+                                        env=env, text=True, capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                logged = pip_log.read_text() if pip_log.exists() else ""
+                if expected is None:
+                    self.assertEqual(logged, "")
+                else:
+                    self.assertIn("-m pip install -q --prefer-binary " + " ".join(expected), logged)
+                    major = "12" if expected[0].endswith("-cu12") else "13"
+                    self.assertIn(f"CUDA {major} runtime wheels", result.stdout)
+
     def run_installer_prefix(self, powershell=False):
         # Execute only detection/selection, ending before the first install or download.
         with tempfile.TemporaryDirectory() as td:

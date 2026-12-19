@@ -276,6 +276,37 @@ backup_existing_binary() {
   fi
 }
 
+# --- CUDA runtime wheel fallback (kept standalone for CPU-only tests) ---
+install_missing_cuda_runtime_wheels() {
+  local target_bin="$1"
+  local py_bin="$2"
+  [[ -x "${target_bin}" ]] || return 0
+  command -v ldd >/dev/null 2>&1 || return 0
+  local ldd_out=""
+  ldd_out="$(ldd "${target_bin}" 2>/dev/null || true)"
+  if ! grep -qE 'lib(cublas|cublasLt|cudart).*not found' <<<"${ldd_out}"; then
+    return 0
+  fi
+  # Match the wheel family to the library major the binary actually needs,
+  # so an older CUDA 12 release selected via QWEN4_RELEASE_TAG still starts.
+  local cuda_major=""
+  if [[ "${ldd_out}" =~ libcublas\.so\.([0-9]+) ]]; then
+    cuda_major="${BASH_REMATCH[1]}"
+  elif [[ "${ldd_out}" =~ libcudart\.so\.([0-9]+) ]]; then
+    cuda_major="${BASH_REMATCH[1]}"
+  fi
+  cuda_major="${cuda_major:-13}"
+  local cublas_wheel="nvidia-cublas"
+  local cudart_wheel="nvidia-cuda-runtime"
+  if [[ "${cuda_major}" == "12" ]]; then
+    cublas_wheel="nvidia-cublas-cu12"
+    cudart_wheel="nvidia-cuda-runtime-cu12"
+  fi
+  echo "  Installing lightweight CUDA ${cuda_major} runtime wheels (${cublas_wheel}) into Python runtime..."
+  "${py_bin}" -m pip install -q --prefer-binary "${cublas_wheel}" "${cudart_wheel}" 2>/dev/null || true
+}
+# --- End CUDA runtime wheel fallback ---
+
 install_prebuilt_archive() {
   local tag="$1"
   local asset_name="$2"
@@ -505,11 +536,8 @@ if (( NEED_BIN == 1 )); then
   fi
 fi
 
-# Ensure libcublas.so.13 / libcudart.so.13 are resolvable even without system CUDA Toolkit
-if [[ -x "./${TARGET_BIN}" ]] && command -v ldd >/dev/null 2>&1 && ldd "./${TARGET_BIN}" 2>/dev/null | grep -q "libcublas.*not found"; then
-  echo "  Installing lightweight CUDA runtime wheels (nvidia-cublas) into Python runtime..."
-  "${PY_BIN}" -m pip install -q --prefer-binary nvidia-cublas nvidia-cuda-runtime 2>/dev/null || true
-fi
+# Ensure CUDA runtime libraries are resolvable even without a system CUDA Toolkit
+install_missing_cuda_runtime_wheels "./${TARGET_BIN}" "${PY_BIN}"
 
 # ----------------------------------------------------------------------------
 # Step 3: Zero-double-download resumable weights with aggregate GiB / MB/s / ETA!
