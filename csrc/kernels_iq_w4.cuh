@@ -5506,7 +5506,11 @@ __device__ __forceinline__ void stile_kbx_mma_1x8(
 // K=16 INT8 MMAs give the per-scale-half integer dots s0/s1 for rows gid and
 // gid+8; the FP32 epilogue reproduces dot256_sub8_q6_K exactly:
 //   acc += d8 * ((d*sc0)*s0 + (d*sc1)*s1)
-// which nvcc contracts to fma(fma(d*sc0, s0, (d*sc1)*s1), d8, acc).
+// which nvcc (CUDA 12.8 and 13.5, -O3 --use_fast_math) contracts to
+// fma(fma(d*sc0, s0, (d*sc1)*s1), d8, acc): the LOW scale half is fused.
+// The raw helper is intentionally left untouched so the flag-off binary is
+// unchanged; tests/sm75_tp2_q6k_stile_test.cu has a directed fixture whose
+// result differs between low- and high-half fusion to catch any drift.
 __device__ __forceinline__ uint32_t stile_q6_K_unpack_a(uint32_t lo, uint32_t h) {
     // h holds (hi ^ 2) << 4 per byte, so lo|h is the 6-bit two's-complement
     // value q-32; replicate bit 5 into bits 6..7 (0x20 * 6 = 0xC0, no carry).

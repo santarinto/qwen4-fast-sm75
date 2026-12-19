@@ -3748,7 +3748,22 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMalloc(&d_part_l, max_part_slots * sizeof(float)));
 
             CUDA_CHECK(cudaMalloc(&d_router_logits, (size_t)C * 256 * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_moe_inter_q8,  (size_t)C * 8 * 16 * sizeof(block_q8_1)));
+            {
+                // Raw k_moe_down_grouped evaluates fixed 4-/8-position dot
+                // helpers for a chunk tail (m=3 -> 4, m=5..7 -> 8) and masks
+                // only the stores, so the last active expert can read up to 3
+                // positions past B*8 (m=5; e.g. B=C=64, last cnt=5: 1728 B
+                // past an exact allocation). Keep the kernels (and their FP
+                // order and SASS) unchanged and pad this dedicated buffer
+                // with 7 zeroed positions instead (4032 B; same margin as the
+                // tests). In the phase-alias layout above the slab is
+                // followed by d_moe_part8, so those reads stay in bounds.
+                constexpr size_t moe_inter_tail_pad_pos = 7;
+                const size_t moe_inter_bytes =
+                    ((size_t)C * 8 + moe_inter_tail_pad_pos) * 16 * sizeof(block_q8_1);
+                CUDA_CHECK(cudaMalloc(&d_moe_inter_q8, moe_inter_bytes));
+                CUDA_CHECK(cudaMemset(d_moe_inter_q8, 0, moe_inter_bytes));
+            }
             CUDA_CHECK(cudaMalloc(&d_moe_part8,     (size_t)C * 8 * HIDDEN_SIZE * sizeof(float)));
 
             CUDA_CHECK(cudaMalloc(&d_sh_g,        (size_t)C * 512 * sizeof(__nv_bfloat16)));

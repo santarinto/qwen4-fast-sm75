@@ -9,11 +9,24 @@
 // Gate: every raw-vs-stile comparison must be bitwise identical (0-diff).
 //
 // Build (sm_75):
-//   nvcc -O3 -std=c++17 --use_fast_math -Icsrc -arch=sm_75 \
-//     -Xptxas=-v,-warn-spills tests/sm75_tp2_q6k_stile_test.cu \
-//     -o sm75_tp2_q6k_stile_test
+//   nvcc -O3 -std=c++17 --use_fast_math -Icsrc -arch=sm_75
+//     -Xptxas=-v,-warn-spills tests/sm75_tp2_q6k_stile_test.cu
+//     -o sm75_tp2_q6k_stile_test        (one command line)
+// Optional memory check on the rig:
+//   compute-sanitizer --tool memcheck ./sm75_tp2_q6k_stile_test
 // Run (one visible sm_75 device):
 //   ./sm75_tp2_q6k_stile_test
+//
+// Data sets (CASE ... weights=<set>):
+//   random  large-magnitude stress set; G/U Q8_1 scales saturate to FP16 Inf
+//           by design (FP16 overflow behaviour must also match bitwise).
+//   finite  same shapes, smaller FP16 weight/activation scales; every Q8_1
+//           scale must be finite and nonzero (except a zero-activation token,
+//           which must produce exactly zero blocks).
+//   edge    directed extreme codes/scales, different templates for G/U/D.
+//   fusion  one nonzero Q6_K sub8 term per matrix whose FP32 result differs
+//           between low- and high-half FMA fusion; results are compared to
+//           host-computed bits, so the raw helper and oracle are pinned too.
 //
 // Output: one CASE line per weight/count fixture, STAGE lines with an exact
 // mismatches=N count, and a final PASS or FAIL summary. Any mismatch exits 1.
@@ -91,6 +104,40 @@ struct DeviceArray {
     void set_bytes(uint8_t v) { Q6_CHECK(cudaMemset(ptr, v, count * sizeof(T))); }
 };
 
+enum TestData : int { DATA_RANDOM = 0, DATA_EDGE = 1, DATA_FINITE = 2, DATA_FUSION = 3 };
+const char* data_name(int data) {
+    static const char* names[] = {"random", "edge", "finite", "fusion"};
+    return names[data];
+}
+
+// Directed FMA-fusion fixture (row 0, block 0, sub8 0 of every matrix and
+// Q8_1 block 0 of every position; everything else is exactly zero):
+// d = 2010/2^20 (exact in FP16), scales (-66, 62), dots (1678, -570), d8 = 1.
+// The raw helper acc += d8 * (sc0*s0 + sc1*s1) is contracted by nvcc to
+// fma(fma(sc0, s0, sc1*s1), d8, acc); fusing the high half instead, or not
+// contracting, gives different FP32 bits.
+constexpr uint16_t FUSION_D_BITS = 0x17da;          // 2010 / 1048576
+constexpr int8_t FUSION_SC0 = -66, FUSION_SC1 = 62;
+constexpr int FUSION_Q[3] = {13, 1, 5};             // q at k = 0, 1, 16
+constexpr int8_t FUSION_A[3] = {127, 27, -114};     // a at k = 0, 1, 16
+struct FusionExpect { float low, high, unfused; };
+FusionExpect fusion_expect() {
+    const float d = 2010.0f / 1048576.0f;
+    const int s0 = FUSION_Q[0] * FUSION_A[0] + FUSION_Q[1] * FUSION_A[1];
+    const int s1 = FUSION_Q[2] * FUSION_A[2];
+    if (s0 != 1678 || s1 != -570) std::abort();
+    const float sc0 = d * (float)FUSION_SC0, sc1 = d * (float)FUSION_SC1;
+    const float p0 = sc0 * (float)s0, p1 = sc1 * (float)s1;
+    FusionExpect e;
+    e.low = std::fma(sc0, (float)s0, p1);
+    e.high = std::fma(sc1, (float)s1, p0);
+    e.unfused = p0 + p1;
+    return e;
+}
+
+bool half_bits_finite(uint16_t h) { return (h & 0x7c00u) != 0x7c00u; }
+bool half_bits_zero(uint16_t h) { return (h & 0x7fffu) == 0; }
+
 uint32_t rng_state = 1;
 uint32_t next_u32() {
     rng_state ^= rng_state << 13;
@@ -99,9 +146,32 @@ uint32_t next_u32() {
     return rng_state;
 }
 
-void fill_matrix(uint8_t* mat, int N, int K, uint32_t seed, bool edge) {
+// salt (0 = gate, 1 = up, 2 = down) shifts the deterministic edge templates
+// so G, U and D differ even in the edge set (a G/U mix-up must be visible).
+void fill_matrix(uint8_t* mat, int N, int K, uint32_t seed, int data, int salt) {
     rng_state = seed;
+    const bool edge = data == DATA_EDGE;
     const size_t rb = q6_K_stile_row_bytes(K);
+    if (data == DATA_FUSION) {
+        for (int r = 0; r < N; ++r) {
+            block_q6_K_wire* row = reinterpret_cast<block_q6_K_wire*>(mat + (size_t)r * rb);
+            for (int b = 0; b < (K >> 8); ++b) {
+                block_q6_K_wire& blk = row[b];
+                const bool hot = r == 0 && b == 0;
+                blk.d = hot ? FUSION_D_BITS : 0;
+                for (int i = 0; i < 16; ++i) blk.scales[i] = 0;
+                if (hot) { blk.scales[0] = FUSION_SC0; blk.scales[1] = FUSION_SC1; }
+                for (int k = 0; k < 256; ++k) {
+                    int q = 0;
+                    if (hot && k == 0) q = FUSION_Q[0];
+                    if (hot && k == 1) q = FUSION_Q[1];
+                    if (hot && k == 16) q = FUSION_Q[2];
+                    q6k_wire_set_code(blk, k, q + 32);
+                }
+            }
+        }
+        return;
+    }
     const uint16_t scales[] = {
         0x0000, 0x8000, 0x0001, 0x0002, 0x03ff, 0x0400,
         0x3555, 0x3c00, 0xbc00, 0x7bff, 0xfbff, 0x4000
@@ -111,21 +181,22 @@ void fill_matrix(uint8_t* mat, int N, int K, uint32_t seed, bool edge) {
         block_q6_K_wire* row = reinterpret_cast<block_q6_K_wire*>(mat + (size_t)r * rb);
         for (int b = 0; b < (K >> 8); ++b) {
             block_q6_K_wire& blk = row[b];
-            blk.d = edge ? scales[(r * 5 + b * 7) % 12]
-                         : (uint16_t)(0x1800u + next_u32() % 0x1000u);
+            // random: d in [2^-9, 2^-5) (stress); finite: d in [2^-14, 2^-10).
+            blk.d = edge ? scales[(r * 5 + b * 7 + 5 * salt) % 12]
+                         : (uint16_t)((data == DATA_FINITE ? 0x0400u : 0x1800u) + next_u32() % 0x1000u);
             for (int i = 0; i < 16; ++i)
-                blk.scales[i] = edge ? sc_edge[(r + 3 * b + i) % 8] : (int8_t)next_u32();
+                blk.scales[i] = edge ? sc_edge[(r + 3 * b + i + 3 * salt) % 8] : (int8_t)next_u32();
             for (int k = 0; k < 256; ++k) {
                 int code;
                 if (!edge) code = (int)(next_u32() & 63u);
                 else {
-                    switch ((r + 3 * b + k) % 6) {
+                    switch ((r + 3 * b + k + salt) % 6) {
                         case 0: code = 0; break;   // q = -32
                         case 1: code = 63; break;  // q = +31
                         case 2: code = 32; break;  // q = 0
                         case 3: code = 31; break;  // q = -1
                         case 4: code = 33; break;  // q = +1
-                        default: code = (k * 17 + r) & 63; break;
+                        default: code = (k * 17 + r + 23 * salt) & 63; break;
                     }
                 }
                 q6k_wire_set_code(blk, k, code);
@@ -134,8 +205,21 @@ void fill_matrix(uint8_t* mat, int N, int K, uint32_t seed, bool edge) {
     }
 }
 
-void fill_activations(std::vector<block_q8_1>& x, uint32_t seed, bool edge) {
+// blocks_per_pos: 64 for GU token rows, 16 for DN sorted positions (only used
+// by the fusion set, which activates block 0 of every position).
+void fill_activations(std::vector<block_q8_1>& x, uint32_t seed, int data, size_t blocks_per_pos) {
     rng_state = seed;
+    const bool edge = data == DATA_EDGE;
+    if (data == DATA_FUSION) {
+        for (size_t i = 0; i < x.size(); ++i) {
+            const bool hot = i % blocks_per_pos == 0;
+            for (int q = 0; q < 32; ++q) x[i].qs[q] = 0;
+            if (hot) { x[i].qs[0] = FUSION_A[0]; x[i].qs[1] = FUSION_A[1]; x[i].qs[16] = FUSION_A[2]; }
+            uint16_t ds[2] = {(uint16_t)(hot ? 0x3c00u : 0u), (uint16_t)(hot ? 0x3c00u : 0u)};
+            std::memcpy(static_cast<void*>(&x[i].ds), ds, sizeof(ds));
+        }
+        return;
+    }
     const uint16_t scales[] = {0x0000, 0x8000, 0x0001, 0x3c00, 0x4000, 0x4800, 0xbc00};
     for (size_t i = 0; i < x.size(); ++i) {
         bool zero = edge && (i % 19 == 0);
@@ -152,10 +236,11 @@ void fill_activations(std::vector<block_q8_1>& x, uint32_t seed, bool edge) {
             }
         }
         uint16_t ds[2];
+        // random: d8 in [2^-3, 2); finite: d8 in [2^-12, 2^-8).
         ds[0] = zero ? 0 : (edge ? scales[(i * 3) % 7]
-                                : (uint16_t)(0x3000u + next_u32() % 0x1000u));
+                                : (uint16_t)((data == DATA_FINITE ? 0x0c00u : 0x3000u) + next_u32() % 0x1000u));
         ds[1] = ds[0];
-        std::memcpy(&x[i].ds, ds, sizeof(ds));
+        std::memcpy(static_cast<void*>(&x[i].ds), ds, sizeof(ds));
     }
 }
 
@@ -375,9 +460,10 @@ long long float_mismatches(const std::vector<float>& a, const std::vector<float>
     return n;
 }
 
-bool run_count(int count, bool edge, bool t1_fixture = false, bool instrument = false,
+bool run_count(int count, int data, bool t1_fixture = false, bool instrument = false,
                bool single_expert = false) {
-    const char* kind = edge ? "edge" : "random";
+    const char* kind = data_name(data);
+    const uint32_t seed_off = 100u * (uint32_t)data;
     if (t1_fixture && count != 8) std::abort();
     std::printf("CASE count=%d weights=%s mode=%s instrumentation=%s\n", count, kind,
                 t1_fixture ? "B1-eight-slots" : "grouped", instrument ? "debug" : "production");
@@ -391,9 +477,9 @@ bool run_count(int count, bool edge, bool t1_fixture = false, bool instrument = 
     AlignedBuffer raw(blob_bytes), stile(blob_bytes), decoded(blob_bytes);
     for (int e = 0; e < experts; ++e) {
         uint8_t* dst = raw.ptr + (size_t)e * BLOB_BYTES;
-        fill_matrix(dst, GU_N, GU_K, 1000 + 17 * e + count + (edge ? 100 : 0), edge);
-        fill_matrix(dst + UP_OFF, GU_N, GU_K, 2000 + 17 * e + count + (edge ? 100 : 0), edge);
-        fill_matrix(dst + DN_OFF, DN_N, DN_K, 3000 + 17 * e + count + (edge ? 100 : 0), edge);
+        fill_matrix(dst, GU_N, GU_K, 1000 + 17 * e + count + seed_off, data, 0);
+        fill_matrix(dst + UP_OFF, GU_N, GU_K, 2000 + 17 * e + count + seed_off, data, 1);
+        fill_matrix(dst + DN_OFF, DN_N, DN_K, 3000 + 17 * e + count + seed_off, data, 2);
     }
     std::memcpy(stile.ptr, raw.ptr, blob_bytes);
     std::memset(decoded.ptr, 0, blob_bytes);
@@ -464,8 +550,20 @@ bool run_count(int count, bool edge, bool t1_fixture = false, bool instrument = 
     constexpr int dn_tail_pad_positions = 7;
     std::vector<block_q8_1> gux_h((size_t)count * 64),
         dnx_h((size_t)(count + dn_tail_pad_positions) * 16);
-    fill_activations(gux_h, 4000 + count + (edge ? 100 : 0), edge);
-    fill_activations(dnx_h, 5000 + count + (edge ? 100 : 0), edge);
+    fill_activations(gux_h, 4000 + count + seed_off, data, 64);
+    fill_activations(dnx_h, 5000 + count + seed_off, data, 16);
+    // Finite set: the last canonical token gets all-zero activations, so its
+    // G/U rows are exactly zero and the Q8_1 quantizer takes the amax == 0
+    // branch (all qs and both ds halves must be +0).
+    const int zero_tok = (data == DATA_FINITE && !t1_fixture && count >= 2) ? count - 1 : -1;
+    if (zero_tok >= 0) {
+        for (int b = 0; b < 64; ++b) {
+            block_q8_1& blk = gux_h[(size_t)zero_tok * 64 + b];
+            std::memset(blk.qs, 0, sizeof(blk.qs));
+            const uint16_t zds[2] = {0, 0};
+            std::memcpy(static_cast<void*>(&blk.ds), zds, sizeof(zds));
+        }
+    }
     DeviceArray<block_q8_1> gux(gux_h.size()), dnx(dnx_h.size()), dnx_t1(dnx_h.size());
     gux.from_host(gux_h); dnx.from_host(dnx_h);
     if (t1_fixture) {
@@ -595,6 +693,52 @@ bool run_count(int count, bool edge, bool t1_fixture = false, bool instrument = 
         check_blocks("GU.q8_1.raw-production-vs-raw-oracle", raw_canon, raw_oracle_canon);
         check_blocks("GU.q8_1.stile-production-vs-stile-oracle", stile_canon, stile_oracle_canon);
         check_blocks("GU.q8_1.raw-production-vs-stile-production", raw_canon, stile_canon);
+
+        // Q8_1 scale sanity on the blocks this fixture writes. Identical Inf
+        // scales compare equal bitwise, so the finite set must stay finite
+        // and nonzero to make the q/scale comparisons meaningful.
+        const std::vector<block_q8_1> canon_h = raw_canon.to_host();
+        long long nonfinite = 0, zero_d = 0, bad_zero_tok = 0, written = 0;
+        for (int pos = 0; pos < count; ++pos) {
+            const size_t assign = (size_t)tok_h[pos] * 8 + slot_h[pos];
+            for (int blk = 0; blk < 8; ++blk) {
+                const block_q8_1& b = canon_h[assign * 8 + blk];
+                uint16_t ds[2];
+                std::memcpy(ds, &b.ds, sizeof(ds));
+                ++written;
+                nonfinite += !half_bits_finite(ds[0]) || !half_bits_finite(ds[1]);
+                if (tok_h[pos] == zero_tok) {
+                    bool all_zero = ds[0] == 0 && ds[1] == 0;
+                    for (int q = 0; q < 32; ++q) all_zero &= b.qs[q] == 0;
+                    bad_zero_tok += !all_zero;
+                } else {
+                    zero_d += half_bits_zero(ds[0]);
+                }
+            }
+        }
+        std::printf("STAGE GU.q8_1.ds blocks=%lld nonfinite=%lld zero-d=%lld zero-token-bad=%lld\n",
+                    written, nonfinite, zero_d, bad_zero_tok);
+        if (data == DATA_FINITE) ok &= nonfinite == 0 && zero_d == 0 && bad_zero_tok == 0;
+
+        if (data == DATA_FUSION) {
+            const FusionExpect fe = fusion_expect();
+            const uint32_t want = sm75_test::copy_bits<uint32_t>(fe.low);
+            long long bad = 0;
+            auto check_row0 = [&](const std::vector<float>& v) {
+                for (int pos = 0; pos < count; ++pos) {
+                    const size_t di = ((size_t)tok_h[pos] * 8 + slot_h[pos]) * 256;
+                    bad += sm75_test::copy_bits<uint32_t>(v[di]) != want;
+                }
+            };
+            check_row0(raw_g.to_host()); check_row0(raw_u.to_host());
+            check_row0(stile_g.to_host()); check_row0(stile_u.to_host());
+            if (instrument) {
+                check_row0(raw_prod_g.to_host()); check_row0(raw_prod_u.to_host());
+                check_row0(prod_g.to_host()); check_row0(prod_u.to_host());
+            }
+            std::printf("STAGE GU.fusion.row0 want=0x%08x mismatches=%lld\n", want, bad);
+            ok &= bad == 0;
+        }
     };
 
     run_gu(t1_fixture);
@@ -670,6 +814,23 @@ bool run_count(int count, bool edge, bool t1_fixture = false, bool instrument = 
     check_floats("DN.part8.raw-production-vs-raw-oracle", raw_part, raw_oracle_part);
     check_floats("DN.part8.stile-production-vs-stile-oracle", stile_part, stile_oracle_part);
     check_floats("DN.part8.raw-production-vs-stile-production", raw_part, stile_part);
+    if (data == DATA_FUSION) {
+        const FusionExpect fe = fusion_expect();
+        long long bad = 0;
+        auto check_row0 = [&](const std::vector<float>& v) {
+            for (int pos = 0; pos < count; ++pos) {
+                const size_t a = (size_t)tok_h[pos] * 8 + slot_h[pos];
+                const float want = fe.low * topkw_h[a];
+                bad += sm75_test::copy_bits<uint32_t>(v[a * HIDDEN_SIZE]) !=
+                       sm75_test::copy_bits<uint32_t>(want);
+            }
+        };
+        check_row0(raw_oracle_part.to_host()); check_row0(stile_oracle_part.to_host());
+        check_row0(raw_part.to_host()); check_row0(stile_part.to_host());
+        if (t1_fixture) check_row0(t1_part.to_host());
+        std::printf("STAGE DN.fusion.row0 mismatches=%lld\n", bad);
+        ok &= bad == 0;
+    }
     if (t1_fixture) {
         check_floats("DN.part8.raw-t1-vs-raw-oracle", t1_part, raw_oracle_part);
         check_floats("DN.part8.raw-t1-vs-raw-grouped", t1_part, raw_part);
@@ -691,32 +852,48 @@ int main() {
     const int counts[] = {1, 2, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65};
     bool ok = true;
     int cases = 0;
-    for (int edge = 0; edge <= 1; ++edge) {
+    {
+        const FusionExpect fe = fusion_expect();
+        std::printf("FUSION fixture: low=0x%08x (%.9g) high=0x%08x (%.9g) unfused=0x%08x (%.9g)\n",
+                    sm75_test::copy_bits<uint32_t>(fe.low), fe.low,
+                    sm75_test::copy_bits<uint32_t>(fe.high), fe.high,
+                    sm75_test::copy_bits<uint32_t>(fe.unfused), fe.unfused);
+        if (fe.low == fe.high || fe.low == fe.unfused) {
+            std::fprintf(stderr, "FAIL: fusion fixture does not discriminate FMA placement\n");
+            return 1;
+        }
+    }
+    for (int data : {DATA_RANDOM, DATA_EDGE, DATA_FINITE}) {
         for (int count : counts) {
-            ok &= run_count(count, edge != 0);
+            ok &= run_count(count, data);
             ++cases;
         }
-        ok &= run_count(8, edge != 0, true);
+        ok &= run_count(8, data, true);
         ++cases;
         // Single-expert boundary fixtures: per-expert counts hit every chunk
         // tail m=1..8 and the 8-wide chunk boundaries of both consumers.
         const int single_counts[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 63, 64, 65};
         for (int count : single_counts) {
-            ok &= run_count(count, edge != 0, false, false, true);
+            ok &= run_count(count, data, false, false, true);
             ++cases;
         }
     }
     // Stage diagnostics use instrumented instantiations only for selected
     // fixtures; every case above already tested the normal production path.
-    ok &= run_count(8, false, false, true); ++cases;
-    ok &= run_count(7, true, false, true); ++cases;
-    ok &= run_count(8, false, true, true); ++cases;
-    ok &= run_count(7, false, false, true, true); ++cases;
-    ok &= run_count(65, true, false, true, true); ++cases;
+    ok &= run_count(8, DATA_RANDOM, false, true); ++cases;
+    ok &= run_count(7, DATA_EDGE, false, true); ++cases;
+    ok &= run_count(8, DATA_RANDOM, true, true); ++cases;
+    ok &= run_count(7, DATA_RANDOM, false, true, true); ++cases;
+    ok &= run_count(65, DATA_EDGE, false, true, true); ++cases;
+    ok &= run_count(9, DATA_FINITE, false, true); ++cases;
+    // Directed FMA-fusion fixtures (grouped, B=1 T1, single-expert tail).
+    ok &= run_count(1, DATA_FUSION, false, true); ++cases;
+    ok &= run_count(8, DATA_FUSION, true, true); ++cases;
+    ok &= run_count(9, DATA_FUSION, false, true, true); ++cases;
     if (!ok) {
         std::fprintf(stderr, "FAIL: TP2 Q6_K stile parity (cases=%d)\n", cases);
         return 1;
     }
-    std::printf("PASS: TP2 Q6_K stile parity (cases=%d, production counts=1..65, multi- and single-expert tails m=1..8, selected debug stages)\n", cases);
+    std::printf("PASS: TP2 Q6_K stile parity (cases=%d, production counts=1..65, random/edge/finite/fusion sets, multi- and single-expert tails m=1..8, selected debug stages)\n", cases);
     return 0;
 }

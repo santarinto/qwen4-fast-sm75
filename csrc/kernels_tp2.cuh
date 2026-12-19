@@ -1539,7 +1539,8 @@ __global__ void __launch_bounds__(128) k_tp2_gu_merge_scatter(
 // Q6_K needs two extra K=16 MMA accumulator quads, four FP32 row scales and
 // the 6-bit unpack per raw-order step; at the 80-register (3 CTA) cap ptxas
 // spills, so Q6_K uses a 2-CTA bound (16 warps/SM, still 2x the 8 warps/SM of
-// the 181-register raw q8_pf consumer it replaces).
+// the raw q8_pf consumer it replaces, which is register-limited to one CTA:
+// 181 registers with CUDA 13.5, 192 with CUDA 12.8).
 template<int GTYPE>
 struct tp2_gu_stile_min_ctas { static constexpr int value = (GTYPE == GGML_TYPE_Q6_K) ? 2 : 3; };
 
