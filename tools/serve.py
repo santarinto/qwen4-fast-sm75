@@ -811,7 +811,7 @@ class EngineWorker:
         self.stop()
         env = os.environ.copy()
         if sys.platform.startswith("linux"):
-            # Expose pip-installed nvidia-cublas-cu12 / nvidia-cuda-runtime-cu12 libs if present
+            # Expose pip-installed CUDA 13 nvidia-cublas / nvidia-cuda-runtime libs if present
             import site
             extra_libs: List[str] = []
             for sp in site.getsitepackages() + [site.getusersitepackages()]:

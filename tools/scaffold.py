@@ -1890,6 +1890,106 @@ def _safe_extract_archive(archive_path: Path, dest_dir: Path) -> List[Path]:
     return extracted
 
 
+def _cuda_wheel_lib_dirs() -> List[str]:
+    """Return pip-installed nvidia CUDA runtime library directories for this interpreter."""
+    try:
+        import site
+    except Exception:
+        return []
+    roots: List[str] = []
+    try:
+        roots.extend(str(p) for p in site.getsitepackages())
+    except Exception:
+        pass
+    try:
+        user_site = site.getusersitepackages()
+        if isinstance(user_site, str):
+            roots.append(user_site)
+        elif user_site:
+            roots.extend(str(p) for p in user_site)
+    except Exception:
+        pass
+    dirs: List[str] = []
+    for root in roots:
+        nv = Path(root) / "nvidia"
+        if nv.is_dir():
+            for lib_dir in sorted(nv.glob("*/lib")):
+                if lib_dir.is_dir() and str(lib_dir) not in dirs:
+                    dirs.append(str(lib_dir))
+    return dirs
+
+
+def _ldd_output(bin_path: Path, extra_lib_dirs: Optional[List[str]] = None) -> Optional[str]:
+    ldd = shutil.which("ldd")
+    if not ldd:
+        return None
+    env = os.environ.copy()
+    if extra_lib_dirs:
+        cur = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = ":".join(list(extra_lib_dirs) + ([cur] if cur else []))
+    try:
+        res = subprocess.run([ldd, str(bin_path)], env=env, capture_output=True, text=True, timeout=30)
+    except Exception:
+        return None
+    return (res.stdout or "") + (res.stderr or "")
+
+
+def _missing_cuda_runtime_lines(ldd_text: str) -> List[str]:
+    return [
+        line.strip()
+        for line in ldd_text.splitlines()
+        if re.search(r"lib(?:cublas|cublasLt|cudart)\.so\.\d+\s*=>\s*not found", line)
+    ]
+
+
+def _ensure_binary_runtime_libs(bin_path: Path) -> bool:
+    """Provision CUDA runtime wheels required by a staged Linux engine binary before swapping it in."""
+    if not sys.platform.startswith("linux"):
+        return True
+    ldd_out = _ldd_output(bin_path, _cuda_wheel_lib_dirs())
+    if ldd_out is None:
+        print("  Note: ldd unavailable; skipping CUDA runtime preflight.", flush=True)
+        return True
+    missing = _missing_cuda_runtime_lines(ldd_out)
+    if not missing:
+        return True
+    match = re.search(r"lib(?:cublas|cublasLt|cudart)\.so\.(\d+)", ldd_out)
+    major = match.group(1) if match else "13"
+    if major == "12":
+        wheels = ["nvidia-cublas-cu12", "nvidia-cuda-runtime-cu12"]
+    else:
+        wheels = ["nvidia-cublas", "nvidia-cuda-runtime"]
+    print(
+        f"  Candidate engine requires CUDA {major} runtime libraries; "
+        f"provisioning {wheels[0]} + {wheels[1]} before swapping...",
+        flush=True,
+    )
+    try:
+        res = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-q", "--prefer-binary", *wheels],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+    except Exception as e:
+        print(f"ERROR: Could not provision CUDA {major} runtime libraries: {e}", file=sys.stderr)
+        return False
+    if res.returncode != 0:
+        lines = (res.stderr or res.stdout or "").strip().splitlines()
+        detail = lines[-1] if lines else f"pip exit {res.returncode}"
+        print(f"ERROR: Could not provision CUDA {major} runtime libraries ({wheels[0]}): {detail}", file=sys.stderr)
+        return False
+    after = _ldd_output(bin_path, _cuda_wheel_lib_dirs())
+    still_missing = _missing_cuda_runtime_lines(after or "")
+    if still_missing:
+        print(
+            f"ERROR: Candidate engine still misses CUDA runtime libraries after install: {still_missing[0]}",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
 def cmd_update(repo_root: Path, argv: List[str]) -> None:
     """Handle `qwen4 update [--check] [--force]` — check/download/verify/atomically swap release binaries."""
     ap = argparse.ArgumentParser(prog="qwen4 update", description="Check for or install latest prebuilt qwen4_fast engine binaries.")
@@ -2011,9 +2111,18 @@ def cmd_update(repo_root: Path, argv: List[str]) -> None:
             sys.exit(1)
 
         known_bins = {"qwen4_fast_iq", "qwen4_fast_iq.exe"}
-        if not any(f.name in known_bins for f in extracted_files):
+        candidate_bins = [f for f in extracted_files if f.name in known_bins]
+        if not candidate_bins:
             print("ERROR: Archive did not contain any expected qwen4_fast engine binary.", file=sys.stderr)
             sys.exit(1)
+        if os.name != "nt":
+            for candidate in candidate_bins:
+                candidate.chmod(candidate.stat().st_mode | 0o111)
+
+        # Provision the candidate's CUDA runtime before stopping the working daemon.
+        if not _ensure_binary_runtime_libs(candidate_bins[0]):
+            sys.exit("Update aborted: candidate CUDA runtime could not be provisioned. "
+                     "Existing engine and daemon are unchanged.")
 
         # Cleanly stop active daemon before swapping binaries
         srv_info = _load_json(SERVER_FILE)

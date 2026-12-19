@@ -472,10 +472,11 @@ static long long test_merge_split_lists(){
         const int TCAP = 4096;
         int* d_teg = dev_alloc<int>(TCAP); int* d_tsg = dev_alloc<int>(TCAP); int* d_tcg = dev_alloc<int>(TCAP); int* d_ntg = dev_alloc<int>(1);
         int* d_ted = dev_alloc<int>(TCAP); int* d_tsd = dev_alloc<int>(TCAP); int* d_tcd = dev_alloc<int>(TCAP); int* d_ntd = dev_alloc<int>(1);
-        int b[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        int b[16] = {0};
         for (int s = 0; s < S; ++s) b[s] = bases[s];
         k_moe_merge_split_lists<<<1, 256>>>(d_soff, d_stok, d_sslot, S,
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
             cs.thr_gu, cs.thr_dn, d_woff, d_wtok, d_wslot,
             d_pag, d_npag, d_teg, d_tsg, d_tcg, d_ntg,
             d_pad, d_npad, d_ted, d_tsd, d_tcd, d_ntd);

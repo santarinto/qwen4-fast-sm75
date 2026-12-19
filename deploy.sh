@@ -276,6 +276,67 @@ backup_existing_binary() {
   fi
 }
 
+# --- CUDA runtime wheel fallback (kept standalone for CPU-only tests) ---
+install_missing_cuda_runtime_wheels() {
+  local target_bin="$1"
+  local py_bin="$2"
+  [[ -x "${target_bin}" ]] || return 0
+  command -v ldd >/dev/null 2>&1 || return 0
+  local ldd_out=""
+  ldd_out="$(ldd "${target_bin}" 2>/dev/null || true)"
+  if ! grep -qE 'lib(cublas|cublasLt|cudart).*not found' <<<"${ldd_out}"; then
+    return 0
+  fi
+  # Match the wheel family to the library major the binary actually needs,
+  # so an older CUDA 12 release selected via QWEN4_RELEASE_TAG still starts.
+  local cuda_major=""
+  if [[ "${ldd_out}" =~ libcublas\.so\.([0-9]+) ]]; then
+    cuda_major="${BASH_REMATCH[1]}"
+  elif [[ "${ldd_out}" =~ libcudart\.so\.([0-9]+) ]]; then
+    cuda_major="${BASH_REMATCH[1]}"
+  fi
+  cuda_major="${cuda_major:-13}"
+  local cublas_wheel="nvidia-cublas"
+  local cudart_wheel="nvidia-cuda-runtime"
+  if [[ "${cuda_major}" == "12" ]]; then
+    cublas_wheel="nvidia-cublas-cu12"
+    cudart_wheel="nvidia-cuda-runtime-cu12"
+  fi
+  echo "  Installing lightweight CUDA ${cuda_major} runtime wheels (${cublas_wheel}) into Python runtime..."
+  "${py_bin}" -m pip install -q --prefer-binary "${cublas_wheel}" "${cudart_wheel}" 2>/dev/null || true
+}
+export_cuda_wheel_library_path() {
+  local py_bin="$1"
+  local dirs=""
+  dirs="$("${py_bin}" -c '
+import site
+from pathlib import Path
+try:
+    roots = list(site.getsitepackages())
+except Exception:
+    roots = []
+try:
+    roots.append(site.getusersitepackages())
+except Exception:
+    pass
+seen = []
+for sp in roots:
+    nv = Path(sp) / "nvidia"
+    if nv.is_dir():
+        for d in sorted(nv.glob("*/lib")):
+            if d.is_dir() and str(d) not in seen:
+                seen.append(str(d))
+print(":".join(seen))
+' 2>/dev/null || true)"
+  [[ -n "${dirs}" ]] || return 0
+  if [[ -n "${LD_LIBRARY_PATH:-}" ]]; then
+    export LD_LIBRARY_PATH="${dirs}:${LD_LIBRARY_PATH}"
+  else
+    export LD_LIBRARY_PATH="${dirs}"
+  fi
+}
+# --- End CUDA runtime wheel fallback ---
+
 install_prebuilt_archive() {
   local tag="$1"
   local asset_name="$2"
@@ -492,7 +553,7 @@ if (( NEED_BIN == 1 )); then
   fi
   if (( GOT_BIN == 0 )); then
     if ! command -v nvcc >/dev/null 2>&1; then
-      echo "ERROR: Prebuilt binary unavailable for $(uname -m) and nvcc not found. Install CUDA Toolkit 12.8+." >&2
+      echo "ERROR: Prebuilt binary unavailable for $(uname -m) and nvcc not found. Install CUDA Toolkit 13.5+." >&2
       exit 1
     fi
     echo "  Compiling qwen4_fast_iq for sm_${SM_NUM}..."
@@ -505,11 +566,9 @@ if (( NEED_BIN == 1 )); then
   fi
 fi
 
-# Ensure libcublas.so.12 / libcudart.so.12 are resolvable even without system CUDA Toolkit
-if [[ -x "./${TARGET_BIN}" ]] && command -v ldd >/dev/null 2>&1 && ldd "./${TARGET_BIN}" 2>/dev/null | grep -q "libcublas.*not found"; then
-  echo "  Installing lightweight CUDA runtime wheels (nvidia-cublas-cu12) into Python runtime..."
-  "${PY_BIN}" -m pip install -q --prefer-binary nvidia-cublas-cu12 nvidia-cuda-runtime-cu12 2>/dev/null || true
-fi
+# Ensure CUDA runtime libraries are resolvable even without a system CUDA Toolkit
+install_missing_cuda_runtime_wheels "./${TARGET_BIN}" "${PY_BIN}"
+export_cuda_wheel_library_path "${PY_BIN}"
 
 # ----------------------------------------------------------------------------
 # Step 3: Zero-double-download resumable weights with aggregate GiB / MB/s / ETA!

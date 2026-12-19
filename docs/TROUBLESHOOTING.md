@@ -41,15 +41,15 @@ bash deploy.sh --serve --models-dir "$QWEN4_MODELS_DIR"
 
 ## 2. NVIDIA CUDA & VRAM Issues
 
-### `libcublas.so.12: cannot open shared object file` (Linux without CUDA Toolkit)
-`deploy.sh` checks `ldd` on prebuilt binaries and automatically installs lightweight `nvidia-cublas-cu12` / `nvidia-cuda-runtime-cu12` wheels into `~/.qwen4_fast/venv` (zero full CUDA Toolkit required). If you run `./qwen4_fast_iq` manually outside `tools/serve.py`, add the wheel library path:
+### `libcublas.so.13: cannot open shared object file` (Linux without CUDA Toolkit)
+`deploy.sh` checks `ldd` on prebuilt binaries and automatically installs lightweight `nvidia-cublas` / `nvidia-cuda-runtime` (CUDA 13) wheels into `~/.qwen4_fast/venv` (zero full CUDA Toolkit required). If you run `./qwen4_fast_iq` manually outside `tools/serve.py`, add the wheel library path:
 ```bash
 export LD_LIBRARY_PATH="$(~/.qwen4_fast/venv/bin/python -c 'import glob,os,site; print(":".join(glob.glob(os.path.join(site.getsitepackages()[0],"nvidia","*","lib"))))'):${LD_LIBRARY_PATH:-}"
 ```
 
 ### Blackwell (`RTX 50xx` / `RTX PRO 4500`) driver or `--build-from-source` errors
-- Prebuilt `qwen4_fast` (`sm_120a`) requires an **NVIDIA R570+ driver** supporting CUDA 12.8+ (check with `nvidia-smi`).
-- Local compilation with `--build-from-source` requires **CUDA Toolkit 12.8+** (`nvcc --version`).
+- Prebuilt CUDA 13.5 binaries require an **NVIDIA R580+ driver** supporting CUDA 13.x (R620+ for CUDA 13.5 features/platforms; check with `nvidia-smi`).
+- Local compilation with `--build-from-source` requires **CUDA Toolkit 13.5+** (`nvcc --version`).
 
 ### Out of Memory (OOM) on 12 GB GPUs (`RTX 3060 / 3080 Ti / 4070 Ti / 5070`)
 - Ensure the hot-expert routing profile is enabled (`--expert-profile profiles/expert_profile_q4ep.bin`) and KV cache is `--kv int8` (at `64K`–`128K`) or `--kv int4` (at `256K`). This caps VRAM at `11.63 GiB`.

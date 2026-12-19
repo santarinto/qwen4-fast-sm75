@@ -13,7 +13,7 @@ jobs:
   build-linux:
     runs-on: ubuntu-24.04
     container:
-      image: nvidia/cuda:12.8.1-devel-ubuntu22.04
+      image: nvidia/cuda:13.5.1-devel-ubuntu22.04
     steps:
       - uses: actions/checkout@v4
 
@@ -41,12 +41,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install CUDA Toolkit 12.8
-        uses: Jimver/cuda-toolkit@v0.2.36
-        with:
-          cuda: '12.8.0'
-          method: 'network'
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev"]'
+      - name: Install CUDA Toolkit 13.5.1
+        shell: pwsh
+        run: |
+          $url = "https://developer.download.nvidia.com/compute/cuda/13.5.1/network_installers/cuda_13.5.1_windows_x86_64_network.exe"
+          $installer = Join-Path $env:RUNNER_TEMP "cuda_13.5.1_windows_x86_64_network.exe"
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          $args = @("-s", "nvcc_13.5", "cudart_13.5", "cublas_13.5", "cublas_dev_13.5", "cccl_13.5")
+          $p = Start-Process -FilePath $installer -ArgumentList $args -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "CUDA Toolkit 13.5.1 installer failed with exit code $($p.ExitCode)" }
+          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5"
+          if (-not (Test-Path (Join-Path $cudaPath "bin\nvcc.exe"))) {
+            throw "CUDA Toolkit 13.5.1 installation did not produce $cudaPath\bin\nvcc.exe"
+          }
+          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Compile multi-arch Windows IQ fatbin (sm_80 + sm_86 + sm_89 + sm_90)
         shell: cmd
@@ -67,9 +76,17 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist_win | Out-Null
           Copy-Item qwen4_fast_iq.exe dist_win\
           $cudaBin = Join-Path $env:CUDA_PATH "bin"
-          foreach ($dll in @("cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll")) {
-            $p = Join-Path $cudaBin $dll
-            if (Test-Path $p) { Copy-Item $p dist_win\ }
+          $cudaDllDirs = @((Join-Path $cudaBin "x64"), $cudaBin)
+          foreach ($dll in @("cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll")) {
+            $found = $null
+            foreach ($dir in $cudaDllDirs) {
+              $candidate = Join-Path $dir $dll
+              if (Test-Path $candidate) { $found = $candidate; break }
+            }
+            if (-not $found) {
+              throw "Required CUDA 13 runtime DLL not found: $dll (searched $($cudaDllDirs -join ', '))"
+            }
+            Copy-Item $found dist_win\
           }
           Compress-Archive -Path dist_win\* -DestinationPath qwen4_fast-windows-x86_64.zip -Force
 

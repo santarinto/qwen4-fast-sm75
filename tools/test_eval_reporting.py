@@ -70,13 +70,13 @@ class ProvenanceTests(unittest.TestCase):
                          "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
 
     def test_visibility_and_toolkit(self):
-        output = ("", "Cuda compilation tools, release 12.8, V12.8.93",
+        output = ("", "Cuda compilation tools, release 13.5, V13.5.79",
                   "0, GPU-aaaa, Quadro RTX 6000, 7.5, 620\n1, GPU-bbbb, RTX 3090, 8.6, 620", "abcdef")
         with patch.object(provenance, "_probe", side_effect=output), patch.dict(
             os.environ, {"CUDA_VISIBLE_DEVICES": "GPU-bbbb"}
         ):
             result = provenance.collect_provenance()
-        self.assertEqual(result["local_nvcc_version"], "12.8.93")
+        self.assertEqual(result["local_nvcc_version"], "13.5.79")
         self.assertEqual(result["visible_gpu_inventory"],
                          [{"name": "RTX 3090", "compute_cap": "8.6", "driver_version": "620"}])
 
