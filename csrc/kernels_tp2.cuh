@@ -2035,6 +2035,36 @@ __global__ void __launch_bounds__(256) k_tp2_moe_gu_silu_q8_pf(
                         }
                     }
                 }
+            } else if constexpr (GU_TYPE == GGML_TYPE_Q4_K) {
+                // Two passes keep only eight accumulators live at a time (zero
+                // spills on CUDA 13.5 sm_86/sm_89); weight loads are unchanged.
+                float ag[8] = {0,0,0,0,0,0,0,0};
+                #pragma unroll
+                for (int kbx = sb0; kbx < 8; kbx += 4)
+                    dot256_sub8_typed<GU_TYPE, 8>(gp, kbx, sub8, &s_x[0][0], 64, ag);
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    float g = warp_reduce_sum(ag[t]);
+                    if (lane == 0 && t < m) s_act[t][r] = g;
+                }
+                float au[8] = {0,0,0,0,0,0,0,0};
+                #pragma unroll
+                for (int kbx = sb0; kbx < 8; kbx += 4)
+                    dot256_sub8_typed<GU_TYPE, 8>(up, kbx, sub8, &s_x[0][0], 64, au);
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    float u = warp_reduce_sum(au[t]);
+                    if (lane == 0 && t < m) {
+                        float g = s_act[t][r];
+                        s_act[t][r] = __bfloat162float(__float2bfloat16(silu_bitexact_f32(g) * u));
+                        if constexpr (DEBUG) {
+                            int pos = start + chunk + t;
+                            size_t assign = (size_t)sorted_tok[pos] * 8 + sorted_slot[pos];
+                            tp2_gu_debug_dump(g, u, assign, blk * 32 + r, false,
+                                              dbg_g, dbg_u, dbg_v);
+                        }
+                    }
+                }
             } else {
                 float ag[8] = {0,0,0,0,0,0,0,0}, au[8] = {0,0,0,0,0,0,0,0};
                 #pragma unroll
