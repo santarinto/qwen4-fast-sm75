@@ -405,7 +405,14 @@ bool run_count(int count, bool edge, bool t1_fixture = false, bool instrument = 
     sorted_slot.from_host(slot_h); topk_ids.from_host(topk_h);
     DeviceArray<float> topkw((size_t)count * 8); topkw.from_host(topkw_h);
 
-    std::vector<block_q8_1> gux_h((size_t)count * 64), dnx_h((size_t)count * 16);
+    // The raw grouped DN kernel evaluates fixed four-/eight-position tail
+    // helpers before masking output stores. Seven initialized padding
+    // positions (16 blocks each) cover every such read, including an
+    // eight-position read starting at the last logical position. The logical
+    // count and all output/oracle sizes remain unchanged.
+    constexpr int dn_tail_pad_positions = 7;
+    std::vector<block_q8_1> gux_h((size_t)count * 64),
+        dnx_h((size_t)(count + dn_tail_pad_positions) * 16);
     fill_activations(gux_h, 4000 + count + (edge ? 100 : 0), edge);
     fill_activations(dnx_h, 5000 + count + (edge ? 100 : 0), edge);
     DeviceArray<block_q8_1> gux(gux_h.size()), dnx(dnx_h.size()), dnx_t1(dnx_h.size());

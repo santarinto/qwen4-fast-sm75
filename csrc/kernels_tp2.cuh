@@ -1654,6 +1654,13 @@ __global__ void __launch_bounds__(256, 3) k_tp2_moe_gu_silu_s8tc_stile(
                 }
                 __syncthreads();
             }
+#if Q4TP2_GU_SHARED_EXPERT_METADATA
+            // The chunk-loop condition reads s_cnt after the final chunk
+            // barrier. Do not let thread 0 replace metadata for the next work
+            // item until every warp has finished that read. The zero-count
+            // path above executes the same extra barrier before continuing.
+            __syncthreads();
+#endif
         }
     } else {
     int n_act = n_active_ptr[0];
