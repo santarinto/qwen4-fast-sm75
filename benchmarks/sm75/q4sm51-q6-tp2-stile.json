@@ -1,0 +1,190 @@
+{
+  "schema": 1,
+  "task": "Q4SM TP2 H2 / PR #40",
+  "record": "PR #40 Q6_K TP2 stile short3 panel (0 vs gu vs gu+dn)",
+  "source": "PR #40 Q6_K TP2 stile validation, merged in main 491ef4357b2152d411949c3ffed4394ad1b0167a",
+  "source_commit": "2cb4dd7c54055f96d0fb4b2681a3d33ba701e6de",
+  "merge_commit": "491ef4357b2152d411949c3ffed4394ad1b0167a",
+  "main_ref_commit": "545e4346b81b1eb153af3f5d9c16e9e2dce16f68",
+  "engine_sha256": "f494cab436602450e3d594ebda7d4c9c2377246702c408ad19b5f58b8a9bab5e",
+  "main_ref_engine_sha256": "5912fa75c6fcd2f9756e57d2373d5364f50831735e69f061372b56f62200c176",
+  "hardware": "2x Quadro RTX 6000 (sm_75, 24 GB each, NVLink)",
+  "cuda_version": "13.5",
+  "driver_version": "620.73.04",
+  "engine_build": {
+    "functions": 834,
+    "main_ref_functions": 832,
+    "nonzero_spill_or_stack": 0
+  },
+  "model": "Qwen4-35B-A3B UD-Q6_K pack (qwen4_q6.q4iq)",
+  "protocol": {
+    "name": "panel-engine_rc5-v1-short3-ids-file",
+    "mode": "dflash2",
+    "layout": "tp2",
+    "topology": "2gpu-nvlink",
+    "transport": "ids-file",
+    "rounds": 3,
+    "warmup_round": 0,
+    "measured_rounds": [
+      1,
+      2
+    ],
+    "prompts": 14,
+    "responses_per_config": 42,
+    "max_new": 128,
+    "max_seq": 65536,
+    "kv": "int8",
+    "ple": "BF16",
+    "temp": 0,
+    "seed": 42,
+    "prompts_tsv_sha256": "72301b3a8998298da6bf6b908f4434b1811adbf3b31a6d23228afa84d42a4a66",
+    "panel_ids_rounds_sha256": "40e6cfb3fb39aec362e0fffdd71993855fd0b1dadebec2b200ed772e81a817b6"
+  },
+  "measurements": [
+    {
+      "config": "base",
+      "env": "Q4SM_TP2_Q6_STILE=0",
+      "prefill_tps": 1190.965,
+      "decode_tps": 186.324,
+      "e2e_tps": 442.95,
+      "ttft_s": 0.2338,
+      "avg_accept": 2.9911,
+      "responses": 42,
+      "errors": 0,
+      "min_free_gpu0_mib": 7704,
+      "min_free_gpu1_mib": 7252,
+      "max_used_gpu0_mib": 14811,
+      "max_used_gpu1_mib": 15263,
+      "delta_vs_base_pct": {
+        "prefill_tps": 0.0,
+        "decode_tps": 0.0,
+        "ttft_s": 0.0,
+        "e2e_tps": 0.0
+      }
+    },
+    {
+      "config": "gu",
+      "env": "Q4SM_TP2_Q6_STILE=gu",
+      "prefill_tps": 1245.51,
+      "decode_tps": 195.577,
+      "e2e_tps": 464.51,
+      "ttft_s": 0.2235,
+      "avg_accept": 2.9911,
+      "responses": 42,
+      "errors": 0,
+      "min_free_gpu0_mib": 7704,
+      "min_free_gpu1_mib": 7252,
+      "max_used_gpu0_mib": 14811,
+      "max_used_gpu1_mib": 15263,
+      "delta_vs_base_pct": {
+        "prefill_tps": 4.58,
+        "decode_tps": 4.966,
+        "ttft_s": -4.405,
+        "e2e_tps": 4.867
+      }
+    },
+    {
+      "config": "gu+dn",
+      "env": "Q4SM_TP2_Q6_STILE=gu+dn",
+      "prefill_tps": 1358.302,
+      "decode_tps": 199.919,
+      "e2e_tps": 482.57,
+      "ttft_s": 0.205,
+      "avg_accept": 2.9911,
+      "responses": 42,
+      "errors": 0,
+      "min_free_gpu0_mib": 7704,
+      "min_free_gpu1_mib": 7252,
+      "max_used_gpu0_mib": 14811,
+      "max_used_gpu1_mib": 15263,
+      "delta_vs_base_pct": {
+        "prefill_tps": 14.051,
+        "decode_tps": 7.296,
+        "ttft_s": -12.318,
+        "e2e_tps": 8.945
+      }
+    }
+  ],
+  "gate_a": {
+    "main_vs_base0": {
+      "responses": 42,
+      "token_diffs": 0,
+      "status": "PASS"
+    },
+    "base0_vs_gu": {
+      "responses": 42,
+      "token_diffs": 0,
+      "status": "PASS"
+    },
+    "base0_vs_gudn": {
+      "responses": 42,
+      "token_diffs": 0,
+      "status": "PASS"
+    },
+    "main_vs_gu": {
+      "responses": 42,
+      "token_diffs": 0,
+      "status": "PASS"
+    },
+    "main_vs_gudn": {
+      "responses": 42,
+      "token_diffs": 0,
+      "status": "PASS"
+    },
+    "gu_vs_gudn": {
+      "responses": 42,
+      "token_diffs": 0,
+      "status": "PASS"
+    },
+    "all_pairs_token_diffs": 0,
+    "note": "All six pair comparisons (main/base0/gu/gu+dn) matched 42/42 exact token IDs."
+  },
+  "verification": {
+    "gpu_parity": {
+      "status": "PASS",
+      "cases": 123,
+      "mismatches": 0
+    },
+    "memcheck_parity": {
+      "status": "PASS",
+      "cases": 123,
+      "errors": 0
+    },
+    "engine_memcheck": {
+      "status": "PASS",
+      "modes": [
+        "0",
+        "gu"
+      ],
+      "prefill": [
+        "B=45 C=64",
+        "B=64 C=64"
+      ],
+      "errors": 0
+    },
+    "coverage_ud_q6_k": {
+      "gu": "24/40 GU, 0/40 DN",
+      "gu+dn": "24/40 GU, 40/40 DN",
+      "both_ranks": true
+    },
+    "graph_replay": {
+      "status": "PASS",
+      "verify_T": [
+        1,
+        2,
+        4,
+        6,
+        8
+      ],
+      "eager_and_graph": true
+    }
+  },
+  "notes": [
+    "All values are from PR #40 validation summary cells; no values were inferred or converted.",
+    "Measurements were taken on PR #40 validation before the default-on follow-up; base/gu/gu+dn were selected with Q4SM_TP2_Q6_STILE=0/gu/gu+dn.",
+    "After the default-on follow-up Q6_K stile gu+dn is enabled by default in --tp2; disable it with Q4SM_TP2_Q6_STILE=0 (gu and gu+dn remain explicit overrides).",
+    "avg_accept 2.9911 is identical in all three configurations; min free VRAM is unchanged (GPU0 7704 MiB, GPU1 7252 MiB).",
+    "Gate A: 42/42 exact token IDs for main/base/gu/gu+dn; no token diffs in any of the six pair comparisons.",
+    "Coverage: gu 24/40 GU and 0/40 DN; gu+dn 24/40 GU and 40/40 DN on both ranks."
+  ]
+}

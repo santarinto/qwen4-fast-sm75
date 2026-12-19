@@ -1067,8 +1067,9 @@ struct Qwen4IQEngine {
     int  tp2_rank = -1;
     bool tp2_q8_gu_requested = false;  // Q4SM_TP2_Q8_STILE=gu|gu+dn
     bool tp2_q8_dn_requested = false;  // Q4SM_TP2_Q8_STILE=gu+dn
-    bool tp2_q6_gu_requested = false;  // Q4SM_TP2_Q6_STILE=gu|gu+dn
-    bool tp2_q6_dn_requested = false;  // Q4SM_TP2_Q6_STILE=gu+dn
+    bool tp2_q6_gu_requested = false;  // Q4SM_TP2_Q6_STILE=gu|gu+dn (default gu+dn under --tp2)
+    bool tp2_q6_dn_requested = false;  // Q4SM_TP2_Q6_STILE=gu+dn (default gu+dn under --tp2)
+    bool tp2_q6_stile_explicit = false; // Q4SM_TP2_Q6_STILE was explicitly set
     uint8_t* d_tp2_inbox = nullptr;
     uint64_t* d_tp2_ready = nullptr;
     uint64_t* d_tp2_consumed = nullptr;
@@ -1831,6 +1832,7 @@ struct Qwen4IQEngine {
             }
         }
         if (const char* v = std::getenv("Q4SM_TP2_Q6_STILE")) {
+            tp2_q6_stile_explicit = true;
             if (!std::strcmp(v, "0")) {
                 tp2_q6_gu_requested = false;
                 tp2_q6_dn_requested = false;
@@ -1849,6 +1851,11 @@ struct Qwen4IQEngine {
                 std::fprintf(stderr, "ERROR: Q4SM_TP2_Q6_STILE requires --tp2.\n");
                 std::exit(1);
             }
+        } else if (tp2_mode) {
+            // Q6_K stile gu+dn is the default TP2 path. Explicit
+            // Q4SM_TP2_Q6_STILE=0|gu|gu+dn overrides it.
+            tp2_q6_gu_requested = true;
+            tp2_q6_dn_requested = true;
         }
         {
             int dbg = parse_flag_env("Q4SM_DEBUG");
@@ -2589,21 +2596,27 @@ struct Qwen4IQEngine {
             total_exp_bytes += lw.blob_bytes * NUM_EXPERTS;
         }
         if (tp2_q6_gu_requested || tp2_q6_dn_requested) {
-            // Mixed-format layers keep their existing paths; report what the
-            // opt-in actually enabled so a flag-on A/B cannot silently be a no-op.
-            printf("[TP2] Q4SM_TP2_Q6_STILE=%s: Q6_K stile enabled on %d/%d GU and %d/%d DN layers\n",
-                   tp2_q6_dn_requested ? "gu+dn" : "gu",
-                   tp2_q6_gu_layers, NUM_LAYERS, tp2_q6_dn_layers, NUM_LAYERS);
-            if ((tp2_q6_gu_requested && tp2_q6_gu_layers == 0) ||
-                (tp2_q6_dn_requested && tp2_q6_dn_layers == 0)) {
-                std::fprintf(stderr,
-                    "WARNING: [TP2] Q4SM_TP2_Q6_STILE=%s requested, but no %s%s%s layer has Q6_K "
-                    "weights; that part of the opt-in has no effect.\n",
-                    tp2_q6_dn_requested ? "gu+dn" : "gu",
-                    (tp2_q6_gu_requested && tp2_q6_gu_layers == 0) ? "GU" : "",
-                    ((tp2_q6_gu_requested && tp2_q6_gu_layers == 0) &&
-                     (tp2_q6_dn_requested && tp2_q6_dn_layers == 0)) ? "/" : "",
-                    (tp2_q6_dn_requested && tp2_q6_dn_layers == 0) ? "DN" : "");
+            // Mixed-format layers keep their existing paths; report what was
+            // actually enabled so an explicit A/B cannot silently be a no-op.
+            // The default on packs without Q6_K layers stays quiet; a WARNING
+            // is emitted only when the caller explicitly requested Q6_K stile.
+            const bool any_q6_enabled = tp2_q6_gu_layers > 0 || tp2_q6_dn_layers > 0;
+            if (tp2_q6_stile_explicit || any_q6_enabled) {
+                printf("[TP2] Q4SM_TP2_Q6_STILE=%s: Q6_K stile enabled on %d/%d GU and %d/%d DN layers\n",
+                       tp2_q6_dn_requested ? "gu+dn" : "gu",
+                       tp2_q6_gu_layers, NUM_LAYERS, tp2_q6_dn_layers, NUM_LAYERS);
+                if (tp2_q6_stile_explicit &&
+                    ((tp2_q6_gu_requested && tp2_q6_gu_layers == 0) ||
+                     (tp2_q6_dn_requested && tp2_q6_dn_layers == 0))) {
+                    std::fprintf(stderr,
+                        "WARNING: [TP2] Q4SM_TP2_Q6_STILE=%s requested, but no %s%s%s layer has Q6_K "
+                        "weights; that part of the opt-in has no effect.\n",
+                        tp2_q6_dn_requested ? "gu+dn" : "gu",
+                        (tp2_q6_gu_requested && tp2_q6_gu_layers == 0) ? "GU" : "",
+                        ((tp2_q6_gu_requested && tp2_q6_gu_layers == 0) &&
+                         (tp2_q6_dn_requested && tp2_q6_dn_layers == 0)) ? "/" : "",
+                        (tp2_q6_dn_requested && tp2_q6_dn_layers == 0) ? "DN" : "");
+                }
             }
         }
         printf("Loaded dense weights (%.2f GiB raw + %.2f GiB s8tc_packed%s) in %.2fs\n",
@@ -4356,7 +4369,8 @@ struct Qwen4IQEngine {
             const bool use_stile_gu = lw.tp2_stile_gu;
             const bool use_stile_dn = lw.tp2_stile_dn;
             // Q4SM_TP2_Q8_STILE / Q4SM_TP2_Q6_STILE only add Q8_0 / Q6_K to the
-            // pre-existing TP2 stile set. These are therefore the choices with that opt-in removed.
+            // pre-existing TP2 stile set. Q6_K defaults to gu+dn on TP2 (disable
+            // with Q4SM_TP2_Q6_STILE=0); these are the choices with the opt-in removed.
             const bool reference_stile_gu = gtype_supports_moe_stile(lw.gu_type);
             const bool reference_stile_dn = gtype_supports_moe_stile(lw.dn_type);
             const tp2_b1_stile_policy b1_policy = make_tp2_b1_stile_policy(
