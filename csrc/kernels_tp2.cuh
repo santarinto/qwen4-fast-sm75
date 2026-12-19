@@ -1895,7 +1895,7 @@ __global__ void __launch_bounds__(256) k_tp2_moe_gu_silu_q8_t1(
 }
 
 
-template<int GU_TYPE, bool DEBUG = false>
+template<int GU_TYPE, bool DEBUG = false, bool COMPACT_Q6 = false>
 __global__ void __launch_bounds__(256) k_tp2_moe_gu_silu_q8_pf(
     const uint8_t* const* __restrict__ exp_ptrs,
     const int* __restrict__ active_exps,
@@ -1943,12 +1943,13 @@ __global__ void __launch_bounds__(256) k_tp2_moe_gu_silu_q8_pf(
             int row = blk * 32 + r;
             const uint8_t* gp = base + (size_t)row * gu_row_bytes;
             const uint8_t* up = base + up_off + (size_t)row * gu_row_bytes;
+            if constexpr (COMPACT_Q6) { gp = base; up = base + up_off; }
             if (m == 1) {
                 float ag[1] = {0.0f}, au[1] = {0.0f};
                 #pragma unroll
                 for (int kbx = sb0; kbx < 8; kbx += 4) {
-                    dot256_sub8_typed<GU_TYPE, 1>(gp, kbx, sub8, &s_x[0][0], 64, ag);
-                    dot256_sub8_typed<GU_TYPE, 1>(up, kbx, sub8, &s_x[0][0], 64, au);
+                    tp2_moe_dot256_sub8<GU_TYPE, 1, COMPACT_Q6>(gp, base, row, 8, kbx, sub8, &s_x[0][0], 64, ag);
+                    tp2_moe_dot256_sub8<GU_TYPE, 1, COMPACT_Q6>(up, base + up_off, row, 8, kbx, sub8, &s_x[0][0], 64, au);
                 }
                 float g = warp_reduce_sum(ag[0]), u = warp_reduce_sum(au[0]);
                 if (lane == 0) {
@@ -1964,8 +1965,8 @@ __global__ void __launch_bounds__(256) k_tp2_moe_gu_silu_q8_pf(
                 float ag[2] = {0.0f, 0.0f}, au[2] = {0.0f, 0.0f};
                 #pragma unroll
                 for (int kbx = sb0; kbx < 8; kbx += 4) {
-                    dot256_sub8_typed<GU_TYPE, 2>(gp, kbx, sub8, &s_x[0][0], 64, ag);
-                    dot256_sub8_typed<GU_TYPE, 2>(up, kbx, sub8, &s_x[0][0], 64, au);
+                    tp2_moe_dot256_sub8<GU_TYPE, 2, COMPACT_Q6>(gp, base, row, 8, kbx, sub8, &s_x[0][0], 64, ag);
+                    tp2_moe_dot256_sub8<GU_TYPE, 2, COMPACT_Q6>(up, base + up_off, row, 8, kbx, sub8, &s_x[0][0], 64, au);
                 }
                 #pragma unroll
                 for (int t = 0; t < 2; ++t) {
@@ -1984,8 +1985,8 @@ __global__ void __launch_bounds__(256) k_tp2_moe_gu_silu_q8_pf(
                 float ag[4] = {0,0,0,0}, au[4] = {0,0,0,0};
                 #pragma unroll
                 for (int kbx = sb0; kbx < 8; kbx += 4) {
-                    dot256_sub8_typed<GU_TYPE, 4>(gp, kbx, sub8, &s_x[0][0], 64, ag);
-                    dot256_sub8_typed<GU_TYPE, 4>(up, kbx, sub8, &s_x[0][0], 64, au);
+                    tp2_moe_dot256_sub8<GU_TYPE, 4, COMPACT_Q6>(gp, base, row, 8, kbx, sub8, &s_x[0][0], 64, ag);
+                    tp2_moe_dot256_sub8<GU_TYPE, 4, COMPACT_Q6>(up, base + up_off, row, 8, kbx, sub8, &s_x[0][0], 64, au);
                 }
                 #pragma unroll
                 for (int t = 0; t < 4; ++t) {
@@ -2008,8 +2009,8 @@ __global__ void __launch_bounds__(256) k_tp2_moe_gu_silu_q8_pf(
                     float ag[4] = {}, au[4] = {};
                     #pragma unroll
                     for (int kbx = sb0; kbx < 8; kbx += 4) {
-                        dot256_sub8_typed<GU_TYPE, 4>(gp, kbx, sub8, &s_x[first][0], 64, ag);
-                        dot256_sub8_typed<GU_TYPE, 4>(up, kbx, sub8, &s_x[first][0], 64, au);
+                        tp2_moe_dot256_sub8<GU_TYPE, 4, COMPACT_Q6>(gp, base, row, 8, kbx, sub8, &s_x[first][0], 64, ag);
+                        tp2_moe_dot256_sub8<GU_TYPE, 4, COMPACT_Q6>(up, base + up_off, row, 8, kbx, sub8, &s_x[first][0], 64, au);
                     }
                     #pragma unroll
                     for (int t = 0; t < 4; ++t) {
@@ -2029,8 +2030,8 @@ __global__ void __launch_bounds__(256) k_tp2_moe_gu_silu_q8_pf(
                 float ag[8] = {0,0,0,0,0,0,0,0}, au[8] = {0,0,0,0,0,0,0,0};
                 #pragma unroll
                 for (int kbx = sb0; kbx < 8; kbx += 4) {
-                    dot256_sub8_typed<GU_TYPE, 8>(gp, kbx, sub8, &s_x[0][0], 64, ag);
-                    dot256_sub8_typed<GU_TYPE, 8>(up, kbx, sub8, &s_x[0][0], 64, au);
+                    tp2_moe_dot256_sub8<GU_TYPE, 8, COMPACT_Q6>(gp, base, row, 8, kbx, sub8, &s_x[0][0], 64, ag);
+                    tp2_moe_dot256_sub8<GU_TYPE, 8, COMPACT_Q6>(up, base + up_off, row, 8, kbx, sub8, &s_x[0][0], 64, au);
                 }
                 #pragma unroll
                 for (int t = 0; t < 8; ++t) {

@@ -476,6 +476,66 @@ __device__ __forceinline__ void dot256_sub8_q6_K(
     }
 }
 
+// TP2 compact Q6_K lane-packed stile dot. `tile` addresses one compact
+// 16-row x K=256 tile; group payload is [16 low nibbles bytes, 8 high-plane
+// bytes] for each row. Each lane/group computes the same two DP4A partials as
+// dot256_sub8_q6_K; scales and d retain canonical signed/FP16 interpretation.
+template<int B_TOK>
+__device__ __forceinline__ void dot256_sub8_q6_K_compact(
+    const uint8_t* __restrict__ tile, int row16, int sub8,
+    const block_q8_1* __restrict__ x_q8, int x_stride_blk, int kbx,
+    float acc[B_TOK]
+) {
+    const int g=sub8, local=row16;
+    const size_t qoff=(static_cast<size_t>(g)*16u+static_cast<size_t>(local))*24u;
+    const size_t soff=3072u+(static_cast<size_t>(g)*16u+static_cast<size_t>(local))*2u;
+    const int8_t* scale=reinterpret_cast<const int8_t*>(tile+soff);
+    const float d6=__half2float(*reinterpret_cast<const half*>(tile+3328u+static_cast<size_t>(local)*2u));
+    const float sc0=d6*(float)scale[0], sc1=d6*(float)scale[1];
+    const uint8_t* q=tile+qoff;
+    int v[8];
+    #pragma unroll
+    for(int w=0;w<8;++w) {
+        uint32_t packed=0;
+        #pragma unroll
+        for(int b=0;b<4;++b) {
+            const int j=w*4+b;
+            const uint8_t lo=(j&1)?(q[j>>1]>>4):(q[j>>1]&15u);
+            const uint8_t hi=(q[16+(j>>2)]>>(2*(j&3)))&3u;
+            const int8_t code=(int8_t)((int)(lo|(hi<<4))-32);
+            packed|=(uint32_t)(uint8_t)code<<(8*b);
+        }
+        v[w]=(int)packed;
+    }
+    #pragma unroll
+    for(int t=0;t<B_TOK;++t) {
+        const block_q8_1* bx=x_q8+t*x_stride_blk+kbx*8+sub8;
+        int s0=0,s1=0;
+        #pragma unroll
+        for(int i=0;i<4;++i) {
+            s0=__dp4a(v[i],get_int_b4(bx->qs,i),s0);
+            s1=__dp4a(v[i+4],get_int_b4(bx->qs,i+4),s1);
+        }
+        const float d8=__low2float(bx->ds);
+        acc[t]+=d8*(sc0*(float)s0+sc1*(float)s1);
+    }
+}
+
+template<int GTYPE,int B_TOK>
+__device__ __forceinline__ void dot256_sub8_typed(const void*,int,int,const block_q8_1*,int,float[B_TOK]);
+
+template<int GTYPE,int B_TOK,bool COMPACT_Q6>
+__device__ __forceinline__ void tp2_moe_dot256_sub8(
+    const uint8_t* row_ptr,const uint8_t* matrix,int row,int k_blocks,int kbx,int sub8,
+    const block_q8_1* x,int stride,float acc[B_TOK]) {
+    if constexpr (COMPACT_Q6) {
+        const uint8_t* tile=matrix+((size_t)(row>>4)*k_blocks+kbx)*3360u;
+        dot256_sub8_q6_K_compact<B_TOK>(tile,row&15,sub8,x,stride,kbx,acc);
+    } else {
+        dot256_sub8_typed<GTYPE,B_TOK>(row_ptr,kbx,sub8,x,stride,acc);
+    }
+}
+
 // 8. IQ3_S (1 super-block of 256 = 8 groups of 32)
 template<int B_TOK>
 __device__ __forceinline__ void dot256_sub8_iq3_s(

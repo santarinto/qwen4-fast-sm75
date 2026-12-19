@@ -1064,6 +1064,8 @@ struct Qwen4IQEngine {
     int  tp2_rank = -1;
     bool tp2_q8_gu_requested = false;  // Q4SM_TP2_Q8_STILE=gu|gu+dn
     bool tp2_q8_dn_requested = false;  // Q4SM_TP2_Q8_STILE=gu+dn
+    bool tp2_q6k_gu_requested = false; // Q4SM_TP2_Q6K_STILE=gu|gu+dn
+    bool tp2_q6k_dn_requested = false; // Q4SM_TP2_Q6K_STILE=gu+dn
     uint8_t* d_tp2_inbox = nullptr;
     uint64_t* d_tp2_ready = nullptr;
     uint64_t* d_tp2_consumed = nullptr;
@@ -1825,6 +1827,26 @@ struct Qwen4IQEngine {
                 std::exit(1);
             }
         }
+        if (const char* v = std::getenv("Q4SM_TP2_Q6K_STILE")) {
+            if (!std::strcmp(v, "0")) {
+                tp2_q6k_gu_requested = false;
+                tp2_q6k_dn_requested = false;
+            } else if (!std::strcmp(v, "gu")) {
+                tp2_q6k_gu_requested = true;
+                tp2_q6k_dn_requested = false;
+            } else if (!std::strcmp(v, "gu+dn")) {
+                tp2_q6k_gu_requested = true;
+                tp2_q6k_dn_requested = true;
+            } else {
+                std::fprintf(stderr,
+                    "ERROR: Q4SM_TP2_Q6K_STILE must be exactly 0, gu, or gu+dn (got '%s').\\n", v);
+                std::exit(1);
+            }
+            if (!tp2_mode && (tp2_q6k_gu_requested || tp2_q6k_dn_requested)) {
+                std::fprintf(stderr, "ERROR: Q4SM_TP2_Q6K_STILE requires --tp2.\\n");
+                std::exit(1);
+            }
+        }
         {
             int dbg = parse_flag_env("Q4SM_DEBUG");
             if (dbg >= 0) debug_log = (dbg != 0);
@@ -2472,8 +2494,10 @@ struct Qwen4IQEngine {
             lw.orig_blob_bytes = lw.blob_bytes;
             lw.orig_up_off = lw.up_off;
             lw.orig_dn_off = lw.dn_off;
-            lw.tp2_stile_gu = tp2_mode && gtype_supports_moe_stile(lw.gu_type);
-            lw.tp2_stile_dn = tp2_mode && gtype_supports_moe_stile(lw.dn_type);
+            lw.tp2_stile_gu = tp2_mode && (gtype_supports_moe_stile(lw.gu_type) ||
+                (tp2_q6k_gu_requested && lw.gu_type == GGML_TYPE_Q6_K));
+            lw.tp2_stile_dn = tp2_mode && (gtype_supports_moe_stile(lw.dn_type) ||
+                (tp2_q6k_dn_requested && lw.dn_type == GGML_TYPE_Q6_K));
             if (tp2_mode) {
                 size_t up_o = lw.orig_up_off;
                 size_t dn_o = lw.orig_dn_off;
@@ -3029,6 +3053,13 @@ struct Qwen4IQEngine {
                                         std::fprintf(stderr, "ERROR: [TP2] Q8_0 GU repack validation failed at layer %d expert %d\n", l, e);
                                         std::exit(1);
                                     }
+                                } else if (l_gu_t == GGML_TYPE_Q6_K) {
+                                    const size_t nbytes=(size_t)(MOE_INTER/2)*(HIDDEN_SIZE/256)*210u;
+                                    if (!repack_q6k_to_stile(ptr,nbytes,ptr,MOE_INTER/2,HIDDEN_SIZE/256) ||
+                                        !repack_q6k_to_stile(ptr+up_off_l,nbytes,ptr+up_off_l,MOE_INTER/2,HIDDEN_SIZE/256)) {
+                                        std::fprintf(stderr,"ERROR: [TP2] Q6_K GU compact repack failed at layer %d expert %d\n",l,e);
+                                        std::exit(1);
+                                    }
                                 } else {
                                     repack_moe_matrix_to_stile_host(l_gu_t, ptr, MOE_INTER / 2, HIDDEN_SIZE);
                                     repack_moe_matrix_to_stile_host(l_gu_t, ptr + up_off_l, MOE_INTER / 2, HIDDEN_SIZE);
@@ -3038,6 +3069,12 @@ struct Qwen4IQEngine {
                                 if (l_dn_t == GGML_TYPE_Q8_0) {
                                     if (!repack_q8_0_matrix_to_stile_host(ptr + dn_off_l, HIDDEN_SIZE / 2, MOE_INTER)) {
                                         std::fprintf(stderr, "ERROR: [TP2] Q8_0 DN repack validation failed at layer %d expert %d\n", l, e);
+                                        std::exit(1);
+                                    }
+                                } else if (l_dn_t == GGML_TYPE_Q6_K) {
+                                    const size_t nbytes=(size_t)(HIDDEN_SIZE/2)*(MOE_INTER/256)*210u;
+                                    if (!repack_q6k_to_stile(ptr+dn_off_l,nbytes,ptr+dn_off_l,HIDDEN_SIZE/2,MOE_INTER/256)) {
+                                        std::fprintf(stderr,"ERROR: [TP2] Q6_K DN compact repack failed at layer %d expert %d\n",l,e);
                                         std::exit(1);
                                     }
                                 } else {
@@ -4281,7 +4318,12 @@ struct Qwen4IQEngine {
             // bound for verify sizes (B4: 4096 DN CTAs instead of 8192, B6:
             // 6144, B8 unchanged). Prefill sizes keep the previous grids.
             int me = (B == 1) ? 8 : ((B <= 8) ? std::min(64, 8 * B) : ((B <= 16) ? 128 : 256));
-            if (use_stile_gu) {
+            if (use_stile_gu && lw.gu_type == GGML_TYPE_Q6_K && tp2_q6k_gu_requested) {
+                int gu_grid=(B==1)?std::max(128,num_sms*2):(num_sms*4);
+                k_tp2_moe_gu_silu_q8_pf<GGML_TYPE_Q6_K,false,true><<<dim3(me,8),256,0,stream>>>(
+                    lw.d_exp_ptrs,d_act_exp,d_n_act,d_exp_off,d_sorted_tok,d_sorted_slot,
+                    d_q8_2048,d_tp2_gu_local_canon,lw.gu_row_bytes,lw.up_off);
+            } else if (use_stile_gu) {
                 int gu_grid = (B == 1) ? std::max(128, num_sms * 2) : (num_sms * 4);
                 #define CALL_TP2_GU_ST(GT) k_tp2_moe_gu_silu_s8tc_stile<GT, 36><<<gu_grid, 256, 0, stream>>>(lw.d_exp_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_q8_2048, d_tp2_gu_local_canon, lw.up_off, raw_t1_epilogue, nullptr, nullptr, nullptr)
                 DISPATCH_TP2_MOE_STILE_TYPE(lw.gu_type, CALL_TP2_GU_ST);
@@ -4301,7 +4343,12 @@ struct Qwen4IQEngine {
             k_tp2_gu_merge_scatter<<<n_pos, 128, 0, stream>>>(
                 d_tp2_gu_local_canon, d_tp2_inbox, d_tp2_cur_seq,
                 d_sorted_tok, d_sorted_slot, d_moe_inter_q8, B, n_pos, t1_mode, tp2_rank);
-            if (use_stile_dn) {
+            if (use_stile_dn && lw.dn_type == GGML_TYPE_Q6_K && tp2_q6k_dn_requested) {
+                int dn_grid=(B==1)?std::max(256,num_sms*6):(num_sms*8);
+                k_moe_down_grouped<GGML_TYPE_Q6_K,true><<<dim3(me,128),128,0,stream>>>(
+                    lw.d_exp_ptrs,d_act_exp,d_n_act,d_exp_off,d_sorted_tok,d_sorted_slot,
+                    d_topk_w,d_moe_inter_q8,d_moe_part8,lw.dn_row_bytes,lw.dn_off);
+            } else if (use_stile_dn) {
                 int dn_grid = (B == 1) ? std::max(256, num_sms * 6) : (num_sms * 8);
                 #define CALL_TP2_DN_ST(GT) k_tp2_moe_down_s8tc_stile<GT><<<dn_grid, 128, 0, stream>>>(lw.d_exp_ptrs, d_act_exp, d_n_act, d_exp_off, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_off)
                 DISPATCH_TP2_MOE_STILE_TYPE(lw.dn_type, CALL_TP2_DN_ST);
