@@ -1,0 +1,149 @@
+{
+  "schema": 1,
+  "task": "Q4SM-51 / Q4SM-77",
+  "record": "PR #36 Q8_0 TP2 stile short3 panel (base vs gu vs gu+dn)",
+  "source": "PR #36 Q8_0 TP2 stile, merged in main fadcea9c2d21a0713f87bec8ba31857b7097d8bf",
+  "source_commit": "41893d201c78e3d7ae677030a6cde99f0f90a122",
+  "merge_commit": "fadcea9c2d21a0713f87bec8ba31857b7097d8bf",
+  "engine_sha256": "c5643120bab2013c127975cf88e405117072ed633340a1f6a473140830ca0be6",
+  "main_ref_engine_sha256": "1db42e014065ef6668ca13aea5cd7b8a7e60782a37db81985ac8a51b7b4105f5",
+  "hardware": "2x Quadro RTX 6000 (sm_75, 24 GB each, NVLink)",
+  "engine_build": {
+    "functions": 832,
+    "nonzero_spill_or_stack": 0
+  },
+  "model": "Qwen4-35B-A3B-Q8_0 base pack (qwen4_q8_0.q4iq)",
+  "protocol": {
+    "name": "panel-engine_rc5-v1-short3-ids-file",
+    "mode": "dflash2",
+    "layout": "tp2",
+    "topology": "2gpu-nvlink",
+    "transport": "ids-file",
+    "rounds": 3,
+    "warmup_round": 0,
+    "measured_rounds": [
+      1,
+      2
+    ],
+    "prompts": 14,
+    "responses_per_config": 42,
+    "max_new": 128,
+    "max_seq": 65536,
+    "kv": "int8",
+    "ple": "BF16",
+    "temp": 0,
+    "seed": 42,
+    "prompts_tsv_sha256": "72301b3a8998298da6bf6b908f4434b1811adbf3b31a6d23228afa84d42a4a66",
+    "panel_ids_rounds_sha256": "40e6cfb3fb39aec362e0fffdd71993855fd0b1dadebec2b200ed772e81a817b6"
+  },
+  "measurements": [
+    {
+      "config": "main-ref",
+      "env": "main binary, Q4SM_TP2_Q8_STILE unset",
+      "prefill_tps": 1264.559,
+      "decode_tps": 182.369,
+      "e2e_tps": 442.383,
+      "ttft_s": 0.2202,
+      "avg_accept": 2.8638,
+      "responses": 42,
+      "errors": 0,
+      "min_free_gpu0_mib": 3440,
+      "min_free_gpu1_mib": 2988,
+      "max_used_gpu0_mib": 19075,
+      "max_used_gpu1_mib": 19527,
+      "delta_vs_base_pct": {
+        "prefill_tps": -0.008,
+        "decode_tps": -0.338,
+        "ttft_s": 0.0,
+        "e2e_tps": -0.259
+      }
+    },
+    {
+      "config": "base",
+      "env": "Q4SM_TP2_Q8_STILE=0",
+      "prefill_tps": 1264.656,
+      "decode_tps": 182.988,
+      "e2e_tps": 443.532,
+      "ttft_s": 0.2202,
+      "avg_accept": 2.8638,
+      "responses": 42,
+      "errors": 0,
+      "min_free_gpu0_mib": 3440,
+      "min_free_gpu1_mib": 2988,
+      "max_used_gpu0_mib": 19075,
+      "max_used_gpu1_mib": 19527,
+      "delta_vs_base_pct": {
+        "prefill_tps": 0.0,
+        "decode_tps": 0.0,
+        "ttft_s": 0.0,
+        "e2e_tps": 0.0
+      }
+    },
+    {
+      "config": "gu",
+      "env": "Q4SM_TP2_Q8_STILE=gu",
+      "prefill_tps": 1310.144,
+      "decode_tps": 186.855,
+      "e2e_tps": 454.473,
+      "ttft_s": 0.2126,
+      "avg_accept": 2.8638,
+      "responses": 42,
+      "errors": 0,
+      "min_free_gpu0_mib": 3440,
+      "min_free_gpu1_mib": 2988,
+      "max_used_gpu0_mib": 19075,
+      "max_used_gpu1_mib": 19527,
+      "delta_vs_base_pct": {
+        "prefill_tps": 3.597,
+        "decode_tps": 2.113,
+        "ttft_s": -3.451,
+        "e2e_tps": 2.467
+      }
+    },
+    {
+      "config": "gu+dn",
+      "env": "Q4SM_TP2_Q8_STILE=gu+dn",
+      "prefill_tps": 1383.898,
+      "decode_tps": 188.198,
+      "e2e_tps": 462.865,
+      "ttft_s": 0.2013,
+      "avg_accept": 2.8638,
+      "responses": 42,
+      "errors": 0,
+      "min_free_gpu0_mib": 3440,
+      "min_free_gpu1_mib": 2988,
+      "max_used_gpu0_mib": 19075,
+      "max_used_gpu1_mib": 19527,
+      "delta_vs_base_pct": {
+        "prefill_tps": 9.429,
+        "decode_tps": 2.847,
+        "ttft_s": -8.583,
+        "e2e_tps": 4.359
+      }
+    }
+  ],
+  "gate_a": {
+    "base_vs_main_ref": {
+      "responses": 42,
+      "token_diffs": 0,
+      "status": "PASS"
+    },
+    "gu_vs_base": {
+      "responses": 42,
+      "token_diffs": 0,
+      "status": "PASS"
+    },
+    "gu+dn_vs_base": {
+      "responses": 42,
+      "token_diffs": 0,
+      "status": "PASS"
+    },
+    "nospec_main_vs_base_vs_gu_dn_token_diffs": 0,
+    "long_context_10_prompts_main_vs_base_vs_gu_vs_gu_dn_token_diffs": 0
+  },
+  "notes": [
+    "All values are from PR #36 validation summary cells; no values were inferred or converted.",
+    "The Q8_0 pack is the base Qwen4-35B-A3B-Q8_0 pack, not the Uncensored-Q8_0 fine-tune.",
+    "Pre-existing greedy DFlash2 vs nospec differences on Q8 TP2 are unchanged by the stile modes (39/42 panel responses, 8/10 long-context prompts); stile modes match main and base exactly."
+  ]
+}

@@ -1,0 +1,89 @@
+{
+  "schema": 1,
+  "task": "Q4SM-51",
+  "record": "EXP-013 TP2 Stage B.1.1 short3 panel (setF2b12)",
+  "source": "PR #34 Stage B.1.1 (EXP-013), merged in main 1650a8b2c1f3631c47d4407f375394142857dde3",
+  "engine_sha256": "5832302ed000a3c5ff46a9d115a9ca338da991a87f1ed8c157cf11d7240b6623",
+  "hardware": "2x Quadro RTX 6000 (sm_75, 24 GB each, NVLink)",
+  "engine_build": {
+    "functions": 830,
+    "nonzero_spill_lines": 0,
+    "nonzero_stack_lines": 0
+  },
+  "protocol": {
+    "name": "panel-engine_rc5-v1-short3-ids-file",
+    "mode": "dflash2",
+    "layout": "tp2",
+    "topology": "2gpu-nvlink",
+    "transport": "ids-file",
+    "rounds": 3,
+    "warmup_round": 0,
+    "measured_rounds": [
+      1,
+      2
+    ],
+    "prompts": 14,
+    "responses_per_config": 42,
+    "max_new": 128,
+    "max_seq": 65536,
+    "kv": "int8",
+    "ple": "BF16",
+    "temp": 0,
+    "seed": 42,
+    "prompts_tsv_sha256": "72301b3a8998298da6bf6b908f4434b1811adbf3b31a6d23228afa84d42a4a66",
+    "panel_ids_rounds_sha256": "40e6cfb3fb39aec362e0fffdd71993855fd0b1dadebec2b200ed772e81a817b6"
+  },
+  "measurements": [
+    {
+      "label": "setF2b12-q4",
+      "model": "qwen4_ud_iq4xs.q4iq",
+      "quant": "UD-IQ4_XS",
+      "prefill_tps": 1778.45,
+      "decode_tps": 219.989,
+      "e2e_tps": 552.529,
+      "ttft_s": 0.1566,
+      "avg_accept": 2.7916,
+      "parity_vs_single": "42/42",
+      "parity_vs_pp2": "42/42",
+      "errors": 0,
+      "min_free_gpu0_mib": 11666,
+      "min_free_gpu1_mib": 11214
+    },
+    {
+      "label": "setF2b12-q6",
+      "model": "qwen4_q6.q4iq",
+      "quant": "UD-Q6_K",
+      "prefill_tps": 1188.476,
+      "decode_tps": 186.357,
+      "e2e_tps": 442.771,
+      "ttft_s": 0.2343,
+      "avg_accept": 2.9911,
+      "parity_vs_single": "42/42",
+      "parity_vs_pp2": "42/42",
+      "errors": 0,
+      "min_free_gpu0_mib": 7704,
+      "min_free_gpu1_mib": 7252
+    },
+    {
+      "label": "setF2b12-q8",
+      "model": "qwen4_q8_0.q4iq",
+      "quant": "Q8_0",
+      "prefill_tps": 1269.511,
+      "decode_tps": 182.157,
+      "e2e_tps": 442.408,
+      "ttft_s": 0.2195,
+      "avg_accept": 2.8638,
+      "parity_vs_single": "42/42",
+      "parity_vs_pp2": "42/42",
+      "errors": 0,
+      "min_free_gpu0_mib": 3440,
+      "min_free_gpu1_mib": 2988
+    }
+  ],
+  "notes": [
+    "All values are from the short3 panel aggregate metrics; no values were inferred or converted.",
+    "UD-IQ4_XS is the 1x-resident control; UD-Q6_K and Q8_0 are the heavy/TP2 packs.",
+    "Q8_0 here is the base Qwen4-35B-A3B-Q8_0 pack, not the Uncensored-Q8_0 fine-tune.",
+    "Parity checks matched 42/42 both against single-GPU DFlash2 and PP2 NVLink DFlash2 references."
+  ]
+}
