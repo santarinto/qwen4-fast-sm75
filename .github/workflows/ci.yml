@@ -59,6 +59,11 @@ jobs:
           g++ -std=c++17 -O2 -Wall -Wextra -Werror tests/sm75_tile_reference_test.cpp -o "$RUNNER_TEMP/sm75-tile-reference-test"
           "$RUNNER_TEMP/sm75-tile-reference-test"
 
+      - name: Test the TP2 Q6_K stile repack on CPU
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -Icsrc tests/sm75_q6k_stile_repack_test.cpp -o "$RUNNER_TEMP/sm75-q6k-stile-repack-test"
+          "$RUNNER_TEMP/sm75-q6k-stile-repack-test"
+
       - name: Test the PLE GGUF validator and fixture oracle on CPU
         run: |
           g++ -std=c++17 -O2 -Wall -Wextra -Werror tests/ple_gguf_test.cpp -o "$RUNNER_TEMP/ple-gguf-test"

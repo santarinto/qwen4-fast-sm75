@@ -1064,6 +1064,8 @@ struct Qwen4IQEngine {
     int  tp2_rank = -1;
     bool tp2_q8_gu_requested = false;  // Q4SM_TP2_Q8_STILE=gu|gu+dn
     bool tp2_q8_dn_requested = false;  // Q4SM_TP2_Q8_STILE=gu+dn
+    bool tp2_q6_gu_requested = false;  // Q4SM_TP2_Q6_STILE=gu|gu+dn
+    bool tp2_q6_dn_requested = false;  // Q4SM_TP2_Q6_STILE=gu+dn
     uint8_t* d_tp2_inbox = nullptr;
     uint64_t* d_tp2_ready = nullptr;
     uint64_t* d_tp2_consumed = nullptr;
@@ -1825,6 +1827,26 @@ struct Qwen4IQEngine {
                 std::exit(1);
             }
         }
+        if (const char* v = std::getenv("Q4SM_TP2_Q6_STILE")) {
+            if (!std::strcmp(v, "0")) {
+                tp2_q6_gu_requested = false;
+                tp2_q6_dn_requested = false;
+            } else if (!std::strcmp(v, "gu")) {
+                tp2_q6_gu_requested = true;
+                tp2_q6_dn_requested = false;
+            } else if (!std::strcmp(v, "gu+dn")) {
+                tp2_q6_gu_requested = true;
+                tp2_q6_dn_requested = true;
+            } else {
+                std::fprintf(stderr,
+                    "ERROR: Q4SM_TP2_Q6_STILE must be exactly 0, gu, or gu+dn (got '%s').\n", v);
+                std::exit(1);
+            }
+            if (!tp2_mode && (tp2_q6_gu_requested || tp2_q6_dn_requested)) {
+                std::fprintf(stderr, "ERROR: Q4SM_TP2_Q6_STILE requires --tp2.\n");
+                std::exit(1);
+            }
+        }
         {
             int dbg = parse_flag_env("Q4SM_DEBUG");
             if (dbg >= 0) debug_log = (dbg != 0);
@@ -2521,6 +2543,42 @@ struct Qwen4IQEngine {
                         q8_layout_error("local D size does not match 1024 rows");
                     lw.tp2_stile_dn = true;
                 }
+
+                // Q6_K stile (moe_q6k_stile.hpp): size-preserving 3360 B per
+                // 16x256 unit, so every local offset stays unchanged.
+                const bool want_q6_gu = tp2_q6_gu_requested && lw.gu_type == GGML_TYPE_Q6_K;
+                const bool want_q6_dn = tp2_q6_dn_requested && lw.dn_type == GGML_TYPE_Q6_K;
+                auto q6_layout_error = [&](const char* reason) {
+                    std::fprintf(stderr, "ERROR: [TP2] invalid Q6_K stile layout at layer %d: %s\n", l, reason);
+                    std::exit(1);
+                };
+                if (want_q6_gu || want_q6_dn) {
+                    if (((lw.up_off | lw.dn_off | lw.blob_bytes |
+                          lw.orig_up_off | lw.orig_dn_off | lw.orig_blob_bytes) & 15u) != 0)
+                        q6_layout_error("blob offsets and sizes must be 16-byte aligned");
+                }
+                if (want_q6_gu) {
+                    const size_t expected_rb = q6_K_stile_row_bytes(HIDDEN_SIZE);
+                    if (lw.gu_row_bytes != expected_rb) q6_layout_error("unexpected GU row bytes");
+                    const size_t gu_full = (size_t)MOE_INTER * lw.gu_row_bytes;
+                    const size_t gu_half_expected = gu_full / 2;
+                    if (lw.orig_up_off != gu_full || lw.orig_dn_off < 2 * gu_full)
+                        q6_layout_error("original G/U offsets do not match MOE_INTER rows");
+                    if (lw.up_off != gu_half_expected || lw.dn_off != gu_full)
+                        q6_layout_error("local G/U offsets do not match 256 rows");
+                    lw.tp2_stile_gu = true;
+                }
+                if (want_q6_dn) {
+                    const size_t expected_rb = q6_K_stile_row_bytes(MOE_INTER);
+                    if (lw.dn_row_bytes != expected_rb) q6_layout_error("unexpected DN row bytes");
+                    const size_t dn_full = (size_t)HIDDEN_SIZE * lw.dn_row_bytes;
+                    const size_t dn_half_expected = dn_full / 2;
+                    if (lw.orig_blob_bytes - lw.orig_dn_off != dn_full)
+                        q6_layout_error("original D size does not match 2048 rows");
+                    if (lw.blob_bytes < lw.dn_off || lw.blob_bytes - lw.dn_off != dn_half_expected)
+                        q6_layout_error("local D size does not match 1024 rows");
+                    lw.tp2_stile_dn = true;
+                }
             }
             total_exp_bytes += lw.blob_bytes * NUM_EXPERTS;
         }
@@ -3029,6 +3087,12 @@ struct Qwen4IQEngine {
                                         std::fprintf(stderr, "ERROR: [TP2] Q8_0 GU repack validation failed at layer %d expert %d\n", l, e);
                                         std::exit(1);
                                     }
+                                } else if (l_gu_t == GGML_TYPE_Q6_K) {
+                                    if (!repack_q6_K_matrix_to_stile_host(ptr, MOE_INTER / 2, HIDDEN_SIZE) ||
+                                        !repack_q6_K_matrix_to_stile_host(ptr + up_off_l, MOE_INTER / 2, HIDDEN_SIZE)) {
+                                        std::fprintf(stderr, "ERROR: [TP2] Q6_K GU repack validation failed at layer %d expert %d\n", l, e);
+                                        std::exit(1);
+                                    }
                                 } else {
                                     repack_moe_matrix_to_stile_host(l_gu_t, ptr, MOE_INTER / 2, HIDDEN_SIZE);
                                     repack_moe_matrix_to_stile_host(l_gu_t, ptr + up_off_l, MOE_INTER / 2, HIDDEN_SIZE);
@@ -3038,6 +3102,11 @@ struct Qwen4IQEngine {
                                 if (l_dn_t == GGML_TYPE_Q8_0) {
                                     if (!repack_q8_0_matrix_to_stile_host(ptr + dn_off_l, HIDDEN_SIZE / 2, MOE_INTER)) {
                                         std::fprintf(stderr, "ERROR: [TP2] Q8_0 DN repack validation failed at layer %d expert %d\n", l, e);
+                                        std::exit(1);
+                                    }
+                                } else if (l_dn_t == GGML_TYPE_Q6_K) {
+                                    if (!repack_q6_K_matrix_to_stile_host(ptr + dn_off_l, HIDDEN_SIZE / 2, MOE_INTER)) {
+                                        std::fprintf(stderr, "ERROR: [TP2] Q6_K DN repack validation failed at layer %d expert %d\n", l, e);
                                         std::exit(1);
                                     }
                                 } else {
@@ -4250,8 +4319,8 @@ struct Qwen4IQEngine {
 
             const bool use_stile_gu = lw.tp2_stile_gu;
             const bool use_stile_dn = lw.tp2_stile_dn;
-            // Q4SM_TP2_Q8_STILE only adds Q8_0 to the pre-existing TP2 stile
-            // set. These are therefore the choices with that opt-in removed.
+            // Q4SM_TP2_Q8_STILE / Q4SM_TP2_Q6_STILE only add Q8_0 / Q6_K to the
+            // pre-existing TP2 stile set. These are therefore the choices with that opt-in removed.
             const bool reference_stile_gu = gtype_supports_moe_stile(lw.gu_type);
             const bool reference_stile_dn = gtype_supports_moe_stile(lw.dn_type);
             const tp2_b1_stile_policy b1_policy = make_tp2_b1_stile_policy(
@@ -4264,6 +4333,7 @@ struct Qwen4IQEngine {
             #define DISPATCH_TP2_MOE_STILE_TYPE(GTYPE_VAR, MACRO_CALL) \
                 switch (GTYPE_VAR) { \
                     case GGML_TYPE_Q8_0:    MACRO_CALL(GGML_TYPE_Q8_0);    break; \
+                    case GGML_TYPE_Q6_K:    MACRO_CALL(GGML_TYPE_Q6_K);    break; \
                     case GGML_TYPE_IQ4_XS:  MACRO_CALL(GGML_TYPE_IQ4_XS);  break; \
                     case GGML_TYPE_Q4_K:    MACRO_CALL(GGML_TYPE_Q4_K);    break; \
                     case GGML_TYPE_IQ3_XXS: MACRO_CALL(GGML_TYPE_IQ3_XXS); break; \
