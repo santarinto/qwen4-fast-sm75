@@ -69,6 +69,7 @@ jobs:
           python3 -m pip install numpy
           python3 tools/test_eval_reporting.py
           python3 tools/test_sm75_validation.py
+          python3 tools/test_pack_gguf_iq_multishard.py
 
       - name: Test prebuilt GPU compatibility without GPU or network access
         run: python3 tools/test_prebuilt_compat.py

@@ -403,6 +403,37 @@ class MultiShardTests(unittest.TestCase):
         self.assertEqual((gtype, shape), (P.GGML_BF16, [4, 8]))
         self.assertEqual(payload, expected_bf16_f16(embed_f16))
 
+    def test_06_auto_discovers_sibling_shards_from_single_path(self):
+        # Standard llama.cpp/gguf-split names: passing only one shard path
+        # must auto-expand to the full set (the old quant-run invocation).
+        s0, s1 = [], []
+        for name, dims, tt, raw in self.items:
+            l = int(name.split(".")[1]) if name.startswith("blk.") else -1
+            (s0 if l <= 18 else s1).append((name, dims, tt, raw))
+        total = len(self.items)
+        p0 = write_gguf(FIX / "auto-00001-of-00002.gguf", s0, self.kvs,
+                        split_no=0, split_count=2, split_tensors_count=total)
+        p1 = write_gguf(FIX / "auto-00002-of-00002.gguf", s1, [],
+                        split_no=1, split_count=2, split_tensors_count=total)
+        with P.GGUFMultiReader([str(p0)]) as r:
+            self.assertEqual(r.paths, [str(p0), str(p1)])
+            self.assertEqual(len(r.tensors), total)
+        v = P.validate_target_gguf_set([str(p0)])
+        self.assertEqual((v["status"], v["shard_count"]), ("complete", 2))
+        out = self._pack([p0], "auto-split2.q4iq")
+        self.assertEqual(sha256(out), sha256(self._single_pack()))
+        out_from_second = self._pack([p1], "auto-split2-from-shard2.q4iq")
+        self.assertEqual(sha256(out_from_second), sha256(self._single_pack()))
+        # Missing sibling must fail before creating the output file.
+        lone = write_gguf(FIX / "lone-00001-of-00002.gguf", s0, self.kvs,
+                          split_no=0, split_count=2, split_tensors_count=total)
+        missing_out = OUT / "lone.q4iq"
+        if missing_out.exists():
+            missing_out.unlink()
+        with self.assertRaisesRegex(ValueError, "incomplete GGUF split set: filename expects 2 shards, missing"):
+            P.pack_target_gguf([str(lone)], str(missing_out))
+        self.assertFalse(missing_out.exists())
+
     # ---- negative tests ----
     def test_10_empty_and_incomplete_sets(self):
         with self.assertRaises(ValueError):
