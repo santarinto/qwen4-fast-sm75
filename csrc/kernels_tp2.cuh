@@ -1522,11 +1522,12 @@ __global__ void __launch_bounds__(128) k_tp2_gu_merge_scatter(
 // Local expert blobs are repacked in-place with the same 16-row stile layout as
 // the full engine; the only difference is the work mapping (local 256 GU rows
 // -> 8 blocks of 32; local 1024 DN rows -> 16 tiles of 64).
-// CUDA 13.0 ptxas needs different live-range placement at the same 80-register
-// cap: sm_86+ spills expert metadata in the compact form, while sm_75 spills the
-// outer induction variable when all metadata is shared.  Keep the three-CTA
-// launch bound on every target and share metadata only where the target needs it.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860
+// ptxas needs different live-range placement at the same 80-register cap:
+// sm_80+ spills expert metadata in the compact form (CUDA 12.8 sm_80 and
+// CUDA 13.0 sm_86+), while sm_75 spills the outer induction variable when all
+// metadata is shared. Keep the three-CTA launch bound on every target and share
+// metadata only where the target needs it.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #define Q4TP2_GU_SHARED_EXPERT_METADATA 1
 #define Q4TP2_GU_START s_start
 #define Q4TP2_GU_CNT s_cnt
