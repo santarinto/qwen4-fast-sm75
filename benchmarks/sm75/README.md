@@ -44,3 +44,12 @@ Review follow-up on source `0c0bf6a`:
   195/200 correct (97.5%), greedy, thinking off, max_new=512; one capped output.
   Dataset/tokenizer/template hashes and all output IDs are recorded. This is a
   measured initial baseline; Ampere/BF16 regression acceptance remains open.
+
+Saved 2× NVLink TP2 short3-panel records (Q4SM-51):
+
+- [TP2 Stage B.1.1 short3 panel](q4sm51-tp2-stage-b1-1.json): UD-IQ4_XS
+  control, UD-Q6_K and Q8_0 prefill/decode/E2E/accept with protocol hashes and
+  the full engine sha256.
+- [Q8_0 TP2 stile short3 panel](q4sm51-q8-tp2-stile.json): base / `gu` /
+  `gu+dn` measurements, deltas and Gate A parity for the PR #36 Q8_0 stile
+  path (base Q8_0 pack, not the Uncensored fine-tune).
