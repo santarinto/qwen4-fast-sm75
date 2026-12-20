@@ -5940,9 +5940,12 @@ struct Qwen4IQEngine {
         // caller hands an over-long prompt (validated prompts never do).
         remaining = std::min(remaining, std::max(0, max_seq - first));
         // QSA switches to sparse mode at token 2051, not a 64-token boundary.
-        // Split the first cache-enabled sparse chunk at the next boundary so
+        // Split the first cache-configured sparse chunk at the next boundary so
         // long-context prompts can still checkpoint throughout the sparse tail.
-        if (prefix_cache.enabled) {
+        // Use the shared CLI policy, not local allocation success: in TP2 one
+        // rank may have zero pinned slots while the other has checkpoints, and
+        // both must still choose identical fragment sizes.
+        if (prefix_cache_slots > 0) {
             const int to_boundary = (64 - (first & 63)) & 63;
             if (to_boundary > 0) remaining = std::min(remaining, to_boundary);
         }
