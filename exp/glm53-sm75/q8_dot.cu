@@ -119,7 +119,26 @@ Scratch& scratch(int dev) {
     return ranks[dev];
 }
 }
-template<int T> int run(int dev,int n,int rows,int tokens,int pitch,const Byte *w,const Byte *x,float *y) {
+// The model owns one immutable allocation per rank, independent of W/X/Y scratch.
+extern "C" int dense_alloc(int dev, size_t bytes, void **base) {
+    if (dev < 0 || dev >= 2 || !bytes || !base) return -1;
+    TRY(cudaSetDevice(dev));
+    TRY(cudaMalloc(base, bytes));
+    return 0;
+}
+extern "C" int dense_upload(int dev, Byte *dst, const Byte *src, size_t bytes) {
+    TRY(cudaSetDevice(dev));
+    TRY(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice));
+    return 0;
+}
+extern "C" int dense_free(int dev, void *base) {
+    TRY(cudaSetDevice(dev));
+    TRY(cudaFree(base));
+    return 0;
+}
+
+template<int T> int run(int dev,int n,int rows,int tokens,int pitch,const Byte *w,const Byte *x,float *y,
+                        bool resident) {
     int blocks=n/(T==8 ? 32 : 256), stride=blocks*(T==8 ? 34 : 292);
     if (dev==-1) {
         for (int t=0;t<tokens;t++) for (int i=0;i<rows;i++) {
@@ -137,21 +156,32 @@ template<int T> int run(int dev,int n,int rows,int tokens,int pitch,const Byte *
     TRY(cudaSetDevice(dev));
     Scratch& s = scratch(dev);
     size_t wb=size_t(rows)*pitch,xb=size_t(tokens)*stride,yb=size_t(tokens)*rows*sizeof(float);
-    TRY(s.W.reserve(wb));
+    if (!resident) TRY(s.W.reserve(wb));
     TRY(s.X.reserve(xb));
     TRY(s.Y.reserve(yb));
-    TRY(cudaMemcpy(s.W.p,w,wb,cudaMemcpyHostToDevice));
+    if (!resident) {
+        TRY(cudaMemcpy(s.W.p,w,wb,cudaMemcpyHostToDevice));
+        w = static_cast<const Byte*>(s.W.p);
+    }
     TRY(cudaMemcpy(s.X.p,x,xb,cudaMemcpyHostToDevice));
-    kernel<T><<<dim3((rows+3)/4,tokens),32>>>((Byte*)s.W.p,(Byte*)s.X.p,(float*)s.Y.p,rows,pitch,blocks,stride);
+    kernel<T><<<dim3((rows+3)/4,tokens),32>>>(w,(Byte*)s.X.p,(float*)s.Y.p,rows,pitch,blocks,stride);
     TRY(cudaGetLastError());
     TRY(cudaMemcpy(y,s.Y.p,yb,cudaMemcpyDeviceToHost));
     return 0;
 }
-extern "C" int q8dot(int dev,int type,int n,int rows,int tokens,int pitch,const Byte *w,const Byte *x,float *y) {
+static int dispatch(int dev,int type,int n,int rows,int tokens,int pitch,const Byte *w,const Byte *x,float *y,
+                    bool resident) {
     if (n<=0 || rows<=0 || tokens<=0 || n%(type==8?32:256) || (type>=16 && rows%16)) return -1;
-#define CASE(T,S) case T: if (pitch!=n/(T==8?32:256)*S) return -1; return run<T>(dev,n,rows,tokens,pitch,w,x,y)
+#define CASE(T,S) case T: if (pitch!=n/(T==8?32:256)*S) return -1; return run<T>(dev,n,rows,tokens,pitch,w,x,y,resident)
     switch(type) {
         CASE(8,34); CASE(12,144); CASE(14,210); CASE(16,66); CASE(18,98); CASE(22,82);
         default: return -1;
     }
+}
+extern "C" int q8dot(int dev,int type,int n,int rows,int tokens,int pitch,const Byte *w,const Byte *x,float *y) {
+    return dispatch(dev,type,n,rows,tokens,pitch,w,x,y,false);
+}
+extern "C" int q8dot_dense(int dev,int type,int n,int rows,int tokens,int pitch,const Byte *w,const Byte *x,float *y) {
+    if (dev < 0 || !w || type >= 16) return -1;
+    return dispatch(dev,type,n,rows,tokens,pitch,w,x,y,true);
 }

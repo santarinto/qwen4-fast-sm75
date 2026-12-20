@@ -60,9 +60,13 @@ def check_prompt(model, backend, name):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--cuda", action="store_true")
+    parser.add_argument("--resident-dense", action="store_true", help="preload dense projections on both CUDA ranks")
     parser.add_argument("--prompt", choices=PROMPTS, required=True)
     parser.add_argument("files", nargs="+")
     args = parser.parse_args()
     with s24.Model(args.files) as model:
-        for row in check_prompt(model, Q8(args.cuda), args.prompt):
+        backend = Q8(args.cuda)
+        if args.resident_dense:
+            backend.load_dense(model)
+        for row in check_prompt(model, backend, args.prompt):
             print(json.dumps(row, allow_nan=False), flush=True)

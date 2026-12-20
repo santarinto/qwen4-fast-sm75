@@ -18,6 +18,8 @@ def check(rc):
 
 
 class Native:
+    dense_model = None
+
     def __init__(self, cuda=False):
         self.lib = ct.CDLL(str(Path(__file__).with_name("native.so")))
         i = ct.c_int
@@ -138,6 +140,8 @@ class Block:
         if split == "rows":
             rows //= 2
             start = rank * rows
+            if self.native and self.native.dense_model is not None:
+                return self.native.dense_matmul(self.m, key, start, rows, x, rank)
         raw = np.frombuffer(self.m.read(key, start*t.row_bytes, rows*t.row_bytes), np.uint8)
         raw = raw.reshape(rows, t.row_bytes)
         if split == "cols":

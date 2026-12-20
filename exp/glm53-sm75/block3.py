@@ -117,6 +117,10 @@ class DSA(Block):
         cols, rows, heads = tensor.ne
         count = heads//len(self.ranks)
         size = count*rows*tensor.row_bytes
+        if self.native and self.native.dense_model is not None:
+            return np.stack([self.native.dense_matmul(self.m, key, (rank*count+i)*rows,
+                                                      rows, x[:, i], rank)
+                             for i in range(count)], axis=1)
         data = np.frombuffer(self.m.read(key, rank*size, size), np.uint8)
         if self.native:
             matrices = data.reshape(count, rows, tensor.row_bytes)

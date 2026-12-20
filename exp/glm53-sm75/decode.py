@@ -87,8 +87,12 @@ def parity(model, backend, probe):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--cuda",action="store_true")
+    p.add_argument("--resident-dense", action="store_true", help="preload dense projections on both CUDA ranks")
     p.add_argument("--probe",type=Path,default=Path("six"))
     p.add_argument("files",nargs="+")
     args = p.parse_args()
     with s24.Model(args.files) as model:
-        print(json.dumps(parity(model,Q8(args.cuda),args.probe),indent=2))
+        backend = Q8(args.cuda)
+        if args.resident_dense:
+            backend.load_dense(model)
+        print(json.dumps(parity(model,backend,args.probe),indent=2))

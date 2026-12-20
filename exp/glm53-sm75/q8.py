@@ -3,6 +3,7 @@ import argparse
 import ctypes as ct
 import json
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +15,24 @@ from parity import check
 from repack import untile
 
 HERE = Path(__file__).resolve().parent
+HEAD_CHUNK = 8192
+
+
+def dense_slices(model):
+    """Exactly the q8dot row ranges, including individual DSA heads."""
+    for key, t in model.tensors.items():
+        if key == "output.weight":
+            for start in range(0, t.ne[1], HEAD_CHUNK):
+                yield key, start, min(HEAD_CHUNK, t.ne[1]-start), (start//HEAD_CHUNK) % 2
+        elif key.startswith("blk.") and not key.startswith("blk.45.") and t.kind in (8,12,14):
+            if len(t.ne) == 3:
+                _, rows, heads = t.ne
+                for h in range(heads):
+                    yield key, h*rows, rows, h//(heads//2)
+            else:
+                rows = t.ne[1]//2
+                for rank in (0,1):
+                    yield key, rank*rows, rows, rank
 
 
 class Q8(Rounded):
@@ -31,16 +50,63 @@ class Q8(Rounded):
         i32 = np.ctypeslib.ndpointer(np.int32, flags="C_CONTIGUOUS")
         self.ops.routing.argtypes = [ct.c_int]+[f]*4+[i32,f]
         self.ops.dots.argtypes = [ct.c_int]*4 + [u,u,f]
-        self.dot = ct.CDLL(str(HERE/"q8_dot.so")).q8dot
+        self.gpu = ct.CDLL(str(HERE/"q8_dot.so"))
+        self.dot = self.gpu.q8dot
         self.dot.argtypes = [ct.c_int]*6 + [u,u,f]
+        self.gpu.q8dot_dense.argtypes = [ct.c_int]*6 + [ct.c_void_p,u,f]
+        self.gpu.dense_alloc.argtypes = [ct.c_int, ct.c_size_t, ct.POINTER(ct.c_void_p)]
+        self.gpu.dense_upload.argtypes = [ct.c_int, ct.c_void_p, ct.c_char_p, ct.c_size_t]
+        self.gpu.dense_free.argtypes = [ct.c_int, ct.c_void_p]
         self.emulate = emulate
         self.count = [0, 0]
         self.native_mla = False
 
+    def load_dense(self, model):
+        if not self.cuda or self.dense_model is not None:
+            raise ValueError("dense residency needs an unbound CUDA backend")
+        plan = list(dense_slices(model))
+        sizes = [0, 0]
+        for key, _, rows, rank in plan:
+            sizes[rank] += rows*model.tensors[key].row_bytes
+        pointers = {}
+        bases = [ct.c_void_p(), ct.c_void_p()]
+        offsets = [0, 0]
+        with ExitStack() as cleanup:
+            for rank, base in enumerate(bases):
+                check(self.gpu.dense_alloc(rank, sizes[rank], ct.byref(base)))
+                cleanup.callback(self._free_dense, rank, base)
+            for key, start, rows, rank in plan:
+                pitch = model.tensors[key].row_bytes
+                data = model.read(key, start*pitch, rows*pitch)
+                if len(data) != rows*pitch or offsets[rank]+len(data) > sizes[rank]:
+                    raise ValueError(f"invalid dense slice for {key}")
+                ptr = bases[rank].value + offsets[rank]
+                check(self.gpu.dense_upload(rank, ptr, data, len(data)))
+                pointers[key, start, rows, rank] = ptr
+                offsets[rank] += len(data)
+            model.callback(cleanup.pop_all().close)
+        self._dense = pointers
+        self.dense_model = model
+        return sizes
+
+    def _free_dense(self, rank, base):
+        self.dense_model = None
+        self._dense = {}
+        check(self.gpu.dense_free(rank, base))
+
+    def dense_matmul(self, model, key, start, rows, x, rank):
+        if self.dense_model is not model:
+            raise ValueError("dense weights belong to a different model")
+        t = model.tensors[key]
+        ptr = self._dense[key, start, rows, rank]
+        return self._matmul(ptr, t.kind, x, rank, rows, t.row_bytes, True)
+
     def matmul(self, raw, kind, x, rank):
+        return self._matmul(raw, kind, x, rank, *raw.shape, False)
+
+    def _matmul(self, raw, kind, x, rank, rows, pitch, resident):
         if kind not in (8,12,14,16,18,22) or rank not in (0,1):
             raise ValueError("unsupported projection")
-        rows, pitch = raw.shape
         n = x.shape[1]
         encode, _, group, size = self.codecs["0" if kind == 8 else "K"]
         if n % group or pitch != n//group*s24.GGML_INFO[kind][2]:
@@ -49,6 +115,9 @@ class Q8(Rounded):
         encode(np.ascontiguousarray(x), buf, x.size)
         y = np.empty((len(x), rows), np.float32)
         self.count[rank] += 1
+        if resident:
+            check(self.gpu.q8dot_dense(rank,kind,n,rows,len(x),pitch,raw,buf,y))
+            return y
         if self.cuda or self.emulate:
             check(self.dot(rank if self.cuda else -1,kind,n,rows,len(x),pitch,
                            np.ascontiguousarray(raw),buf,y))
@@ -198,11 +267,15 @@ def output_head(model, native, s):
     key = "output.weight"
     t = model.tensors[key]
     logits = np.empty(t.ne[1],np.float32)
-    for start in range(0,len(logits),8192):
-        part = logits[start:start+8192]
+    for start in range(0,len(logits),HEAD_CHUNK):
+        part = logits[start:start+HEAD_CHUNK]
+        rank = (start//HEAD_CHUNK)%2
+        if native.dense_model is not None:
+            part[:] = native.dense_matmul(model,key,start,len(part),normalized,rank)[0]
+            continue
         raw = model.read(key,start*t.row_bytes,len(part)*t.row_bytes)
         w = np.frombuffer(raw,np.uint8).reshape(len(part),-1)
-        part[:] = native.matmul(w,t.kind,normalized,(start//8192)%2)[0]
+        part[:] = native.matmul(w,t.kind,normalized,rank)[0]
     return normalized,logits
 
 

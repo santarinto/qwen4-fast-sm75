@@ -1,10 +1,59 @@
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
 
-from q8 import Q8, s24
+from q8 import Q8, dense_slices, s24
 from repack import tile
+
+
+class DenseTests(unittest.TestCase):
+    def test_s24_placement(self):
+        model = ExitStack()
+        model.tensors = {}
+        for key, kind, ne in s24.schema():
+            _, block, size = s24.GGML_INFO[kind]
+            pitch = ne[0]//block*size
+            model.tensors[key] = s24.Tensor(0, 0, 0, pitch, kind, ne)
+        plan = list(dense_slices(model))
+        self.assertEqual(len(set(plan)), 2485)
+        self.assertEqual([sum(n*model.tensors[k].row_bytes for k, _, n, r in plan if r == rank)
+                          for rank in (0, 1)], [2531528704, 2506584064])
+        self.assertIn(("output.weight", 147456, 7424, 0), plan)
+        self.assertIn(("blk.3.attn_k_b.weight", 31*512, 512, 0), plan)
+        self.assertIn(("blk.3.attn_v_b.weight", 32*256, 256, 1), plan)
+        self.assertFalse(any("exps." in k or k.startswith("blk.45.") for k, *_ in plan))
+
+    def test_model_lifetime_and_upload_failure(self):
+        backend = Q8.__new__(Q8)
+        backend.cuda = True
+        backend.gpu = Mock()
+        def alloc(rank, size, out):
+            out._obj.value = (rank+1) << 34
+            return 0
+        backend.gpu.dense_alloc.side_effect = alloc
+        backend.gpu.dense_free.return_value = 0
+        backend.gpu.dense_upload.side_effect = [0, 1, 0, 0]
+        key = "blk.0.attn_q.weight"
+        with ExitStack() as model:
+            model.tensors = {key: s24.Tensor(0,0,288,144,12,(256,2))}
+            model.read = lambda key, start, size: bytes(size)
+            with self.assertRaises(RuntimeError):
+                backend.load_dense(model)
+            self.assertIsNone(backend.dense_model)
+            self.assertEqual(backend.gpu.dense_free.call_count, 2)
+            self.assertEqual(backend.load_dense(model), [144,144])
+            with self.assertRaises(ValueError):
+                backend.load_dense(model)
+            with self.assertRaises(ValueError):
+                backend.dense_matmul(object(), key, 0, 1, None, 0)
+            with self.assertRaises(KeyError):
+                backend.dense_matmul(model, key, 0, 1, None, 1)
+        self.assertIsNone(backend.dense_model)
+        self.assertEqual(backend.gpu.dense_free.call_count, 4)
+
 
 @unittest.skipUnless(all(Path(p).exists() for p in ("q8_dot.so","q8_ops.so")), "make q8 first")
 class DotTests(unittest.TestCase):
