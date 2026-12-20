@@ -156,6 +156,27 @@ def binary_supports_prefix_cache(bin_path: Any) -> bool:
     return _binary_contains_marker(bin_path, b"--prefix-cache-slots")
 
 
+def resolve_prefix_cache_slots(cmd: List[str], requested_slots: int) -> int:
+    """Resolve opt-in prefix-cache CLI policy and append the explicit engine flag.
+
+    Prefix cache is off by default (0): serve.py never auto-enables it. Passing
+    --prefix-cache-slots 4 opts in and forwards the flag to the engine command.
+    Flags already present in the engine command take precedence.
+    """
+    if "--no-prefix-cache" in cmd:
+        return 0
+    if "--prefix-cache-slots" in cmd:
+        try:
+            idx = cmd.index("--prefix-cache-slots")
+            return max(0, int(cmd[idx + 1]))
+        except (ValueError, IndexError):
+            return 0
+    if requested_slots > 0:
+        cmd.extend(["--prefix-cache-slots", str(int(requested_slots))])
+        return int(requested_slots)
+    return 0
+
+
 def binary_supports_tp2_serve(bin_path: Any) -> bool:
     """Instant (<5 ms), zero-subprocess check for --tp2 --serve-stdin support in native engine binary."""
     return (
@@ -3882,7 +3903,7 @@ def main() -> None:
     ap.add_argument("--thinking-answer-reserve", type=int, default=512, help="Tokens reserved for the visible final answer when thinking is active without an explicit thinking_budget (prevents empty answers under tight max_tokens; 0 = off, default: 512)")
     ap.add_argument("--thinking-budget-note", default=DEFAULT_THINK_BUDGET_NOTE, help="Sentence written at the end of thinking that the budget cuts short ('' = none)")
     ap.add_argument("--no-thinking-loop-guard", action="store_true", help="Disable automatic detection/closure of degenerate repeating loops inside <think>")
-    ap.add_argument("--prefix-cache-slots", type=int, default=-1, help="Hybrid prefix-cache checkpoint slots in pinned RAM (~72 MiB/slot; default: -1 = auto 4 slots when engine supports it, 0 = off)")
+    ap.add_argument("--prefix-cache-slots", type=int, default=0, help="IQ prefix-cache checkpoints in pinned RAM (~73 MiB/full-state slot; default: 0 = off; explicit opt-in e.g. --prefix-cache-slots 4)")
     ap.add_argument("--engine-cmd", default=None, help="Advanced: override exact engine command (must support --serve-stdin protocol)")
     args = ap.parse_args()
 
@@ -4021,21 +4042,7 @@ def main() -> None:
     else:
         sampling_enabled = False
 
-    bin_has_pc = binary_supports_prefix_cache(cmd[0]) if cmd else False
-    pc_already_set = ("--prefix-cache-slots" in cmd) or ("--no-prefix-cache" in cmd)
-    eff_pc_slots = 0
-    if not pc_already_set and bin_has_pc:
-        if args.prefix_cache_slots > 0:
-            eff_pc_slots = args.prefix_cache_slots
-            cmd.extend(["--prefix-cache-slots", str(eff_pc_slots)])
-        elif args.prefix_cache_slots < 0:
-            eff_pc_slots = 4
-            cmd.extend(["--prefix-cache-slots", str(eff_pc_slots)])
-    elif "--prefix-cache-slots" in cmd:
-        try:
-            eff_pc_slots = int(cmd[cmd.index("--prefix-cache-slots") + 1])
-        except Exception:
-            eff_pc_slots = 0
+    eff_pc_slots = resolve_prefix_cache_slots(cmd, args.prefix_cache_slots)
 
     worker_mode = _resolve_worker_mode(cmd, args.mode)
 

@@ -23,3 +23,19 @@ web/node_modules/
 web/dist/
 web/.vercel/
 .research/
+
+# AI-assisted development / local agent files
+AGENTS.md
+CLAUDE.md
+CLAUDE.local.md
+GEMINI.md
+.cursorrules
+.windsurfrules
+.cursor/
+.claude/
+.opencode/
+.continue/
+.windsurf/
+.gemini/
+.aider*
+.github/copilot-instructions.md

@@ -81,6 +81,16 @@ Prefill/Decode values are ratio-of-sums tok/s on this panel; the JSON stores, pe
 - Next single-card work follows the ranked internal experiment list, with the standalone probes in [benchmarks/sm75_arch_probe/](benchmarks/sm75_arch_probe/).
 - Preserve the project's speculative parity, accuracy, and memory verification requirements throughout implementation (see [AGENTS.md](AGENTS.md)).
 
+### Opt-in prefix cache (sm_75 serving)
+
+`tools/serve.py` leaves the IQ prefix cache **off by default** (effective `slots=0`; no implicit enable for TP2/DFlash2). To opt in explicitly, use the tested example:
+
+```bash
+python3 tools/serve.py --track ud_q6_k --tp2 --mode dflash2 --prefix-cache-slots 4
+```
+
+The cache reuses the prefilled prefix across requests in **one growing coding-agent session**, reducing time-to-first-token (TTFT) — not decode time. Requests that miss the cached prefix get no benefit. It does **not** snapshot or share QSA attention KV globally: interleaved independent sessions, divergent branches and cold prompts do not get general prefix-cache hits, and saving checkpoints may add latency on misses. Four slots use about 304 MiB of pinned host RAM for a TP2 pair (about 73 MiB per full-state slot). Delta-prompt IPC remains enabled by default and is independent of this flag. Enable `--prefix-cache-slots` explicitly in the home orchestrator profile later if desired; it is not enabled implicitly by the defaults.
+
 ## Documentation
 
 - [sm_75 benchmark records and methodology (full tables, protocol, quality suites)](docs/BENCHMARKS-SM75.md)
