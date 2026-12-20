@@ -135,9 +135,11 @@ acc = fma(fma(d*sc[2*sub8], dot0,
 ```
 
 The raw and stile reductions retain their established TP2 K-block order and
-reduction tree. The Q6_K kernel path uses two `m8n8k16` S8 MMAs per sub8, one
-per scale half. Other architectures retain safe generic compile-time paths;
-this representation and kernel dispatch are selected for the sm_75 TP2 path.
+reduction tree. The Q6_K kernel path uses two `mma_m16n8k16_s8` wrapper calls
+per sub8, one per scale half. On sm_75, each call issues two native
+`m8n8k16` S8 MMAs, for four native instructions per sub8. Other architectures
+retain safe generic compile-time paths; this representation and kernel
+dispatch are selected for the sm_75 TP2 path.
 
 ## Golden raw/repacked fixture
 
