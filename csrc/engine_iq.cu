@@ -1019,6 +1019,15 @@ __global__ void __launch_bounds__(256) k_out_hc_silu_256(
     __nv_bfloat16* __restrict__ out_bf
 );
 
+struct Tp2PleGate {
+    std::mutex mu;
+    std::condition_variable cv;
+    uint64_t ready_seq = 0;
+    uint64_t rank1_failed_ack = 0;
+    bool failed = false;
+    std::string error;
+};
+
 struct Qwen4IQEngine {
     cudaStream_t stream      = nullptr;
     cudaStream_t stream_aux  = nullptr;
@@ -1203,6 +1212,8 @@ struct Qwen4IQEngine {
     uint8_t* h_ple_stage = nullptr;
     const uint8_t* d_ple_stage = nullptr;
     size_t ple_stage_capacity = 0;
+    Tp2PleGate* tp2_ple_gate = nullptr;
+    uint64_t tp2_ple_seq = 0;
     int64_t h_ple_mult[3]{};
     int64_t h_ple_offs[PLE_NUM_HEADS]{};
     int64_t h_ple_vsz[PLE_NUM_HEADS]{};
@@ -1779,6 +1790,68 @@ struct Qwen4IQEngine {
         }
     }
 
+    void tp2_ple_gate_publish_ready(uint64_t seq) {
+        if (!tp2_ple_gate) return;
+        {
+            std::lock_guard<std::mutex> lock(tp2_ple_gate->mu);
+            if (seq > tp2_ple_gate->ready_seq) tp2_ple_gate->ready_seq = seq;
+        }
+        tp2_ple_gate->cv.notify_all();
+    }
+
+    void tp2_ple_gate_fail(const std::string& message) {
+        if (!tp2_ple_gate) {
+            std::fprintf(stderr, "ERROR: direct PLE row fetch failed: %s\n", message.c_str());
+            std::fflush(stderr);
+            std::exit(1);
+        }
+        std::fprintf(stderr, "ERROR: [TP2] rank%d direct PLE row fetch failed: %s\n",
+                     tp2_rank, message.c_str());
+        std::fflush(stderr);
+        std::unique_lock<std::mutex> lock(tp2_ple_gate->mu);
+        if (!tp2_ple_gate->failed) {
+            tp2_ple_gate->failed = true;
+            tp2_ple_gate->error = message;
+        }
+        tp2_ple_gate->cv.notify_all();
+        if (tp2_rank == 0) {
+            const uint64_t wait_seq = tp2_ple_seq;
+            tp2_ple_gate->cv.wait_for(lock, std::chrono::seconds(5), [&]() {
+                return tp2_ple_gate->rank1_failed_ack >= wait_seq;
+            });
+        } else {
+            tp2_ple_gate->rank1_failed_ack = std::max(tp2_ple_gate->rank1_failed_ack, tp2_ple_seq);
+            tp2_ple_gate->cv.notify_all();
+        }
+        std::exit(1);
+    }
+
+    void tp2_ple_gate_wait_ready(uint64_t seq) {
+        if (!tp2_ple_gate) return;
+        std::unique_lock<std::mutex> lock(tp2_ple_gate->mu);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(15);
+        while (tp2_ple_gate->ready_seq < seq && !tp2_ple_gate->failed) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                tp2_ple_gate->failed = true;
+                tp2_ple_gate->error = "timed out waiting for rank0 direct PLE fetch";
+                break;
+            }
+            if (g_q4_cancel_req) {
+                tp2_ple_gate->failed = true;
+                tp2_ple_gate->error = "cancelled while waiting for rank0 direct PLE fetch";
+                break;
+            }
+            tp2_ple_gate->cv.wait_for(lock, std::chrono::milliseconds(100));
+        }
+        if (tp2_ple_gate->failed) {
+            const std::string err = tp2_ple_gate->error;
+            tp2_ple_gate->rank1_failed_ack = std::max(tp2_ple_gate->rank1_failed_ack, seq);
+            lock.unlock();
+            tp2_ple_gate->cv.notify_all();
+            tp2_ple_gate_fail(err);
+        }
+    }
+
     void lookup_ple_direct(int B, const int64_t* token_ids, const int64_t* prev_toks,
                            const TreeSpecIQ* tree_spec, __nv_bfloat16* output,
                            cudaStream_t stream) {
@@ -1795,9 +1868,13 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaStreamSynchronize(stream));
         std::string error;
         if (!ple_direct_reader.read_rows(h_ple_rows, nrows, h_ple_stage, error)) {
+            if (tp2_mode && tp2_ple_gate) {
+                tp2_ple_gate_fail("direct PLE row fetch failed: " + error);
+            }
             std::fprintf(stderr, "ERROR: direct PLE row fetch failed: %s\n", error.c_str());
             std::exit(1);
         }
+        if (tp2_mode && tp2_ple_gate) tp2_ple_gate_publish_ready(tp2_ple_seq);
         k_ple_compact_lookup<<<(size_t(B) * PLE_IN_DIM + 255) / 256, 256, 0, stream>>>(
             static_cast<uint32_t>(ple_desc.type), ple_desc.row_bytes, d_ple_stage,
             output, size_t(B) * PLE_IN_DIM);
@@ -4315,8 +4392,12 @@ struct Qwen4IQEngine {
 
             // Layer 1 PLE: lookup on rank0 only, then GPU0 -> GPU1 4096*B byte direct push.
             if (l == 1) {
+                const bool ple_gate = ple_direct_mode && tp2_ple_gate != nullptr;
+                const uint64_t ple_gate_seq = ple_gate ? ++tp2_ple_seq : 0;
                 if (tp2_rank == 0) {
                     lookup_ple(B, d_tok_ids, d_ple_prev, ts, d_ple_emb, stream);
+                } else if (ple_gate) {
+                    tp2_ple_gate_wait_ready(ple_gate_seq);
                 }
                 do_xfer(d_ple_emb, (tp2_rank == 0) ? B : 0, 4096,
                         4096, 0, 4096, 0, tp2_peer_ple_emb);
@@ -8375,6 +8456,7 @@ struct TP2Runner {
         bool quit = false;
     };
     PairSync sync;
+    Tp2PleGate ple_gate;
     std::thread thr[2];
     bool workers_started = false;
     const std::vector<int64_t>* active_prompt = nullptr;
@@ -8724,6 +8806,10 @@ struct TP2Runner {
             std::exit(1);
         }
         const bool direct_io = r0->ple_direct_mode;
+        if (direct_io) {
+            ranks[0]->tp2_ple_gate = &ple_gate;
+            ranks[1]->tp2_ple_gate = &ple_gate;
+        }
         nodes[0] = gpu_numa_node_for_device(0);
         nodes[1] = gpu_numa_node_for_device(1);
         if (nodes[0] < 0 || nodes[1] < 0) {
