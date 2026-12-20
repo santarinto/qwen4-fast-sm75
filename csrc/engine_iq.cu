@@ -10278,7 +10278,6 @@ int main(int argc, char** argv) {
                         continue;
                     }
                 }
-                last_prompt_ids = req_prompt;
                 int avail = s0->max_seq - (int)req_prompt.size() - 16;
                 if (avail < 1) {
                     std::printf("ERR prompt_too_long %zu %d\n", req_prompt.size(), s0->max_seq);
@@ -10300,6 +10299,8 @@ int main(int argc, char** argv) {
                         continue;
                     }
                 }
+                // Only accepted requests advance the delta reference.
+                last_prompt_ids = req_prompt;
                 double pf_s = 1e-9, dec_s = 1e-9, avg_acc = 1.0;
                 std::vector<int64_t> out;
 #if defined(SIGUSR1)
@@ -10611,7 +10612,6 @@ int main(int argc, char** argv) {
                     continue;
                 }
             }
-            last_prompt_ids = req_prompt;
             int avail = eng.max_seq - (int)req_prompt.size() - 16;
             if (avail < 1) {
                 printf("ERR prompt_too_long %zu %d\n", req_prompt.size(), eng.max_seq);
@@ -10633,6 +10633,8 @@ int main(int argc, char** argv) {
                     continue;
                 }
             }
+            // Only accepted requests advance the delta reference.
+            last_prompt_ids = req_prompt;
             double pf_s = 1e-9, dec_s = 1e-9, avg_acc = 1.0;
             std::vector<int64_t> out;
 #if defined(SIGUSR1)
