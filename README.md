@@ -1,109 +1,91 @@
 # qwen4-fast-sm75
 
-A fork of [chenwainuo/qwen4_fast](https://github.com/chenwainuo/qwen4_fast), licensed under the [Apache License 2.0](LICENSE). Thanks to **chenwainuo** for the original inference engines, kernels, documentation, and benchmark work. Upstream attribution and the license are retained.
+A fork of [chenwainuo/qwen4_fast](https://github.com/chenwainuo/qwen4_fast) (Apache-2.0), optimized for **NVIDIA Turing `sm_75`** inference: GeForce RTX 20xx, Quadro RTX and TITAN RTX. The verified target is **Qwen4-35B-A3B** on 1× or 2× Quadro RTX 6000 (24 GiB). Upstream attribution and license are retained.
 
-## Models
+## Quick choice
 
-This fork optimizes the inference engine for **NVIDIA Turing (compute capability sm_75)**: GeForce RTX 20xx, Quadro RTX, and TITAN RTX GPUs — single card first, multi-GPU next.
+Topology, decoding and PLE loading are **independent settings**:
 
-### Supported now
+- **Topology:** single GPU (default), two-GPU tensor parallel (`--tp2`), or the experimental two-GPU pipeline prototype (`--pp2`, `--ids-file` only).
+- **Decoding:** `--mode nospec` (baseline), `--mode dflash2` with `--dflash` (DFlash2 speculative decoding), or the experimental single-GPU `--mode hybrid` path.
+- **PLE loading:** `--ple-io resident` (default; recommended when host RAM is sufficient) or Linux-only `--ple-io direct` (opt-in; lower process RSS, demand reads, no CUDA Graphs on the tested path).
 
-- **Qwen4-35B-A3B on sm_75 (1× Quadro RTX 6000)** — nospec + linear DFlash2 decoding. Hot-resident packs fit fully in VRAM (UD-IQ2_XS, GSQ-RCO-IQ3_XXS, UD-IQ4_XS; Cyber-Q4_K_M is a different fine-tune, also hot-resident). Heavy packs (UD-Q4_K_XL, UD-Q5_K_XL, UD-Q6_K) run with UVA RAM offload of cold experts. UD-IQ4_XS is the characterized 24 GiB candidate default; GSQ-RCO-IQ3_XXS remains the ≤16 GiB option.
-- **Qwen4-35B-A3B on sm_75 (2× Quadro RTX 6000, NVLink / TP2)** — TP2 nospec + linear DFlash2 decoding. `tools/serve.py` auto-detects 2× sm_75 GPUs and selects TP2 (explicit `--tp2` is also supported), with persistent `--tp2 --serve-stdin` serving, cooperative `SIGUSR1` cancellation, and `--allow-sampling` sampling support. First 2× TP2 results and 2× llama.cpp reference numbers are below and in [BENCHMARKS-SM75.md](docs/BENCHMARKS-SM75.md).
+| Goal | Topology | Decoding | PLE | Notes |
+|---|---|---|---|---|
+| One GPU, baseline/accuracy | no topology flag | `--mode nospec` | `resident` (default) | One visible GPU; no drafter needed. |
+| One GPU, speculative speed | no topology flag | `--mode dflash2 --dflash FILE` | `resident` | Needs drafter; speculative speed depends on prompt acceptance. |
+| Two GPUs, tensor parallel | `--tp2` | `--mode nospec` or `--mode dflash2 --dflash FILE` | `resident` | 2 visible `sm_75` GPUs, `--kv int8`, `--max-seq 65536`. `tools/serve.py` can auto-select TP2 on 2× `sm_75`. |
+| Two GPUs, pipeline prototype | `--pp2` | `--mode nospec` or `--mode dflash2 --dflash FILE` | `resident` | Experimental; `--ids-file` only, greedy `--temp 0`, `--embed-uva`, `--kv int8`, `--max-seq 65536`. |
+| Host RAM is tight (Linux) | any supported topology above | any supported decoding above | `--ple-io direct` | Opt-in bounded row cache; uses eager forwards (no CUDA Graphs on tested path). See trade-offs below. |
 
-### Planned
+### GPU topology
 
-- **GLM-5.3-Flash** and **HY4-Flash** — planned sm_75 targets; no sm_75 bring-up in this engine yet (reference numbers in [BENCHMARKS-SM75.md](docs/BENCHMARKS-SM75.md)). **DeepSeek-V4.1-Flash** (UD-IQ1_S/IQ1_M) is likewise reference-only for now: measured with llama.cpp on 2× RTX 6000 (see the benchmarks doc), no sm_75 bring-up yet.
+- **Single GPU (default):** omit `--tp2` and `--pp2`. Best for one-card machines and single-GPU sm_75 bring-up. Models that do not fit in 24 GiB VRAM can use UVA host-memory offload (see [docs/BENCHMARKS-SM75.md](docs/BENCHMARKS-SM75.md)); runtime support is focused on `sm_75`.
+- **TP2 — tensor parallel (`--tp2`):** shards one model across 2 visible `sm_75` GPUs. Requires `--kv int8`, `--max-seq 65536`, two visible CUDA devices and resolvable GPU NUMA nodes. Supports `--serve-stdin` (persistent serving, cancellation and sampling) as well as `--ids-file`. `--tp2` and `--pp2` are mutually exclusive. `tools/serve.py --tp2` requires exactly 2 visible `sm_75` GPUs; with `--track auto` on 2× `sm_75` it auto-selects TP2 when a supported IQ pack is present, preferring `ud_q6_k` → `q8_0` → `ud_iq4_xs` → `iq3_xxs` when compatible (and `--track ud_q6_k`/`q8_0` require TP2). On TP2, `--mode hybrid` is rejected by the engine CLI and normalized to `dflash2` by `tools/serve.py`. TP2 tuning env vars: `Q4SM_TP2_Q6_STILE` defaults to `gu+dn` on TP2 (`0|gu|gu+dn` overrides); `Q4SM_TP2_Q8_STILE` is opt-in (`0|gu|gu+dn`); see [docs/SM75_Q6K_STILE_SPEC.md](docs/SM75_Q6K_STILE_SPEC.md).
+- **PP2 — pipeline prototype (`--pp2`):** experimental two-stage (20+20 layers) sm_75 prototype behind `--pp2`; `--pp2-overlap` requires `--pp2`. Requires 2 visible `sm_75` GPUs, `--embed-uva`, `--kv int8`, `--max-seq 65536`, `--ids-file`, greedy `--temp 0`, no `--serve-stdin`, no sampling, no `--cvec`, and no profiling/logits dumps. `--mode hybrid` is unsupported. Prefer single GPU or TP2 for production-like use.
 
-Apart from the explicitly linked Turing measurements below, benchmark figures in the inherited documentation and web dashboard are **upstream results** (Ampere or newer, or Apple Silicon/Metal) and must not be used as sm_75 claims. The original upstream README is preserved in [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md).
+### Decoding modes
 
-## Measured results — 1× Quadro RTX 6000
+- **`--mode nospec`:** autoregressive baseline without a drafter. On `sm_75` the raw engine requires `--mode nospec` explicitly unless `--serve-stdin` is used and `--mode` is omitted (then default is `nospec`). Without `--serve-stdin`, an omitted `--mode` becomes `both`, which `sm_75` rejects. `tools/serve.py` has its own default `--mode hybrid`, but normalizes it to `dflash2` under `--tp2`. Works with single GPU, TP2 and PP2. Use for determinism/accuracy comparisons and when speculative acceptance is low.
+- **`--mode dflash2 --dflash <drafter.q4iq>`:** DFlash2 speculative decoding; requires the drafter pack. Works with single GPU, TP2 and PP2 (`--serve-stdin` supported on single GPU/TP2; PP2 uses `--ids-file`). On `sm_75`, verify width is capped at 8 rows and TreeSpec is disabled; saved sm_75 panel records use `--no-tree`. Trade-off: drafter memory and acceptance that is prompt-dependent, so it is not guaranteed faster on every prompt. TP2/PP2 reject `--dflash` when `--mode nospec` is selected.
+- **`--mode hybrid --dflash <drafter.q4iq>`:** accepted by the single-GPU `sm_75` engine CLI (requires `--dflash`) and by `tools/serve.py`; uses DFlash2 plus suffix/prompt lookup with TreeSpec disabled. **Experimental on `sm_75`:** no saved sm_75 throughput record for hybrid, and TP2/PP2 reject it. Prefer explicit `nospec` or `dflash2` until validated for the workload.
+- **TreeSpec / adaptive tree verify:** **not supported on `sm_75`**. The engine forces `use_tree = false` on `sm_75`; `--df-conf > 0` and `--profile-step` are rejected; `--tree-*`/`--suffix-n` flags do not enable TreeSpec support on `sm_75`. Do not select `--mode hybrid` expecting TreeSpec on Turing.
+- **`--mode both` / `hybrid-both`:** inherited upstream comparison modes; **rejected on `sm_75`**. Use explicit `nospec`/`dflash2` runs instead.
 
-All qwen4-fast-sm75 numbers below were measured on a single Quadro RTX 6000 (sm_75). This is bring-up and research evidence, not a release qualification.
+### PLE loading (`--ple-io`)
 
-| Quant | Baseline (Prefill / Decode, tok/s) | Ours nospec (Prefill / Decode) | Ours DFlash2 (Prefill / Decode) |
-|---|---:|---:|---:|
-| UD-IQ2_XS (12.286 GiB, 1× VRAM) | 1876.3 / 69.0 (llama.cpp 1×) | 1081.2 / 100.8 | 1078.1 / 130.1 (**+89%**) |
-| GSQ-RCO-IQ3_XXS (14.008 GiB, 1× VRAM) | — TBD | 1064.1 / 103.1 | 1058.9 / 199.1 (**+93%**) |
-| UD-IQ4_XS (19.170 GiB, 1× VRAM; panel protocol) | 1372.5 / 77.1 (llama.cpp 1×, MTP 102.8) | 1819.4 / 111.5 | 1753.1 / 189.9 (**+85%**) |
-| Cyber-Q4_K_M (20.362 GiB, 1× VRAM, fine-tune) | 2095.2 / 67.5 (llama.cpp 1×) | 882.1 / 90.4 | 878.3 / 193.3 (**+186%**) |
-| UD-Q4_K_XL (23.143 GiB, 1× RAM offload) | 1408.5 / 53.2 (llama.cpp 1×) | 595.5 / 61.3 | 544.7 / 63.6 (**+20%**) |
-| UD-Q5_K_XL (25.820 GiB, 1× RAM offload) | 1037.4 / 47.1 (llama.cpp 1×) | 253.0 / 32.1 | 246.2 / 40.3 (**−14%**) |
-| UD-Q6_K (26.883 GiB, 1× RAM offload) | 902.4 / 42.8 (llama.cpp 1×) | 213.4 / 28.2 | 205.9 / 32.2 (**−25%**) |
-| Uncensored-Q8_0 (fine-tune) | 461.6 / 33.2 (llama.cpp 1×) | — | — |
+PLE is the model's large embedding table (`Qwen4-35B-A3B-engram-*.gguf`), independent of topology and decoding.
 
-Prefill/Decode are tok/s means across the 2K and 4K cells (32 generated tokens, INT8 KV; each column's prefill is from its own mode's runs). The percentage in the DFlash2 column is DFlash2 decode vs the paired baseline decode where a baseline is shown, and vs our nospec decode where the baseline is TBD. Baseline: llama.cpp on 1× RTX 6000 at the matched protocol where measured ([record](benchmarks/sm75/q4sm38-llamacpp-baseline.json)). The llama.cpp cells use length-matched synthetic prompts (same prompt lengths, different token ids per engine), so the percentages — especially the DFlash2 ones, which hinge on draft acceptance for the specific prompt — are prompt-dependent estimates, not universal constants. The GSQ row remains TBD (no IQ3_XXS llama.cpp cell in the record), and Strata is blocked on this host (see the benchmarks doc). Uncensored-Q8_0 has only the llama.cpp baseline here; layer-sharded GGUF packing support merged in PR #37, but no measured Qwen4 engine run for that fine-tune is available yet. Older cross-engine landscape figures (different quants/contexts/GPU counts) have moved to [docs/BENCHMARKS-SM75.md](docs/BENCHMARKS-SM75.md), together with the full per-context tables, acceptance/residency details, the exact speed protocol, and the quality suites (GSM8K-200, KLD, repeatability, Gate A parity) with links to every JSON record.
+- **`--ple-io resident` (default):** loads/validates the full PLE table into zero-copy UVA host RAM at startup. Recommended whenever host RAM is sufficient. Keeps the existing CUDA Graph capture path and avoids per-token demand I/O. Cost: the full PLE table stays in host RAM (38.15 GiB for the tested BF16 file; exact size varies by quant).
+- **`--ple-io direct` (opt-in, Linux only):** keeps the PLE table on disk and fetches only requested rows through a bounded direct-mapped row cache. Flags: `--ple-cache-mb` default `256` (range 1–65536) and `--ple-prefetch-threads` default `4` (range 1–32); the cache budget includes row data plus slot metadata/epoch markers. Environment overrides: `Q4SM_PLE_IO=resident|direct`, `Q4SM_PLE_CACHE_MB`, and `Q4SM_PLE_PREFETCH_THREADS`; explicit CLI flags override environment values. Direct mode runs PLE inference with **eager forwards rather than CUDA Graphs** on the tested path. In TP2, rank 0 owns the PLE reader and rank 1 waits for rank 0's completed row fetch before the PLE exchange; direct is not supported on Windows (use the default resident path).
+- **I/O backend is automatic, not a CLI mode.** `direct` first opens the validated GGUF with `O_DIRECT`; if that open or a later direct read fails, it falls back to buffered `pread` on the same validated inode (and permanently switches to buffered for that process). Startup logs end with `O_DIRECT` or `buffered fallback` (for example `PLE BF16 direct-I/O enabled (... 4 prefetch workers, O_DIRECT)` / `, buffered fallback`), and an unavailable backend logs `[PLE] O_DIRECT unavailable (...)`; a runtime switch logs `[PLE] O_DIRECT read rejected; switched to buffered pread fallback`. Clean shutdown prints `PLE_DIRECT_STATS` when rows were fetched. The PLE file must remain the same validated file for the process lifetime.
+- **Memory/performance caveat:** direct lowers **peak process RSS** (about 37.5 GiB lower for the tested BF16 PLE table), not necessarily total system memory; OS page cache can still consume RAM, and cold I/O can be much slower. See measured trade-offs below and details in [docs/SM75_PLE_DIRECT_IO.md](docs/SM75_PLE_DIRECT_IO.md).
 
-The UD-IQ4_XS row above is the exception: it reports the `panel-engine_rc5-v1` protocol below, not the synthetic-cell protocol of the other rows; its percentage is DFlash2 decode (189.9 tok/s, accept 2.79) vs llama.cpp MTP decode (102.8 tok/s, accept 2.62) on the same panel.
-
-## Measured results — 2× Quadro RTX 6000 (NVLink / TP2)
-
-Baseline cells are the saved 2× llama.cpp / project-maya records at the matched synthetic 2K/4K protocol ([record](benchmarks/sm75/q4sm38-llamacpp-baseline.json)). Ours cells are real 2× NVLink TP2 DFlash2 measurements where available (short3 panel `panel-engine_rc5-v1`: 14 Spec-Bench prompts, 42 measured responses per configuration, `max_new=128`, greedy, INT8 KV, BF16 PLE; saved [Stage B.1.1 record](benchmarks/sm75/q4sm51-tp2-stage-b1-1.json) and [Q8_0 TP2 stile record](benchmarks/sm75/q4sm51-q8-tp2-stile.json)). Baseline and Ours columns use different protocols; do not read them as head-to-head speedup ratios. `TBD` marks rows with no 2× engine measurement yet.
-
-| Model / quant | Baseline (Prefill / Decode, tok/s) | Ours TP2 DFlash2 (Prefill / Decode / E2E, tok/s) |
-|---|---:|---:|
-| Qwen4 UD-Q4_K_XL (heavy offload) | 2510.2 / 67.6 (llama.cpp 2×) | TBD |
-| Qwen4 UD-Q5_K_XL (heavy offload) | 2476.0 / 67.1 (llama.cpp 2×) | TBD |
-| Qwen4 UD-Q6_K (heavy offload) | 2486.2 / 66.6 (llama.cpp 2×) | 1191.0 → 1358.3 / 186.3 → 199.9 / 443.0 → 482.6 (`0` → default `gu+dn`) |
-| Qwen4 Q8_0 (base pack, PR #36) | — (2× baseline row is the Uncensored-Q8_0 fine-tune) | 1264.7 → 1383.9 / 183.0 → 188.2 / 443.5 → 462.9 (base → `gu+dn`) |
-| Qwen4 Uncensored-Q8_0 (fine-tune) | 2403.5 / 65.5 (llama.cpp 2×) | TBD |
-| GLM-5.3-Flash-Q2_K_S | 108.8 / 10.7 (llama.cpp 2×) | TBD |
-| GLM-5.3-Flash Maya-M-IQ2_S | 387.3 / 25.7 (project-maya 2×) | TBD |
-| HY4-Flash-IQ2_S | 463.6 / 35.5 (project-maya 2×) | TBD |
-| DeepSeek-V4.1-Flash UD-IQ1_S | 91.8 / 8.9 (llama.cpp 2×) | TBD |
-| DeepSeek-V4.1-Flash UD-IQ1_M | 90.1 / 8.5 (llama.cpp 2×) | TBD |
-
-Baseline Prefill/Decode are tok/s means across the 2K and 4K cells (32 generated tokens, llama.cpp `-ctk q8_0 -ctv q8_0`, 1 warm-up + 3 measured runs); HY4-IQ2_S and Maya-M-IQ2_S were measured with project-maya v1.1.85. Ours cells: UD-Q6_K and Q8_0 TP2 numbers are from the short3 panel (`panel-engine_rc5-v1`, 14 prompts × 3 rounds = 42 measured responses, `max_new=128`, greedy, INT8 KV, BF16 PLE, DFlash2). The Q8_0 row is the base `Qwen4-35B-A3B-Q8_0` pack, not the Uncensored-Q8_0 fine-tune; arrows show `Q4SM_TP2_Q8_STILE=0` (base) → `gu+dn` from PR #36: prefill 1264.7 → 1383.9 tok/s (+9.4%), decode 183.0 → 188.2 tok/s (+2.8%), E2E 443.5 → 462.9 tok/s (+4.4%), avg_accept 2.8638 unchanged ([saved record](benchmarks/sm75/q4sm51-q8-tp2-stile.json)). The UD-Q6_K row is PR #40 on the same panel and protocol: arrows show `Q4SM_TP2_Q6_STILE=0` (base) → `gu+dn` — prefill 1191.0 → 1358.3 tok/s (+14.1%), decode 186.3 → 199.9 tok/s (+7.3%), E2E 443.0 → 482.6 tok/s (+8.9%), avg_accept 2.9911 unchanged ([saved record](benchmarks/sm75/q4sm51-q6-tp2-stile.json)); Q6_K stile `gu+dn` is enabled by default on TP2 after the PR #40 follow-up and can be disabled with `Q4SM_TP2_Q6_STILE=0` (`gu` and `gu+dn` remain explicit overrides). The UD-IQ4_XS control (1778.5 / 220.0 / 552.5 prefill / decode / E2E) is from PR #34 Stage B.1.1 on the same short3 panel ([saved record](benchmarks/sm75/q4sm51-tp2-stage-b1-1.json)); `TBD` rows have no 2× engine measurement yet.
-
-## Per-quant panel results (panel-engine_rc5-v1)
-
-Protocol `panel-engine_rc5-v1`: 1× Quadro RTX 6000 24 GB (sm_75), 14 Spec-Bench prompts (7 task types × 2; 33–1202 prompt tokens, 3899 tokens per round), 4 rounds (round 0 warmup + 3 measured), `max_new=128`, greedy `temperature=0`, INT8 KV at context 65536, primary metric **ratio-of-sums** over the 42 measured requests per cell. The [JSON](benchmarks/sm75/panel-engine_rc5-v1.json) stores, per cell, the median of the 14 per-prompt medians (secondary metric), plus all per-cell records. Engines: **qwen4-fast-sm75 `main`** at `ebc0d9b4fbd74a686493a2fc62e443db758a38f1` (nospec and linear DFlash2 `--no-tree`, PLE BF16 zero-copy UVA); **llama.cpp `4e3b93a`** (`4e3b93a467824eeff8a2e254e3c090c5d1762b53`, 1.2.0-dev; no-MTP and `--spec-type draft-mtp`). Same prompts and token-id rounds for both engines.
-
-| Quant | Ours DFlash2 decode, tok/s | Ours nospec decode, tok/s | Ours nospec prefill, tok/s | Ours DFlash2 accept | Ours experts in VRAM, % (nospec / DFlash2) | llama.cpp MTP decode, tok/s | llama.cpp no-MTP decode, tok/s | llama.cpp no-MTP prefill, tok/s | llama.cpp MTP accept |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| UD-IQ2_XS | 194.3 | 106.1 | 1547.2 | 3.041 | 100.0 / 100.0 | 96.8 | 72.7 | 1082.3 | 2.728 |
-| UD-IQ4_XS | 189.9 | 111.5 | 1819.4 | 2.792 | 100.0 / 100.0 | 102.8 | 77.1 | 1372.5 | 2.624 |
-| Cyber-Q4_K_M | 160.8 | 93.8 | 1066.8 | 2.955 | 100.0 / 100.0 | — | 74.4 | 1263.4 | — |
-| UD-Q4_K_XL | 69.8 | 62.1 | 448.1 | 2.967 | 91.4 / 89.2 | 57.5 | 57.2 | 577.6 | 2.342 |
-| UD-Q5_K_XL | 32.5 | 35.0 | 174.6 | 3.079 | 80.6 / 78.6 | 48.5 | 48.5 | 391.7 | 2.359 |
-| UD-Q6_K | 30.1 | 29.6 | 153.0 | 2.991 | 76.9 / 75.1 | 46.0 | 47.1 | 332.6 | 2.396 |
-| Q8_0 | — | — | — | — | — | 30.8 | 30.2 | 145.4 | 2.337 |
-
-Prefill/Decode values are ratio-of-sums tok/s on this panel; the JSON stores, per cell, the median of the 14 per-prompt medians (secondary metric). The prefill columns show qwen4-fast-sm75 nospec prefill and llama.cpp no-MTP prefill (DFlash2 and MTP prefill are in the JSON). Accept is the mean accepted tokens per verify step reported by each harness (DFlash2 for qwen4-fast-sm75, draft-MTP for llama.cpp). Experts in VRAM are the qwen4-fast-sm75 resident routed experts as a percentage of the total, given for nospec / DFlash2. `Q8_0` is the Uncensored-Q8_0 fine-tune; layer-sharded GGUF packing support merged in PR #37, but no qwen4-fast-sm75 benchmark row for this fine-tune is available yet (the 2× Q8_0 TP2 results above use the base Q8_0 pack). `Cyber-Q4_K_M` has no MTP layers, so llama.cpp MTP is unavailable.
-
-## Reference Hardware / Test Bench
-
-- 2× Quadro RTX 6000 (24 GB VRAM each, sm_75); saved runs include single-card sweeps and 2× NVLink TP2 panel runs.
-- **System RAM:** upgrading to 256 GB (additional DIMMs on hand, to be installed alongside the NVLink bridge).
-
-## Current work
-
-- Next single-card work follows the ranked internal experiment list, with the standalone probes in [benchmarks/sm75_arch_probe/](benchmarks/sm75_arch_probe/).
-- Preserve the project's speculative parity, accuracy, and memory verification requirements throughout implementation (see [AGENTS.md](AGENTS.md)).
-
-### Opt-in prefix cache (sm_75 serving)
-
-`tools/serve.py` leaves the IQ prefix cache **off by default** (effective `slots=0`; no implicit enable for TP2/DFlash2). To opt in explicitly, use the tested example:
+## Verified command examples
 
 ```bash
+# Single GPU, resident PLE, nospec (explicit --mode is required on sm_75 without --serve-stdin)
+CUDA_VISIBLE_DEVICES=0 ./qwen4_fast_iq \
+  --model /path/qwen4_ud_iq4xs.q4iq \
+  --ple-gguf /path/Qwen4-35B-A3B-engram-BF16.gguf_file \
+  --embed-uva --kv int8 --max-seq 65536 --mode nospec \
+  --stop-ids -1 --max-new 32 --ids 9707,1879
+
+# 2x sm_75 TP2, resident PLE, DFlash2
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1 ./qwen4_fast_iq \
+  --model /path/qwen4_q8_0.q4iq \
+  --ple-gguf /path/Qwen4-35B-A3B-engram-BF16.gguf_file \
+  --dflash /path/dflash2_q4.q4iq \
+  --tp2 --mode dflash2 --kv int8 --max-seq 65536 --embed-uva \
+  --serve-stdin
+
+# Opt-in direct PLE loading (Linux; add to the topology/decoding command above)
+./qwen4_fast_iq ... --ple-io direct --ple-cache-mb 256 --ple-prefetch-threads 4
+
+# HTTP server (TP2 auto-detected on 2x sm_75 when compatible; --mode defaults to hybrid and is normalized to dflash2 for TP2)
 python3 tools/serve.py --track ud_q6_k --tp2 --mode dflash2 --prefix-cache-slots 4
 ```
 
-The cache reuses the prefilled prefix across requests in **one growing coding-agent session**, reducing time-to-first-token (TTFT) — not decode time. Requests that miss the cached prefix get no benefit. It does **not** snapshot or share QSA attention KV globally: interleaved independent sessions, divergent branches and cold prompts do not get general prefix-cache hits, and saving checkpoints may add latency on misses. Four slots use about 304 MiB of pinned host RAM for a TP2 pair (about 73 MiB per full-state slot). Delta-prompt IPC remains enabled by default and is independent of this flag. Enable `--prefix-cache-slots` explicitly in the home orchestrator profile later if desired; it is not enabled implicitly by the defaults.
+Prefix cache is off by default (`--prefix-cache-slots 0`) and is opt-in for repeated coding-agent sessions; see [docs/PREFIX_CACHE_SM75.md](docs/PREFIX_CACHE_SM75.md). `tools/serve.py` does not expose `--ple-io`; pass `Q4SM_PLE_IO=direct` in its environment (and `Q4SM_PLE_CACHE_MB`/`Q4SM_PLE_PREFETCH_THREADS` if desired) or use `--engine-cmd`.
+
+## Measured evidence
+
+- **Matched TP2 PLE result (tested SHA `899d2a6`):** 2× Quadro RTX 6000 (24 GiB, `sm_75`), Qwen4 Q8_0 base pack + BF16 PLE GGUF (`38.15 GiB`, 160,003,584 rows), TP2, greedy `--mode nospec`, INT8 KV, `--max-seq 65536`, `max_new=32`, `--embed-uva`; direct defaults `256 MiB` cache / `4` workers; fresh process per run, prefix cache off. **Peak process RSS:** 42,042 MiB resident vs ~3,637 MiB direct (**~37.5 GiB lower process RSS**, not total system memory). **4K first-token latency:** `3.13 s` resident vs `119 s` O_DIRECT; buffered `pread` was `3.22 s` with warm OS page cache vs `115 s` with cold PLE page cache (per-file eviction, no system-wide cache drop). Resident uses CUDA Graphs; direct runs eager, so the gap is not solely storage. These are hardware/workload/cache-state-specific measurements, not universal throughput claims; see [docs/SM75_PLE_DIRECT_IO.md](docs/SM75_PLE_DIRECT_IO.md).
+- **Broader sm_75 benchmarks:** single-GPU quant sweeps, 2× TP2 panel runs, llama.cpp baselines, quality suites and saved JSON records are in [docs/BENCHMARKS-SM75.md](docs/BENCHMARKS-SM75.md) and [benchmarks/sm75/README.md](benchmarks/sm75/README.md). Figures inherited from upstream docs/web are not sm_75 measurements.
+- **Status:** Qwen4-35B-A3B on `sm_75` (single GPU and 2× TP2) is the supported target. GLM-5.3-Flash, HY4-Flash and DeepSeek-V4.1-Flash are reference/planned only on `sm_75` and have no sm_75 engine bring-up here.
 
 ## Documentation
 
-- [sm_75 benchmark records and methodology (full tables, protocol, quality suites)](docs/BENCHMARKS-SM75.md)
-- [S0 compile-only build checks and remaining runtime work](docs/SM75_BUILD.md)
-- [VRAM fit calculator for .q4iq packs](tools/iq_pack_budget.py)
-- [Saved sm_75 run records](benchmarks/sm75/)
-- [Archived upstream README](docs/UPSTREAM_README.md)
-- [Upstream benchmark methodology and results](docs/BENCHMARKS.md)
-- [Historical upstream engineering report](BENCHMARK_REPORT.md)
-- [Architecture, build commands, and verification gates](AGENTS.md)
-- [Upstream troubleshooting](docs/TROUBLESHOOTING.md)
-- [Safety and security](docs/SAFETY.md)
+- [PLE direct-I/O details and measured trade-offs](docs/SM75_PLE_DIRECT_IO.md)
+- [sm_75 benchmark records and methodology](docs/BENCHMARKS-SM75.md)
+- [Saved sm_75 records](benchmarks/sm75/README.md)
+- [sm_75 build checks and remaining validation work](docs/SM75_BUILD.md)
+- [IQ prefix cache (sm_75 serving)](docs/PREFIX_CACHE_SM75.md)
+- [TP2 Q6_K stile specification](docs/SM75_Q6K_STILE_SPEC.md)
+- [VRAM fit calculator for `.q4iq` packs](tools/iq_pack_budget.py)
+- [Upstream README](docs/UPSTREAM_README.md), [upstream benchmarks](docs/BENCHMARKS.md), [historical engineering report](BENCHMARK_REPORT.md)
+- [Troubleshooting](docs/TROUBLESHOOTING.md), [safety and security](docs/SAFETY.md)
 
 ## License
 
-[Apache License 2.0](LICENSE), inherited from upstream. Thank you to chenwainuo and the upstream contributors.
+Apache License 2.0, inherited from upstream. Thanks to chenwainuo and the upstream contributors for the original engines, kernels, documentation and benchmark work.
