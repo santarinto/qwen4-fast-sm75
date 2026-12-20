@@ -160,6 +160,35 @@ static void test_all_formats_byte_and_bf16_parity() {
     }
 }
 
+static void test_cache_budget_includes_slot_markers() {
+    const std::string path = fixture_path();
+    CHECK(!path.empty());
+    constexpr uint64_t data_off = 4097;
+    constexpr uint32_t row_bytes = 72;
+    constexpr uint64_t rows = 300;
+    std::vector<uint8_t> table(size_t(rows) * row_bytes, 0x3c);
+    int fd = ::open(path.c_str(), O_WRONLY | O_TRUNC);
+    CHECK(fd >= 0);
+    write_all(fd, table.data(), table.size(), data_off);
+    ::close(fd);
+    q4iq::PleDesc d{};
+    d.data_off = data_off;
+    d.row_bytes = row_bytes;
+    d.rows = rows;
+    d.bytes = uint64_t(row_bytes) * rows;
+    const size_t budgets[] = {1u, 256u};
+    for (size_t mb : budgets) {
+        q4iq::PleDirectReader reader;
+        std::string error;
+        CHECK(reader.open(path, d, mb, 1, error));
+        const size_t budget_bytes = mb * 1024u * 1024u;
+        CHECK(reader.cache_allocated_bytes() <= budget_bytes);
+        CHECK(reader.cache_allocated_bytes() > reader.cache_bytes());
+        CHECK(reader.cache_bytes() > 0);
+    }
+    ::unlink(path.c_str());
+}
+
 static void test_file_identity_binding() {
     const std::string path = fixture_path();
     const std::string replacement = fixture_path();
@@ -239,6 +268,7 @@ int main() {
 #if defined(__linux__)
     test_unaligned_tail_cache_and_eviction();
     test_all_formats_byte_and_bf16_parity();
+    test_cache_budget_includes_slot_markers();
     test_file_identity_binding();
     test_invalid_row_and_short_read();
 #else

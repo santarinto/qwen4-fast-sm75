@@ -31,6 +31,7 @@
 namespace q4iq {
 
 class PleDirectReader {
+    struct Slot { int64_t row = -1; uint64_t stamp = 0; uint8_t* data = nullptr; };
 public:
     struct Stats {
         uint64_t hits = 0;
@@ -131,7 +132,7 @@ public:
         workers_ = std::max(1u, std::min(workers ? workers : 1u, 32u));
         // At least one complete maximum decode/prefill batch remains cacheable,
         // even if the caller requests a very small budget.
-        constexpr size_t kSlotMetadataBytes = sizeof(int64_t) + sizeof(uint64_t) + sizeof(uint8_t*);
+        constexpr size_t kSlotMetadataBytes = sizeof(Slot) + sizeof(uint32_t);
         const size_t budget_bytes = std::max<size_t>(1, cache_mb) * 1024 * 1024;
         const size_t slot_count = test_slot_limit ? std::max<size_t>(1, test_slot_limit) :
             std::max<size_t>(256, budget_bytes / (desc_.row_bytes + kSlotMetadataBytes));
@@ -169,6 +170,10 @@ public:
     bool is_direct() const { return direct_; }
     const Stats& stats() const { return stats_; }
     size_t cache_bytes() const { return cache_bytes_.size(); }
+    size_t cache_allocated_bytes() const {
+        return cache_.capacity() * sizeof(Slot) + cache_bytes_.capacity() +
+               slot_reserved_.capacity() * sizeof(uint32_t);
+    }
 
     // Resolve arbitrary row IDs into tightly packed row_bytes records. Repeated
     // IDs are deduplicated and misses are fetched concurrently (bounded worker
@@ -303,7 +308,6 @@ public:
     }
 
 private:
-    struct Slot { int64_t row = -1; uint64_t stamp = 0; uint8_t* data = nullptr; };
     int fd_ = -1;
     bool direct_ = false;
     unsigned workers_ = 1;
