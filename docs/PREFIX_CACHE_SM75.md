@@ -30,7 +30,14 @@ The default geometry uses FP32 GDN recurrent state and BF16 convolution/PLE/inde
 | TP2 rank 1, 16 local GDN heads, DFlash2 enabled | 43 MiB |
 | TP2 pair combined | 76 MiB |
 
-Actual allocation is printed at startup. If pinned allocation fails partway through, the cache keeps already allocated slots; if no slot succeeds, inference transparently falls back to uncached prefill. `0` disables snapshots. The CLI accepts 0–32 slots; the HTTP server auto-selects four when the binary advertises support (opt out with `--prefix-cache-slots 0`).
+Actual allocation is printed at startup. If pinned allocation fails partway through, the cache keeps already allocated slots; if no slot succeeds, inference transparently falls back to uncached prefill. `0` disables snapshots and is the default for the HTTP server: `tools/serve.py` leaves the cache off unless `--prefix-cache-slots 4` is passed explicitly. The engine CLI accepts 0–32 slots.
+
+### Server opt-in and limits
+
+- **Use case:** one growing session (each request extends the previous prompt) can restore a recurring checkpoint and skip most of the shared prefill, reducing time-to-first-token.
+- **Not a general KV cache:** QSA attention KV is not snapshotted or shared. Interleaved independent sessions, divergent branches and cold requests do not receive general prefix-cache hits.
+- **Miss cost:** checkpoint snapshots are copied to pinned host RAM and can add latency on requests without a hit, so keep the default off unless the workload has a single growing prefix.
+- Delta-prompt IPC remains enabled by default and is independent of this flag.
 
 ## Delta-prompt IPC
 
@@ -44,7 +51,7 @@ For persistent workers, the regular and TP2 engines advertise `CAPS delta_prompt
 g++ -std=c++17 -O2 -Wall -Wextra -Werror \
   tests/prefix_cache_policy_test.cpp -o /tmp/prefix-cache-policy-test
 /tmp/prefix-cache-policy-test
-python3 -m unittest tests.test_serve_fastpath -v
+python3 -m unittest tests.test_serve_fastpath tests.test_serve_tp2 -v
 ```
 
 The host test covers exact match/divergence, common TP2 checkpoint selection, LRU and invalidation, delta reconstruction and CRC32 wire compatibility. The Python suite covers server delta generation, mismatch retry, legacy worker fallback, and tokenizer suffix reuse.

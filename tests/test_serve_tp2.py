@@ -272,6 +272,80 @@ class TestServeTp2CommandBuilder(unittest.TestCase):
         self.assertEqual(serve._resolve_worker_mode(["./qwen4_fast_iq", "--tp2", "--mode", "hybrid"], "hybrid"), "dflash2")
         self.assertEqual(serve._resolve_worker_mode(["./qwen4_fast_iq", "--serve-stdin"], "hybrid"), "hybrid")
 
+    def test_prefix_cache_default_off_and_explicit_four_slots(self):
+        # Default: prefix cache is opt-in only; no flag is added and effective slots = 0.
+        cmd = ["./qwen4_fast_iq", "--tp2", "--mode", "dflash2"]
+        self.assertEqual(serve.resolve_prefix_cache_slots(cmd, 0), 0)
+        self.assertNotIn("--prefix-cache-slots", cmd)
+        self.assertNotIn("--no-prefix-cache", cmd)
+
+        # Explicit opt-in: --prefix-cache-slots 4 is forwarded to the engine.
+        cmd4 = ["./qwen4_fast_iq", "--tp2", "--mode", "dflash2"]
+        self.assertEqual(serve.resolve_prefix_cache_slots(cmd4, 4), 4)
+        self.assertEqual(cmd4[-2:], ["--prefix-cache-slots", "4"])
+
+        # Existing engine-command flags take precedence.
+        cmd_engine = ["./qwen4_fast_iq", "--prefix-cache-slots", "2"]
+        self.assertEqual(serve.resolve_prefix_cache_slots(cmd_engine, 4), 2)
+        self.assertEqual(cmd_engine.count("--prefix-cache-slots"), 1)
+        cmd_disabled = ["./qwen4_fast_iq", "--no-prefix-cache"]
+        self.assertEqual(serve.resolve_prefix_cache_slots(cmd_disabled, 4), 0)
+        self.assertNotIn("--prefix-cache-slots", cmd_disabled)
+
+    def test_serve_main_prefix_cache_default_off_and_explicit_four_including_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, models = self._make_fake_repo(Path(td))
+            (repo / "tools").mkdir()
+            (repo / "tools" / "serve.py").write_text("", encoding="utf-8")
+            (models / "q6_k").mkdir()
+            (models / "q6_k" / "qwen4_q6.q4iq").write_bytes(b"q6")
+            (models / "ud_iq4_xs").mkdir()
+            (models / "ud_iq4_xs" / "qwen4_ud_iq4xs.q4iq").write_bytes(b"iq4")
+
+            def run_main(argv, side_effect):
+                launched = []
+                fake_w = mock.MagicMock()
+                fake_w.cancel_supported = True
+
+                def fake_worker(cmd, **_kw):
+                    launched.append(list(cmd))
+                    res = side_effect[len(launched) - 1]
+                    if isinstance(res, Exception):
+                        raise res
+                    return fake_w if res is None else res
+
+                def fake_init(self, addr, _handler):
+                    self.server_address = addr
+                    self.daemon_threads = True
+
+                with mock.patch.object(serve, "__file__", str(repo / "tools" / "serve.py")), \
+                     mock.patch.object(sys, "platform", "linux"), \
+                     mock.patch.object(sys, "argv", ["serve.py", "--models-dir", str(models), "--tokenizer", str(models), *argv]), \
+                     mock.patch.object(serve, "detect_nvidia_gpus", return_value=self.TWO_SM75), \
+                     mock.patch.object(serve.ThreadingHTTPServer, "__init__", fake_init), \
+                     mock.patch.object(serve.ThreadingHTTPServer, "serve_forever", return_value=None), \
+                     mock.patch.object(serve.ThreadingHTTPServer, "server_close", return_value=None), \
+                     mock.patch.object(serve, "load_qwen4_tokenizer", return_value=mock.MagicMock()), \
+                     mock.patch.object(serve, "EngineWorker", side_effect=fake_worker):
+                    serve.main()
+                return launched
+
+            # Default: both the primary auto-TP2 command and the single-GPU fallback
+            # stay without prefix-cache flags.
+            launched = run_main([], [RuntimeError("no p2p"), None])
+            self.assertEqual(len(launched), 2)
+            self.assertIn("--tp2", launched[0])
+            self.assertNotIn("--tp2", launched[1])
+            for cmd in launched:
+                self.assertNotIn("--prefix-cache-slots", cmd)
+
+            # Explicit opt-in: 4 slots are forwarded on both primary and fallback.
+            launched = run_main(["--prefix-cache-slots", "4"], [RuntimeError("no p2p"), None])
+            self.assertEqual(len(launched), 2)
+            for cmd in launched:
+                self.assertIn("--prefix-cache-slots", cmd)
+                self.assertEqual(cmd[cmd.index("--prefix-cache-slots") + 1], "4")
+
     def test_engine_worker_sends_dflash2_and_honors_caps_cancel(self):
         with tempfile.TemporaryDirectory() as td:
             script = Path(td) / "fake_tp2.py"
