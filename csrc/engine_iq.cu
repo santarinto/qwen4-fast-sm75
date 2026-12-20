@@ -33,6 +33,7 @@
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <stdexcept>
 #include <thread>
 #include <memory>
 #include <mutex>
@@ -174,6 +175,8 @@ static inline bool q4_cancel_pending() {
         std::exit(1); \
     } \
 } while(0)
+
+#include "prefix_cache.cuh"
 
 static inline size_t align256(size_t x) { return (x + 255ULL) & ~255ULL; }
 
@@ -1217,6 +1220,18 @@ struct Qwen4IQEngine {
     GMat df_fc;
     const __nv_bfloat16 *df_hnorm = nullptr, *df_norm = nullptr, *df_sel_hproj = nullptr;
     DFlashLayerIQ df_layers[DF_NUM_LAYERS];
+
+    // Prefix checkpoints are rank-local: TP2 ranks independently snapshot their
+    // 16-head GDN state, then the pair controller only restores a position cached
+    // on both ranks. The QSA KV arrays themselves remain resident in-place.
+    int prefix_cache_slots = 0;
+    int forced_prefix_pos = -1;
+    uint64_t prefix_cache_reused = 0, prefix_cache_prefilled = 0;
+    HybridPrefixCache<8192, HC_DIM, NUM_QSA_LAYERS, DF_SLIDING_WIN, DF_NUM_LAYERS> prefix_cache;
+    // The QSA KV tensors are not duplicated into each checkpoint. Track the
+    // exact prompt currently resident in those tensors and only reuse a saved
+    // recurrent checkpoint when its KV prefix is still resident verbatim.
+    std::vector<int64_t> prefix_cache_resident_ids;
 
     // Persistent States
     int64_t* d_ple_prev = nullptr;        // [2]
@@ -2881,6 +2896,9 @@ struct Qwen4IQEngine {
             }
         }
         allocate_states_and_scratch(!disable_wy && eff_total_b >= (7ULL << 30), !tp2_mode && eff_total_b < (20ULL << 30));
+        if (prefix_cache_slots > 0) {
+            prefix_cache.init(prefix_cache_slots, tp2_mode ? 16 : 32, has_dflash);
+        }
 
         // 6. Auto-Resident Expert Placement (100% VRAM on >=16GB; Wave 9 Hybrid CPU+GPU + Adaptive Cache + DMA Prefill on <=12GB!)
         CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
@@ -4010,7 +4028,8 @@ struct Qwen4IQEngine {
         }
     }
 
-    void reset_state() {
+    void reset_state(bool invalidate_prefix = true) {
+        if (invalidate_prefix) prefix_cache.invalidate_all();
         if (adapt_dma_pending) {
             CUDA_CHECK(cudaStreamSynchronize(stream_copy));
             adapt_dma_pending = false;
@@ -5822,13 +5841,46 @@ struct Qwen4IQEngine {
         // Defense in depth (Q4SM-41 P0): never slice past max_seq even if a
         // caller hands an over-long prompt (validated prompts never do).
         remaining = std::min(remaining, std::max(0, max_seq - first));
+        // QSA switches to sparse mode at token 2051, not a 64-token boundary.
+        // Split the first cache-enabled sparse chunk at the next boundary so
+        // long-context prompts can still checkpoint throughout the sparse tail.
+        if (prefix_cache.enabled) {
+            const int to_boundary = (64 - (first & 63)) & 63;
+            if (to_boundary > 0) remaining = std::min(remaining, to_boundary);
+        }
         return std::min(cap, remaining);
     }
 
     int64_t prefill(const std::vector<int64_t>& ids, std::mt19937_64* rng = nullptr,
                     FILE* dump_fout = nullptr, float* dump_f32 = nullptr, __half* dump_f16 = nullptr,
                     std::vector<uint16_t>* dump_host = nullptr, int dump_cap = 0) {
-        reset_state();
+        prefix_cache_reused = 0;
+        prefix_cache_prefilled = 0;
+        const size_t resident_prefix_limit = q4iq::exact_prefix_length(ids, prefix_cache_resident_ids);
+        int reuse_slot = forced_prefix_pos >= 0
+            ? (forced_prefix_pos > 0 && (size_t)forced_prefix_pos <= resident_prefix_limit
+                   ? prefix_cache.find_slot_at_pos(ids, forced_prefix_pos) : -1)
+            : prefix_cache.find_best_slot(ids, resident_prefix_limit);
+        int start_pos = 0;
+        if (reuse_slot >= 0) {
+            start_pos = prefix_cache.restore_checkpoint(
+                reuse_slot, d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
+                d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream);
+            if (start_pos <= 0 || (start_pos & 63) != 0 || start_pos >= (int)ids.size()) {
+                start_pos = 0;
+            }
+        }
+        if (start_pos == 0) {
+            prefix_cache.invalidate_all();
+            reset_state(false);
+        } else {
+            prefix_cache.invalidate_after(start_pos);
+            prefix_cache_reused = (uint64_t)start_pos;
+            cur_pos = start_pos;
+            df_ctx_len = start_pos;
+            CUDA_CHECK(cudaMemcpyAsync(d_pos, &start_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &start_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
+        }
         merged_windows_run = 0;
         merged_slices_run = 0;
         int N = (int)ids.size();
@@ -5844,7 +5896,15 @@ struct Qwen4IQEngine {
             memset(h_pf_prompt_hits, 0, sizeof(h_pf_prompt_hits));
         }
         int df_win_start = std::max(0, N - DF_SLIDING_WIN);
-        for (int p = 0, B; p < N; p += B) {
+        auto save_prefix_checkpoint = [&](int pos) {
+            if (!prefix_cache.enabled || pos <= start_pos || pos >= N || (pos & 63) != 0) return;
+            prefix_cache.save_checkpoint(pos, ids.data(), d_gdn_state, d_gdn_conv_state,
+                d_ple_conv_state, d_ple_prev, d_idx_tail,
+                has_dflash ? d_df_k_cache : nullptr, has_dflash ? d_df_v_cache : nullptr,
+                has_dflash, stream);
+            prefix_cache_prefilled = (uint64_t)pos;
+        };
+        for (int p = start_pos, B; p < N; p += B) {
             B = prefill_rows(p, N, pf_chunk);
             if (B <= 0) {
                 std::fprintf(stderr, "ERROR: prefill_rows returned %d at p=%d (N=%d max_seq=%d)\n",
@@ -5894,6 +5954,7 @@ struct Qwen4IQEngine {
                         }
                     }
                     cur_pos = tmp;
+                    save_prefix_checkpoint(tmp);
                     B = W;
                     continue;
                 }
@@ -5907,6 +5968,7 @@ struct Qwen4IQEngine {
                 dflash2_commit_ctx(B - skip, nullptr, p + skip, stream, skip);
             }
             cur_pos = p + B;
+            save_prefix_checkpoint(cur_pos);
         }
         int64_t next_tok = 0;
         if (enable_sampling && sample_cfg.temp > 0.0f && rng != nullptr) {
@@ -5928,6 +5990,13 @@ struct Qwen4IQEngine {
         if (debug_log)
             std::fprintf(stderr, "[merge] windows=%d slices=%d merge_slices=%d pf_chunk=%d\n",
                          merged_windows_run, merged_slices_run, merge_slices, pf_chunk);
+        prefix_cache_resident_ids = ids;
+        if (prefix_cache.enabled)
+            std::fprintf(stderr, "PFCACHE rank=%d reused=%llu prefill=%d checkpoint=%llu slots=%d\n",
+                         tp2_mode ? tp2_rank : -1,
+                         (unsigned long long)prefix_cache_reused,
+                         N - (int)prefix_cache_reused,
+                         (unsigned long long)prefix_cache_prefilled, prefix_cache.allocated_slots);
         return next_tok;
     }
 
@@ -8595,7 +8664,14 @@ struct TP2Runner {
             }
         };
 
+        auto choose_common_prefix = [&]() {
+            const int common_pos = r0->prefix_cache.common_prefix_pos(r1->prefix_cache, *prompt_ptr,
+                r0->prefix_cache_resident_ids, r1->prefix_cache_resident_ids);
+            r0->forced_prefix_pos = common_pos;
+            r1->forced_prefix_pos = common_pos;
+        };
         double t0 = now_sec();
+        choose_common_prefix();
         run_phase(CMD_PREFILL);
         pf_sec = now_sec() - t0;
         // Adjudicate both ranks' prefill status before the anchor is issued.
@@ -8955,6 +9031,7 @@ struct TP2Runner {
                 // just-after-initial-prefill; the saved confirmed prefix
                 // is compared token-for-token at replay catch-up.
                 replay_saved_out = out;
+                choose_common_prefix();
                 if (!run_phase(CMD_RECOVER_PREFILL)) break;
                 check_errs("recover-prefill");
                 if (ctl->seq_after[0] != ctl->seq_after[1]) {
@@ -9135,6 +9212,10 @@ struct TP2Runner {
     void run_prompt(const std::vector<int64_t>& prompt, int max_new,
                     const std::vector<int64_t>& stop_ids, double& pf_sec, double& dec_sec,
                     std::vector<int64_t>& out) {
+        const int common_pos = ranks[0]->prefix_cache.common_prefix_pos(ranks[1]->prefix_cache, prompt,
+            ranks[0]->prefix_cache_resident_ids, ranks[1]->prefix_cache_resident_ids);
+        ranks[0]->forced_prefix_pos = common_pos;
+        ranks[1]->forced_prefix_pos = common_pos;
         PromptRes res[2];
         std::thread thr[2];
         for (int r = 0; r < 2; ++r) {
@@ -9203,6 +9284,7 @@ int main(int argc, char** argv) {
     bool embed_uva = false;
     bool serve_stdin = false;
     bool allow_sampling = false;
+    int prefix_cache_slots = 0;
     bool pp2 = false;
     bool tp2 = false;
     bool pp2_overlap = false;
@@ -9243,6 +9325,7 @@ int main(int argc, char** argv) {
         else if (a == "--embed-uva")       embed_uva    = true;
         else if (a == "--serve-stdin")     serve_stdin  = true;
         else if (a == "--allow-sampling")  allow_sampling = true;
+        else if (a == "--prefix-cache-slots") prefix_cache_slots = cli_int("--prefix-cache-slots");
         else if (a == "--pp2")             pp2          = true;
         else if (a == "--tp2")             tp2          = true;
         else if (a == "--pp2-overlap")     pp2_overlap  = true;
@@ -9269,6 +9352,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (prefix_cache_slots < 0 || prefix_cache_slots > 32) {
+        std::fprintf(stderr, "ERROR: --prefix-cache-slots must be between 0 and 32\n");
+        return 1;
+    }
     if (pp2_overlap && !pp2) {
         std::fprintf(stderr, "ERROR: --pp2-overlap requires --pp2\n");
         return 1;
@@ -9514,8 +9601,6 @@ int main(int argc, char** argv) {
         }
         if (!cvec_path.empty())
             return tp2_fail("--tp2 does not support --cvec");
-        if (serve_stdin)
-            return tp2_fail("--tp2 does not support --serve-stdin (use --ids-file)");
         if (profile_step || !dump_prof.empty() || !dump_logits.empty())
             return tp2_fail("--tp2 does not support profiling/logits dumps");
         if (allow_sampling || sample_cfg.temp != 0.0f)
@@ -9536,7 +9621,7 @@ int main(int argc, char** argv) {
         auto s0 = std::make_unique<Qwen4IQEngine>();
         auto s1 = std::make_unique<Qwen4IQEngine>();
         auto tp2_configure = [&](Qwen4IQEngine* e, int rank) {
-            e->serve_stdin_mode = false;
+            e->serve_stdin_mode = serve_stdin;
             e->df_vocab_limit = df_vocab;
             e->use_tree = false;
             e->df_conf_thresh = 0.0f;
@@ -9547,6 +9632,7 @@ int main(int argc, char** argv) {
             e->tp2_mode = true;
             e->tp2_rank = rank;
             e->tp2_verify_only = (rank == 0 && tp2_dflash);
+            e->prefix_cache_slots = prefix_cache_slots;
         };
         std::thread init_r0([&]() {
             if (pp2_bind_thread_to_numa_node(node0, "tp2 rank0 init") < 0) std::exit(1);
@@ -9577,6 +9663,100 @@ int main(int argc, char** argv) {
         std::printf("TP2_ACTIVE ranks=2 %s p2p=%d kv=int8 max_seq=65536\n",
                     tp2_dflash ? "dflash2" : "nospec", (int)runner.p2p_enabled);
         std::fflush(stdout);
+        std::vector<int64_t> tp2_stop_ids = parse_i64_csv(stop_str);
+
+        if (serve_stdin) {
+            // TP2's paired controller is the single persistent-worker endpoint:
+            // prompt reconstruction happens once here, then both ranks receive
+            // the same complete token vector and choose one common cache depth.
+            std::printf("CAPS delta_prompt\nREADY\n");
+            std::fflush(stdout);
+            std::vector<int64_t> last_prompt_ids;
+            std::string request_line;
+            while (std::getline(std::cin, request_line)) {
+                if (!request_line.empty() && request_line.back() == '\r') request_line.pop_back();
+                if (request_line.empty()) continue;
+                if (request_line == "QUIT") break;
+                std::istringstream iss(request_line);
+                std::string cmd, req_mode, stops_text, ids_text, crc_text;
+                int req_max_new = 0;
+                size_t delta_len = 0;
+                uint32_t delta_crc = 0;
+                if (!(iss >> cmd >> req_mode >> req_max_new >> stops_text)) {
+                    std::printf("ERR bad_request\n"); std::fflush(stdout); continue;
+                }
+                const bool is_delta = cmd == "GEN_D";
+                if (cmd != "GEN" && !is_delta) {
+                    std::printf("ERR sampling_unsupported_tp2\n"); std::fflush(stdout); continue;
+                }
+                if (is_delta) {
+                    unsigned long long plen = 0;
+                    try {
+                        if (!(iss >> plen >> crc_text >> ids_text)) throw std::runtime_error("bad delta request");
+                        delta_len = (size_t)plen;
+                        delta_crc = (uint32_t)std::stoul(crc_text, nullptr, 16);
+                    } catch (...) {
+                        std::printf("ERR bad_request\n"); std::fflush(stdout); continue;
+                    }
+                } else if (!(iss >> ids_text)) {
+                    std::printf("ERR bad_request\n"); std::fflush(stdout); continue;
+                }
+                const bool req_df = req_mode == "dflash2" || req_mode == "hybrid";
+                if ((req_mode != "nospec" && !req_df) || (req_df && !tp2_dflash)) {
+                    std::printf("ERR unsupported_mode_tp2\n"); std::fflush(stdout); continue;
+                }
+                std::vector<int64_t> req_prompt;
+                std::string perr;
+                bool valid = true;
+                if (is_delta) {
+                    std::vector<int64_t> suffix;
+                    if (ids_text != "-" && !parse_i64_csv_strict(ids_text, suffix, perr)) valid = false;
+                    if (valid && !reconstruct_delta_prompt(last_prompt_ids, delta_len, delta_crc, suffix, req_prompt)) {
+                        std::printf("ERR prefix_mismatch\n"); std::fflush(stdout); continue;
+                    }
+                } else {
+                    valid = parse_i64_csv_strict(ids_text, req_prompt, perr);
+                }
+                if (!valid || !validate_prompt_ids(req_prompt, max_seq, VOCAB_SIZE, perr)) {
+                    std::printf("ERR bad_prompt %s\n", perr.c_str()); std::fflush(stdout); continue;
+                }
+                if (req_max_new < 1) {
+                    std::printf("ERR bad_max_new\n"); std::fflush(stdout); continue;
+                }
+                const int avail = max_seq - (int)req_prompt.size() - 16;
+                if (avail < 1) {
+                    std::printf("ERR prompt_too_long %zu %d\n", req_prompt.size(), max_seq);
+                    std::fflush(stdout); continue;
+                }
+                if (req_max_new > avail) req_max_new = avail;
+                std::vector<int64_t> req_stops = tp2_stop_ids;
+                if (stops_text != "-") {
+                    if (!parse_i64_csv_strict(stops_text, req_stops, perr)) {
+                        std::printf("ERR bad_stop_ids %s\n", perr.c_str()); std::fflush(stdout); continue;
+                    }
+                }
+                last_prompt_ids = req_prompt;
+                double pf_s = 1e-9, dec_s = 1e-9, avg_acc = 1.0;
+                std::vector<int64_t> out;
+                if (req_df) {
+                    out = runner.generate_spec(req_prompt, req_max_new, req_stops,
+                                               pf_s, dec_s, avg_acc, true);
+                } else {
+                    runner.run_prompt(req_prompt, req_max_new, req_stops, pf_s, dec_s, out);
+                }
+                if (!req_df && !out.empty()) {
+                    std::printf("T ");
+                    for (size_t i = 0; i < out.size(); ++i)
+                        std::printf("%s%lld", i ? "," : "", (long long)out[i]);
+                    std::printf("\n");
+                }
+                const double pf_tps = pf_s > 0.0 ? (double)req_prompt.size() / pf_s : 0.0;
+                const double dec_tps = out.size() > 1 && dec_s > 0.0 ? (double)(out.size() - 1) / dec_s : 0.0;
+                std::printf("DONE %zu %.1f %.1f %.3f\n", out.size(), pf_tps, dec_tps, avg_acc);
+                std::fflush(stdout);
+            }
+            return 0;
+        }
 
         std::vector<std::vector<int64_t>> tp2_prompts;
         if (!ids_file.empty()) {
@@ -9605,7 +9785,6 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        std::vector<int64_t> tp2_stop_ids = parse_i64_csv(stop_str);
         for (size_t pi = 0; pi < tp2_prompts.size(); ++pi) {
             const auto& pr = tp2_prompts[pi];
             std::printf("=== PROMPT_IDX %zu (%zu tokens) ===\n", pi, pr.size());
@@ -9687,6 +9866,7 @@ int main(int argc, char** argv) {
     }
 
     Qwen4IQEngine eng;
+    eng.prefix_cache_slots = prefix_cache_slots;
     eng.serve_stdin_mode = serve_stdin;
     eng.df_vocab_limit = df_vocab;
     eng.use_tree = use_tree && (tree_temp > 0.0f);
@@ -9751,32 +9931,55 @@ int main(int argc, char** argv) {
         eng.sm75_leaf_side_accepted_nodes = 0;
         if (eng.router_hist_enabled) eng.router_hist_reset();
 #if defined(SIGUSR1)
-        // Advertise cancellation so tools/serve.py knows SIGUSR1 is safe to send.
+        // Capability handshake gates SIGUSR1 and delta-prompt IPC in serve.py.
         std::signal(SIGUSR1, q4_on_cancel_signal);
-        printf("CAPS cancel_sigusr1\n");
-        fflush(stdout);
+        printf("CAPS cancel_sigusr1 delta_prompt\n");
+#else
+        printf("CAPS delta_prompt\n");
 #endif
+        fflush(stdout);
         printf("READY\n");
         fflush(stdout);
+        std::vector<int64_t> last_prompt_ids;
         std::string line;
         while (std::getline(std::cin, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty()) continue;
             if (line == "QUIT") break;
             std::istringstream iss(line);
-            std::string cmd, req_mode, req_stops_str, req_ids_str;
+            std::string cmd, req_mode, req_stops_str, req_ids_str, crc_text;
             int req_max_new = 512;
+            size_t delta_prefix_len = 0;
+            uint32_t delta_prefix_crc = 0;
+            bool is_delta_prompt = false;
             eng.sample_cfg = default_sample;
             if (!(iss >> cmd)) {
                 printf("ERR bad_request\n");
                 fflush(stdout);
                 continue;
             }
-            if (cmd == "GEN_S") {
+            if (cmd == "GEN_S" || cmd == "GEN_DS") {
+                is_delta_prompt = cmd == "GEN_DS";
                 float r_temp = 0.0f, r_top_p = 1.0f;
                 int r_top_k = 0;
                 uint64_t r_seed = 42ULL;
-                if (!(iss >> req_mode >> req_max_new >> r_temp >> r_top_p >> r_top_k >> r_seed >> req_stops_str >> req_ids_str)) {
+                if (!(iss >> req_mode >> req_max_new >> r_temp >> r_top_p >> r_top_k >> r_seed >> req_stops_str)) {
+                    printf("ERR bad_request\n");
+                    fflush(stdout);
+                    continue;
+                }
+                if (is_delta_prompt) {
+                    unsigned long long plen = 0;
+                    try {
+                        if (!(iss >> plen >> crc_text >> req_ids_str)) throw std::runtime_error("bad delta header");
+                        delta_prefix_len = (size_t)plen;
+                        delta_prefix_crc = (uint32_t)std::stoul(crc_text, nullptr, 16);
+                    } catch (...) {
+                        printf("ERR bad_request\n");
+                        fflush(stdout);
+                        continue;
+                    }
+                } else if (!(iss >> req_ids_str)) {
                     printf("ERR bad_request\n");
                     fflush(stdout);
                     continue;
@@ -9790,8 +9993,25 @@ int main(int argc, char** argv) {
                 eng.sample_cfg.top_p = r_top_p;
                 eng.sample_cfg.top_k = r_top_k;
                 eng.sample_cfg.seed  = r_seed;
-            } else if (cmd == "GEN") {
-                if (!(iss >> req_mode >> req_max_new >> req_stops_str >> req_ids_str)) {
+            } else if (cmd == "GEN" || cmd == "GEN_D") {
+                is_delta_prompt = cmd == "GEN_D";
+                if (!(iss >> req_mode >> req_max_new >> req_stops_str)) {
+                    printf("ERR bad_request\n");
+                    fflush(stdout);
+                    continue;
+                }
+                if (is_delta_prompt) {
+                    unsigned long long plen = 0;
+                    try {
+                        if (!(iss >> plen >> crc_text >> req_ids_str)) throw std::runtime_error("bad delta header");
+                        delta_prefix_len = (size_t)plen;
+                        delta_prefix_crc = (uint32_t)std::stoul(crc_text, nullptr, 16);
+                    } catch (...) {
+                        printf("ERR bad_request\n");
+                        fflush(stdout);
+                        continue;
+                    }
+                } else if (!(iss >> req_ids_str)) {
                     printf("ERR bad_request\n");
                     fflush(stdout);
                     continue;
@@ -9810,13 +10030,26 @@ int main(int argc, char** argv) {
             std::vector<int64_t> req_prompt;
             {
                 std::string perr;
-                if (!parse_i64_csv_strict(req_ids_str, req_prompt, perr) ||
-                    !validate_prompt_ids(req_prompt, eng.max_seq, VOCAB_SIZE, perr)) {
+                bool valid = true;
+                if (is_delta_prompt) {
+                    std::vector<int64_t> suffix;
+                    if (req_ids_str != "-" && !parse_i64_csv_strict(req_ids_str, suffix, perr)) valid = false;
+                    if (valid && !reconstruct_delta_prompt(last_prompt_ids, delta_prefix_len,
+                                                           delta_prefix_crc, suffix, req_prompt)) {
+                        printf("ERR prefix_mismatch\n");
+                        fflush(stdout);
+                        continue;
+                    }
+                } else {
+                    valid = parse_i64_csv_strict(req_ids_str, req_prompt, perr);
+                }
+                if (!valid || !validate_prompt_ids(req_prompt, eng.max_seq, VOCAB_SIZE, perr)) {
                     printf("ERR bad_prompt %s\n", perr.c_str());
                     fflush(stdout);
                     continue;
                 }
             }
+            last_prompt_ids = req_prompt;
             int avail = eng.max_seq - (int)req_prompt.size() - 16;
             if (avail < 1) {
                 printf("ERR prompt_too_long %zu %d\n", req_prompt.size(), eng.max_seq);
