@@ -62,6 +62,8 @@ Use the same model, PLE, DFlash2 weights, CUDA 13.5.1 binary, prompt IDs, stop I
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0,1
+set -euo pipefail
+expected_prompts=$(grep -cve '^[[:space:]]*$' ./multi_turn_ids.txt)
 # Baseline: no snapshots
 ./qwen4_fast_iq --tp2 --mode nospec --kv int8 --max-seq 65536 \
   --prefix-cache-slots 0 --ids-file ./multi_turn_ids.txt --max-new 128 \
@@ -72,10 +74,26 @@ export CUDA_VISIBLE_DEVICES=0,1
   2>cached.log >cached.out
 grep '^ALL_NOSPEC_IDS:' baseline.out >baseline.tokens
 grep '^ALL_NOSPEC_IDS:' cached.out >cached.tokens
+test -s baseline.tokens && test -s cached.tokens
+test "$(wc -l <baseline.tokens)" -eq "$expected_prompts"
+test "$(wc -l <cached.tokens)" -eq "$expected_prompts"
 cmp baseline.tokens cached.tokens
 grep PFCACHE cached.log
 ```
 
-For DFlash2, run the same A/B pair with `--mode dflash2 --dflash <drafter.gguf>`. Check both `rank=0` and `rank=1` `PFCACHE` lines and compare emitted tokens, not only aggregate accept rates. Expected cache records show the same `reused` token count on both ranks; after an ineligible/missing checkpoint both should show `reused=0`. Also run a branch-divergence case, an identical prompt, a prefix shorter than 64 tokens, and a prompt whose shared prefix is not on a cached 64-token boundary. For strict parity, compare the full output token sequences against a `--prefix-cache-slots 0` run for nospec and DFlash2. Measure warm and repeated-turn prefill wall time separately from decode time; do not infer a speedup from cache-hit counts alone.
+For DFlash2, run the same A/B pair with `--mode dflash2 --dflash <drafter.gguf>` and extract `ALL_DFLASH2_IDS:` records instead:
+
+```bash
+set -euo pipefail
+expected_prompts=$(grep -cve '^[[:space:]]*$' ./multi_turn_ids.txt)
+grep '^ALL_DFLASH2_IDS:' baseline.out >baseline_df.tokens
+grep '^ALL_DFLASH2_IDS:' cached.out >cached_df.tokens
+test -s baseline_df.tokens && test -s cached_df.tokens
+test "$(wc -l <baseline_df.tokens)" -eq "$expected_prompts"
+test "$(wc -l <cached_df.tokens)" -eq "$expected_prompts"
+cmp baseline_df.tokens cached_df.tokens
+```
+
+Check both `rank=0` and `rank=1` `PFCACHE` lines and compare emitted tokens, not only aggregate accept rates. Expected cache records show the same `reused` token count on both ranks; after an ineligible/missing checkpoint both should show `reused=0`. Also run a branch-divergence case, an identical prompt, a prefix shorter than 64 tokens, and a prompt whose shared prefix is not on a cached 64-token boundary. For strict parity, compare the full output token sequences against a `--prefix-cache-slots 0` run for nospec and DFlash2. Measure warm and repeated-turn prefill wall time separately from decode time; do not infer a speedup from cache-hit counts alone.
 
 The current development sandbox has no CUDA compiler/GPU attached, so GPU parity, TP2 transport, memory pressure and latency remain hardware verification gates rather than claimed results.
