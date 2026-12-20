@@ -80,10 +80,45 @@ template<int T> __global__ void kernel(const Byte *w,const Byte *x,float *y,int 
     }
     if (row<rows && lane==0) y[t*rows+row]=finish<T>(a,b);
 }
+namespace {
 struct Buffer {
-    void *p=nullptr;
-    ~Buffer() { if (p) cudaFree(p); }
+    void *p = nullptr;
+    size_t capacity = 0;
+
+    cudaError_t reserve(size_t bytes) {
+        if (bytes <= capacity) return cudaSuccess;
+        void *next = nullptr;
+        cudaError_t rc = cudaMalloc(&next, bytes);
+        if (rc != cudaSuccess) return rc;
+        if (p) rc = cudaFree(p);
+        p = next;
+        capacity = bytes;
+        return rc;
+    }
 };
+
+// D2H completes the launch before this thread can reuse the buffers.
+// Keep the two ranks separate, but share scratch across quant types.
+struct Scratch {
+    int device;
+    Buffer W, X, Y;
+
+    ~Scratch() {
+        if (!W.p && !X.p && !Y.p) return;
+        int previous;
+        if (cudaGetDevice(&previous) != cudaSuccess || cudaSetDevice(device) != cudaSuccess) return;
+        if (W.p) cudaFree(W.p);
+        if (X.p) cudaFree(X.p);
+        if (Y.p) cudaFree(Y.p);
+        if (previous != device) cudaSetDevice(previous);
+    }
+};
+
+Scratch& scratch(int dev) {
+    thread_local Scratch ranks[2] = {{0}, {1}};
+    return ranks[dev];
+}
+}
 template<int T> int run(int dev,int n,int rows,int tokens,int pitch,const Byte *w,const Byte *x,float *y) {
     int blocks=n/(T==8 ? 32 : 256), stride=blocks*(T==8 ? 34 : 292);
     if (dev==-1) {
@@ -98,17 +133,18 @@ template<int T> int run(int dev,int n,int rows,int tokens,int pitch,const Byte *
         }
         return 0;
     }
+    if (dev < 0 || dev >= 2) return -1;
     TRY(cudaSetDevice(dev));
-    Buffer W,X,Y;
+    Scratch& s = scratch(dev);
     size_t wb=size_t(rows)*pitch,xb=size_t(tokens)*stride,yb=size_t(tokens)*rows*sizeof(float);
-    TRY(cudaMalloc(&W.p,wb));
-    TRY(cudaMalloc(&X.p,xb));
-    TRY(cudaMalloc(&Y.p,yb));
-    TRY(cudaMemcpy(W.p,w,wb,cudaMemcpyHostToDevice));
-    TRY(cudaMemcpy(X.p,x,xb,cudaMemcpyHostToDevice));
-    kernel<T><<<dim3((rows+3)/4,tokens),32>>>((Byte*)W.p,(Byte*)X.p,(float*)Y.p,rows,pitch,blocks,stride);
+    TRY(s.W.reserve(wb));
+    TRY(s.X.reserve(xb));
+    TRY(s.Y.reserve(yb));
+    TRY(cudaMemcpy(s.W.p,w,wb,cudaMemcpyHostToDevice));
+    TRY(cudaMemcpy(s.X.p,x,xb,cudaMemcpyHostToDevice));
+    kernel<T><<<dim3((rows+3)/4,tokens),32>>>((Byte*)s.W.p,(Byte*)s.X.p,(float*)s.Y.p,rows,pitch,blocks,stride);
     TRY(cudaGetLastError());
-    TRY(cudaMemcpy(y,Y.p,yb,cudaMemcpyDeviceToHost));
+    TRY(cudaMemcpy(y,s.Y.p,yb,cudaMemcpyDeviceToHost));
     return 0;
 }
 extern "C" int q8dot(int dev,int type,int n,int rows,int tokens,int pitch,const Byte *w,const Byte *x,float *y) {
