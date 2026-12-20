@@ -5958,9 +5958,14 @@ struct Qwen4IQEngine {
         prefix_cache_reused = 0;
         prefix_cache_prefilled = 0;
         const int N = (int)ids.size();
+        // Logits dumps declare one row per input token; a prefix restore would
+        // skip emitting rows for the restored prefix. Always cold-prefill dumps.
+        const bool prefix_cache_allowed = (dump_fout == nullptr);
         const size_t resident_prefix_limit = q4iq::exact_prefix_length(ids, prefix_cache_resident_ids);
         int reuse_slot = -1;
-        if (forced_prefix_pos >= 0) {
+        if (!prefix_cache_allowed) {
+            reuse_slot = -1;
+        } else if (forced_prefix_pos >= 0) {
             if (forced_prefix_pos > 0 && (size_t)forced_prefix_pos <= resident_prefix_limit)
                 reuse_slot = prefix_cache.find_slot_at_pos(ids, forced_prefix_pos, N, has_dflash);
         } else {
@@ -6025,7 +6030,7 @@ struct Qwen4IQEngine {
         // Replay the chunk scheduler without touching GPU state so we only
         // snapshot boundaries that will still fit at the end of this prefill.
         std::vector<int> planned_checkpoints;
-        if (prefix_cache.enabled) {
+        if (prefix_cache.enabled && prefix_cache_allowed) {
             auto note_boundary = [&](int pos) {
                 if (pos > start_pos && pos < N && (pos & 63) == 0)
                     planned_checkpoints.push_back(pos);
