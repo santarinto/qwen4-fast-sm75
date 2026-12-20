@@ -100,6 +100,15 @@ int main() {
     assert(q4iq::find_common_prefix_checkpoint({cov_low, cov_complete}, {cov_low, cov_incomplete},
                                                cov_prompt, SIZE_MAX, 300, 200, false, true) == 128);
 
+    // Prefill checkpoint planning retains only snapshots that can survive LRU
+    // replacement by later boundaries of the same prefill.
+    const std::vector<int> prefill_boundaries{64, 128, 192, 256, 320};
+    assert((q4iq::select_tail_prefix_checkpoints(prefill_boundaries, 2) ==
+            std::vector<int>{256, 320}));
+    assert(q4iq::select_tail_prefix_checkpoints(prefill_boundaries, 0).empty());
+    assert(q4iq::select_tail_prefix_checkpoints(prefill_boundaries, 9) == prefill_boundaries);
+    assert(q4iq::select_tail_prefix_checkpoints({}, 4).empty());
+
     assert(q4iq::choose_prefix_victim(slots, 64) == 0); // replace same depth
     assert(q4iq::choose_prefix_victim(slots, 96) == 2); // oldest stamp
     q4iq::invalidate_prefix_checkpoints_after(slots, 64);

@@ -150,6 +150,17 @@ inline int find_common_prefix_checkpoint(const std::vector<PrefixCheckpointMeta>
     return best_pos;
 }
 
+// During a single prefill, checkpoints are saved in increasing position order
+// with strictly increasing LRU stamps. Only the last `capacity` candidates can
+// still be resident when prefill finishes; earlier snapshots would be evicted
+// by later ones before the prompt returns.
+inline std::vector<int> select_tail_prefix_checkpoints(const std::vector<int>& positions,
+                                                       size_t capacity) {
+    if (capacity == 0 || positions.empty()) return {};
+    if (positions.size() <= capacity) return positions;
+    return std::vector<int>(positions.end() - static_cast<std::ptrdiff_t>(capacity), positions.end());
+}
+
 inline int choose_prefix_victim(const std::vector<PrefixCheckpointMeta>& slots, int pos) {
     if (slots.empty()) return -1;
     for (int i = 0; i < static_cast<int>(slots.size()); ++i)

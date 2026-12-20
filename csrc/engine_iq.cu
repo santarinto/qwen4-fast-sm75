@@ -6019,8 +6019,42 @@ struct Qwen4IQEngine {
             memset(h_pf_prompt_hits, 0, sizeof(h_pf_prompt_hits));
         }
         int df_win_start = std::max(0, N - DF_SLIDING_WIN);
+        // Replay the chunk scheduler without touching GPU state so we only
+        // snapshot boundaries that will still fit at the end of this prefill.
+        std::vector<int> planned_checkpoints;
+        if (prefix_cache.enabled) {
+            auto note_boundary = [&](int pos) {
+                if (pos > start_pos && pos < N && (pos & 63) == 0)
+                    planned_checkpoints.push_back(pos);
+            };
+            for (int p = start_pos, B; p < N; p += B) {
+                B = prefill_rows(p, N, pf_chunk);
+                if (B <= 0) break;
+                if (is_sm75 && merge_slices >= 2 && merged_stile_ok && !hybrid_offload && d_mg_tok_ids != nullptr) {
+                    int ns = 0, tmp = p;
+                    while (ns < merge_slices && tmp < N) {
+                        int r = prefill_rows(tmp, N, pf_chunk);
+                        if (r <= 0) break;
+                        ++ns;
+                        tmp += r;
+                        if (r < pf_chunk || tmp == 2051) break;
+                    }
+                    if (ns >= 2) {
+                        note_boundary(tmp);
+                        B = tmp - p;
+                        continue;
+                    }
+                }
+                note_boundary(p + B);
+            }
+            planned_checkpoints = q4iq::select_tail_prefix_checkpoints(
+                planned_checkpoints, (size_t)prefix_cache.allocated_slots);
+        }
+        size_t planned_checkpoint_idx = 0;
         auto save_prefix_checkpoint = [&](int pos) {
-            if (!prefix_cache.enabled || pos <= start_pos || pos >= N || (pos & 63) != 0) return;
+            if (planned_checkpoint_idx >= planned_checkpoints.size() ||
+                planned_checkpoints[planned_checkpoint_idx] != pos) return;
+            ++planned_checkpoint_idx;
             prefix_cache.save_checkpoint(pos, ids.data(), d_gdn_state, d_gdn_conv_state,
                 d_ple_conv_state, d_ple_prev, d_idx_tail,
                 has_dflash ? d_df_k_cache : nullptr, has_dflash ? d_df_v_cache : nullptr,
