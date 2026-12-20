@@ -11,17 +11,27 @@
 #include <cuda_bf16.h>
 #include <cstdint>
 #include <cuda/atomic>
+#include "sampling.cuh"
 
 namespace q4iq {
 
 static constexpr int TP2_INBOX_SLOTS = 4;
 static constexpr size_t TP2_INBOX_SLOT_BYTES = 524288; // ring-slot capacity (GU/LM merges)
 static constexpr uint64_t TP2_WAIT_TIMEOUT_CYCLES = 2000000000ULL; // ~1s at sm75 clock
+static constexpr int TP2_LM_ROWS = q4_sample::SAMPLE_VOCAB_SIZE / 2; // 124160 exact
+static constexpr int TP2_SAMPLE_TOPK_PARTS = 32; // 32 * 3880 = 124160 exact
+static_assert(TP2_LM_ROWS == TP2_SAMPLE_TOPK_PARTS * q4_sample::SAMPLE_PART_LEN,
+              "TP2 half-vocab must split evenly into SAMPLE_PART_LEN partitions");
+static_assert(q4_sample::SAMPLE_TOPK == 64, "TP2 topk64 kernels assume SAMPLE_TOPK == 64");
 
 struct alignas(8) Tp2LmPair {
     float v;
     int id;
 };
+
+__host__ __device__ __forceinline__ bool tp2_lm_better(float va, int ia, float vb, int ib) {
+    return (va > vb) || (va == vb && ia < ib);
+}
 
 __device__ __forceinline__ void tp2_sys_release_u64(uint64_t* ptr, uint64_t v) {
     cuda::atomic_ref<uint64_t, cuda::thread_scope_system> r(*ptr);
@@ -1477,6 +1487,276 @@ __global__ void __launch_bounds__(32) k_tp2_lm_merge(
     float bv = a.v; int bi = a.id;
     if (p.v > bv || (p.v == bv && p.id < bi)) { bv = p.v; bi = p.id; }
     out_ids[b] = (int64_t)bi;
+}
+
+// ---------------- TP2 exact global Top-64 sampling helpers ----------------
+// Each rank owns half the vocabulary ([0, 124160) on rank0, [124160, 248320)
+// on rank1). Stage 1 and Stage 2 match q4_sample::k_logits_topk64_stage{1,2}
+// with exact 32x3880 half-vocab partitioning and normalized +0.0f so the
+// radix-order key and IEEE tie-break agree everywhere.
+// Grid: dim3(TP2_SAMPLE_TOPK_PARTS, B), Block: 256, Shared: ~16.6 KB
+__global__ void __launch_bounds__(256) k_tp2_logits_topk64_stage1(
+    const float* __restrict__ logits, // [B, TP2_LM_ROWS]
+    float* __restrict__ part_v,       // [B, TP2_SAMPLE_TOPK_PARTS, 64]
+    int* __restrict__ part_i,         // [B, TP2_SAMPLE_TOPK_PARTS, 64]
+    int base_id
+) {
+    using namespace q4_sample;
+    const int p    = blockIdx.x;
+    const int b    = blockIdx.y;
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+    const int base = p * SAMPLE_PART_LEN;
+
+    __shared__ uint32_t sk[SAMPLE_PART_LEN];
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_wtot[8];
+    __shared__ uint32_t s_prefix;
+    __shared__ int      s_rem;
+    __shared__ int      s_cnt;
+
+    const float* row = logits + (size_t)b * TP2_LM_ROWS + base;
+    for (int i = tid; i < SAMPLE_PART_LEN; i += 256) {
+        float v = row[i];
+        if (!(v > -1e37f)) v = -1e37f;
+        if (v == 0.0f) v = 0.0f;
+        sk[i] = f32_to_sortable_u32(v);
+    }
+    if (tid == 0) { s_prefix = 0u; s_rem = SAMPLE_TOPK; s_cnt = 0; }
+    __syncthreads();
+
+    const uint32_t T64 = block_radix_select_kth_desc(sk, SAMPLE_PART_LEN, SAMPLE_TOPK, s_hist, s_wtot, s_prefix, s_rem);
+
+    float* out_v = part_v + ((size_t)b * TP2_SAMPLE_TOPK_PARTS + p) * SAMPLE_TOPK;
+    int*   out_i = part_i + ((size_t)b * TP2_SAMPLE_TOPK_PARTS + p) * SAMPLE_TOPK;
+
+    for (int i = tid; i < SAMPLE_PART_LEN; i += 256) {
+        if (sk[i] > T64) {
+            int pos = atomicAdd(&s_cnt, 1);
+            if (pos < SAMPLE_TOPK) {
+                float v = row[i];
+                if (!(v > -1e37f)) v = -1e37f;
+                if (v == 0.0f) v = 0.0f;
+                out_v[pos] = v;
+                out_i[pos] = base_id + base + i;
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int base_i = 0; base_i < SAMPLE_PART_LEN && s_cnt < SAMPLE_TOPK; base_i += 256) {
+        int i = base_i + tid;
+        bool eq = (i < SAMPLE_PART_LEN) && (sk[i] == T64);
+        uint32_t m = __ballot_sync(0xFFFFFFFFu, eq);
+        int wcnt = __popc(m);
+        if (lane == 0) s_wtot[wid] = (uint32_t)wcnt;
+        __syncthreads();
+        int cur_base = s_cnt;
+        int woff = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < wid) woff += (int)s_wtot[w];
+        }
+        int tot_add = woff + wcnt;
+        __syncthreads();
+        if (wid == 7 && lane == 0) s_cnt = min(SAMPLE_TOPK, cur_base + tot_add);
+        if (eq) {
+            int rank_in_warp = __popc(m & ((1u << lane) - 1u));
+            int dst = cur_base + woff + rank_in_warp;
+            if (dst < SAMPLE_TOPK) {
+                float v = row[i];
+                if (!(v > -1e37f)) v = -1e37f;
+                if (v == 0.0f) v = 0.0f;
+                out_v[dst] = v;
+                out_i[dst] = base_id + base + i;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Stage 2: Exact rank-local sorted top-64 across 32 * 64 = 2048 winners.
+// Grid: dim3(B), Block: 256, Shared: ~18 KB
+__global__ void __launch_bounds__(256) k_tp2_logits_topk64_stage2(
+    const float* __restrict__ part_v, // [B, 2048]
+    const int* __restrict__ part_i,   // [B, 2048]
+    Tp2LmPair* __restrict__ out       // [B, 64]
+) {
+    using namespace q4_sample;
+    constexpr int M = TP2_SAMPLE_TOPK_PARTS * SAMPLE_TOPK; // 2048
+    const int b    = blockIdx.x;
+    const int tid  = threadIdx.x;
+
+    __shared__ uint32_t sk[M];
+    __shared__ int      si[M];
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_wtot[8];
+    __shared__ uint32_t s_prefix;
+    __shared__ int      s_rem;
+    __shared__ int      s_cnt;
+    __shared__ int      s_eq_cnt;
+    __shared__ float    s_wv[SAMPLE_TOPK];
+    __shared__ int      s_wi[SAMPLE_TOPK];
+
+    const float* pv = part_v + (size_t)b * M;
+    const int*   pi = part_i + (size_t)b * M;
+    for (int i = tid; i < M; i += 256) {
+        float v = pv[i];
+        if (!(v > -1e37f)) v = -1e37f;
+        if (v == 0.0f) v = 0.0f;
+        sk[i] = f32_to_sortable_u32(v);
+        si[i] = pi[i];
+    }
+    if (tid == 0) { s_prefix = 0u; s_rem = SAMPLE_TOPK; s_cnt = 0; s_eq_cnt = 0; }
+    __syncthreads();
+
+    const uint32_t T64 = block_radix_select_kth_desc(sk, M, SAMPLE_TOPK, s_hist, s_wtot, s_prefix, s_rem);
+
+    for (int i = tid; i < M; i += 256) {
+        uint32_t k = sk[i];
+        if (k > T64) {
+            int pos = atomicAdd(&s_cnt, 1);
+            if (pos < SAMPLE_TOPK) {
+                float v = pv[i];
+                if (!(v > -1e37f)) v = -1e37f;
+                if (v == 0.0f) v = 0.0f;
+                s_wv[pos] = v;
+                s_wi[pos] = si[i];
+            }
+        } else if (k == T64) {
+            atomicAdd(&s_eq_cnt, 1);
+        }
+    }
+    __syncthreads();
+
+    const int count = s_cnt;
+    __syncthreads();
+    if (count < SAMPLE_TOPK) {
+        if (count + s_eq_cnt <= SAMPLE_TOPK) {
+            for (int i = tid; i < M; i += 256) {
+                if (sk[i] == T64) {
+                    int pos = atomicAdd(&s_cnt, 1);
+                    if (pos < SAMPLE_TOPK) {
+                        float v = pv[i];
+                        if (!(v > -1e37f)) v = -1e37f;
+                        if (v == 0.0f) v = 0.0f;
+                        s_wv[pos] = v;
+                        s_wi[pos] = si[i];
+                    }
+                }
+            }
+            __syncthreads();
+        } else {
+            __shared__ int sw_id[8];
+            __shared__ int sw_pos[8];
+            const int wid = tid >> 5, lane = tid & 31;
+            int need = SAMPLE_TOPK - count;
+            for (int r = 0; r < need; ++r) {
+                int bid = SAMPLE_VOCAB_SIZE + 1, bpos = M;
+                for (int i = tid; i < M; i += 256) {
+                    if (sk[i] == T64 && si[i] < bid) { bid = si[i]; bpos = i; }
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    int oi = __shfl_down_sync(0xFFFFFFFFu, bid, off);
+                    int op = __shfl_down_sync(0xFFFFFFFFu, bpos, off);
+                    if (oi < bid) { bid = oi; bpos = op; }
+                }
+                if (lane == 0) { sw_id[wid] = bid; sw_pos[wid] = bpos; }
+                __syncthreads();
+                if (tid == 0) {
+                    int wid0 = sw_id[0], wpos = sw_pos[0];
+                    for (int w = 1; w < 8; ++w) if (sw_id[w] < wid0) { wid0 = sw_id[w]; wpos = sw_pos[w]; }
+                    int dst = s_cnt++;
+                    float v = (wpos < M) ? pv[wpos] : -1e37f;
+                    if (!(v > -1e37f)) v = -1e37f;
+                    if (v == 0.0f) v = 0.0f;
+                    s_wv[dst] = v;
+                    s_wi[dst] = (wpos < M) ? wid0 : SAMPLE_VOCAB_SIZE;
+                    if (wpos < M) sk[wpos] = T64 ^ 1u;
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    for (int k = 2; k <= SAMPLE_TOPK; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            if (tid < SAMPLE_TOPK) {
+                int ixj = tid ^ j;
+                if (ixj > tid) {
+                    bool asc = ((tid & k) != 0);
+                    float va = s_wv[tid], vb = s_wv[ixj];
+                    int   ia = s_wi[tid], ib = s_wi[ixj];
+                    bool a_better = tp2_lm_better(va, ia, vb, ib);
+                    bool do_swap  = asc ? a_better : (!a_better);
+                    if (do_swap) {
+                        s_wv[tid] = vb; s_wi[tid] = ib;
+                        s_wv[ixj] = va; s_wi[ixj] = ia;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid < SAMPLE_TOPK) {
+        out[(size_t)b * SAMPLE_TOPK + tid].v  = s_wv[tid];
+        out[(size_t)b * SAMPLE_TOPK + tid].id = s_wi[tid];
+    }
+}
+
+// Merge two strictly disjoint, descending-sorted top-64 lists (local rank half
+// and peer rank half from ring inbox) into the exact global sorted top-64.
+// Grid: dim3(B), Block: 128, Shared: ~1 KB
+__global__ void __launch_bounds__(128) k_tp2_lm_topk64_merge(
+    const Tp2LmPair* __restrict__ local,
+    const uint8_t* __restrict__ own_inbox,
+    const uint64_t* __restrict__ d_cur_seq,
+    float* __restrict__ out_v,
+    int* __restrict__ out_i,
+    int64_t* __restrict__ out_argmax,
+    int B
+) {
+    using namespace q4_sample;
+    const int b = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (b >= B) return;
+
+    __shared__ int s_slot;
+    __shared__ Tp2LmPair s_a[SAMPLE_TOPK];
+    __shared__ Tp2LmPair s_b[SAMPLE_TOPK];
+
+    if (tid == 0) s_slot = (int)((*d_cur_seq) & (uint64_t)(TP2_INBOX_SLOTS - 1));
+    __syncthreads();
+
+    const Tp2LmPair* peer = reinterpret_cast<const Tp2LmPair*>(
+        own_inbox + (size_t)s_slot * TP2_INBOX_SLOT_BYTES) + (size_t)b * SAMPLE_TOPK;
+    if (tid < SAMPLE_TOPK) {
+        s_a[tid] = local[(size_t)b * SAMPLE_TOPK + tid];
+    } else {
+        s_b[tid - SAMPLE_TOPK] = peer[tid - SAMPLE_TOPK];
+    }
+    __syncthreads();
+
+    const int is_b = tid >> 6;
+    const int idx  = tid & (SAMPLE_TOPK - 1);
+    const Tp2LmPair me = is_b ? s_b[idx] : s_a[idx];
+    const Tp2LmPair* other = is_b ? s_a : s_b;
+
+    int lo = 0, hi = SAMPLE_TOPK;
+    while (lo < hi) {
+        int mid = (lo + hi) >> 1;
+        if (tp2_lm_better(other[mid].v, other[mid].id, me.v, me.id)) lo = mid + 1;
+        else hi = mid;
+    }
+    const int rank = idx + lo;
+    if (rank < SAMPLE_TOPK) {
+        out_v[(size_t)b * SAMPLE_TOPK + rank] = me.v;
+        out_i[(size_t)b * SAMPLE_TOPK + rank] = me.id;
+        if (rank == 0 && out_argmax != nullptr) out_argmax[b] = (int64_t)me.id;
+    }
 }
 
 // ---------------- MoE canonical half exchange adapters ----------------
