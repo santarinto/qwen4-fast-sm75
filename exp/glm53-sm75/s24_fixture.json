@@ -1,0 +1,47 @@
+{
+  "pp2": [
+    {
+      "layers": [
+        0,
+        23
+      ],
+      "dense_bytes": 3266482368,
+      "routed_bytes": 43014684672,
+      "kda_fp32_bytes": 80805888,
+      "latent_index_int8_bytes": 855638016
+    },
+    {
+      "layers": [
+        24,
+        44
+      ],
+      "dense_bytes": 2647948344,
+      "routed_bytes": 43014684672,
+      "kda_fp32_bytes": 71827456,
+      "latent_index_int8_bytes": 713031680
+    }
+  ],
+  "pp2_1M": [
+    {
+      "layers": [
+        0,
+        23
+      ],
+      "dense_bytes": 3266482368,
+      "routed_bytes": 43014684672,
+      "kda_fp32_bytes": 80805888,
+      "latent_index_int8_bytes": 3422552064
+    },
+    {
+      "layers": [
+        24,
+        44
+      ],
+      "dense_bytes": 2647948344,
+      "routed_bytes": 43014684672,
+      "kda_fp32_bytes": 71827456,
+      "latent_index_int8_bytes": 2852126720
+    }
+  ],
+  "schema_sha256": "68710eb7a961a8def4394553e9a0495685ae9cb2d0ebf7979545bee2782cfbde"
+}

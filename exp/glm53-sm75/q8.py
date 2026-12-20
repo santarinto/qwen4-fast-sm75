@@ -1,0 +1,279 @@
+"""S24 Q8 parity runner. All block inputs originate in the embedding table."""
+import argparse
+import ctypes as ct
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+
+import s24
+from block3 import DSA, IDS, external, read_dump, select, softmax
+from ggml_activations import Rounded
+from parity import check
+from repack import untile
+
+HERE = Path(__file__).resolve().parent
+
+
+class Q8(Rounded):
+    def __init__(self, cuda=False, emulate=False):
+        super().__init__(cuda, HERE if (HERE/"libggml-base.so").exists() else HERE/".ref/bin")
+        self.ops = ct.CDLL(str(HERE/"q8_ops.so"))
+        self.ops.ggml_cpu_init.restype = None
+        self.ops.ggml_cpu_init()
+        f = np.ctypeslib.ndpointer(np.float32, flags="C_CONTIGUOUS")
+        u = np.ctypeslib.ndpointer(np.uint8, flags="C_CONTIGUOUS")
+        for name, ints, arrays in [("mix",1,8), ("merge_hc",1,5), ("recurrence",1,10),
+                                   ("norm",2,3), ("swiglu",2,3)]:
+            getattr(self.ops, name).argtypes = [ct.c_int]*ints + [f]*arrays
+        self.ops.absorb.argtypes = [ct.c_int]+[f]*4
+        i32 = np.ctypeslib.ndpointer(np.int32, flags="C_CONTIGUOUS")
+        self.ops.routing.argtypes = [ct.c_int]+[f]*4+[i32,f]
+        self.ops.dots.argtypes = [ct.c_int]*4 + [u,u,f]
+        self.dot = ct.CDLL(str(HERE/"q8_dot.so")).q8dot
+        self.dot.argtypes = [ct.c_int]*6 + [u,u,f]
+        self.emulate = emulate
+        self.count = [0, 0]
+        self.native_mla = False
+
+    def matmul(self, raw, kind, x, rank):
+        if kind not in (8,12,14,16,18,22) or rank not in (0,1):
+            raise ValueError("unsupported projection")
+        rows, pitch = raw.shape
+        n = x.shape[1]
+        encode, _, group, size = self.codecs["0" if kind == 8 else "K"]
+        if n % group or pitch != n//group*s24.GGML_INFO[kind][2]:
+            raise ValueError("incorrect pitch")
+        buf = np.empty((len(x), n//group*size), np.uint8)
+        encode(np.ascontiguousarray(x), buf, x.size)
+        y = np.empty((len(x), rows), np.float32)
+        self.count[rank] += 1
+        if self.cuda or self.emulate:
+            check(self.dot(rank if self.cuda else -1,kind,n,rows,len(x),pitch,
+                           np.ascontiguousarray(raw),buf,y))
+            return y
+        if kind in (16,18,22):
+            raw = np.frombuffer(untile(raw, kind, rows, n), np.uint8)
+        check(self.ops.dots(kind,n,rows,len(x),np.ascontiguousarray(raw),buf,y))
+        return y
+
+
+class History:
+    """Single sequence, bounded by the short GGML attention probe."""
+    capacity = 256
+
+    def __init__(self, layer):
+        self.length = 0
+        if layer in s24.DSA:
+            self.kv = np.empty((self.capacity,512),np.float32)
+            self.pool = np.empty((self.capacity//4,128),np.float32)
+            self.keys = np.empty((0,128),np.float32)
+            self.gates = np.empty((0,128),np.float32)
+        else:
+            self.tail = np.zeros((3,8192,3),np.float32)
+            self.scan = np.zeros((64,128,128),np.float32)
+
+    def append(self, kv, iq, keys, gates, ape, weights):
+        start, end = self.length, self.length+len(kv)
+        if end > self.capacity:
+            raise ValueError("latent capacity exceeded")
+        self.kv[start:end] = kv
+        combined = np.concatenate((self.keys,keys))
+        logits = np.concatenate((self.gates,gates))
+        n = end//4 - start//4
+        if n:
+            a = softmax(logits[:4*n].reshape(n,4,128) + ape, 1)
+            self.pool[start//4:end//4] = (combined[:4*n].reshape(n,4,128)*a).sum(1)
+        self.keys = combined[4*n:].copy()
+        self.gates = logits[4*n:].copy()
+        self.length = end
+        pool = self.pool[:end//4]
+        scores = np.einsum("thg,th->tg",np.maximum(iq @ pool.T,0),weights/64)
+        selected = [select(scores[t,:pos//4],pos) for t,pos in enumerate(range(start+1,end+1))]
+        return self.kv[:end],pool,scores,selected
+
+
+class Stage(DSA):
+    def __init__(self, model, native, layer=3, history=None):
+        super().__init__(model,native,layer=layer)
+        self.history = history
+
+    def index(self, kv, iq, k, gate, weights):
+        if self.history is None:
+            return super().index(kv,iq,k,gate,weights)
+        return self.history.append(kv,iq,k,gate,self.f32("indexer_compressor_ape.weight"),weights)
+
+
+    # Keep all columns in a dot product on one rank. This preserves the AVX2
+    # accumulation order, even at the down and output projections.
+    reduce = DSA.rows
+
+    def normalize(self, x, name):
+        y = np.empty_like(x)
+        check(self.native.ops.norm(*x.shape, x, self.f32(name+"_norm.weight"), y))
+        return y
+
+    def activate(self, gate, up):
+        y = np.empty_like(gate)
+        check(self.native.ops.swiglu(*gate.shape, gate, up, y))
+        return y
+
+    def prepare(self, s, part):
+        n = len(s)
+        mix = [self.f32(f"hc_{part}_{p}.weight") for p in ("fn","base","scale")]
+        x = np.empty((n,4096), np.float32)
+        post = np.empty((n,4), np.float32)
+        comb = np.empty((n,4,4), np.float32)
+        check(self.native.ops.mix(n,s,*mix,self.f32(part+"_norm.weight"),x,post,comb))
+
+        def merge(v):
+            out = np.empty_like(s)
+            check(self.native.ops.merge_hc(n,v,s,post,comb,out))
+            return out
+        return x, merge
+
+    def recurrent(self, x):
+        qkv = np.stack([self.rows("attn_"+p,x).T for p in "qkv"])
+        h = self.history if self.history is not None else History(self.layer)
+        padded = np.ascontiguousarray(np.concatenate((h.tail,qkv),axis=2))
+        conv = np.stack([self.f32(f"ssm_conv1d_{p}.weight") for p in "qkv"])
+
+        def lowrank(p):
+            return self.rows(f"ssm_{p}_b", self.rows(f"ssm_{p}_a",x))
+
+        out = np.empty((len(x),8192), np.float32)
+        check(self.native.ops.recurrence(len(x),padded,conv,lowrank("f"),self.f32("ssm_dt.bias"),
+                                         self.f32("ssm_a"),self.rows("ssm_beta",x),lowrank("g"),
+                                         self.f32("ssm_norm.weight"),out,h.scan))
+        h.tail[:] = padded[:,:,-3:]
+        h.length += len(x)
+        return self.rows("attn_output",out)
+
+    def router(self, x):
+        logits = np.empty((len(x),288), np.float32)
+        ids = np.empty((len(x),8), np.int32)
+        weights = np.empty(ids.shape, np.float32)
+        check(self.native.ops.routing(len(x),x,self.f32("ffn_gate_inp.weight"),
+                                      self.f32("exp_probs_b.bias"),logits,ids,weights))
+        return logits, ids, weights
+
+    def combine(self, absorbed, kv, selected, rank):
+        if self.native.native_mla:
+            return super().combine(absorbed, kv, selected, rank)
+        q = np.ascontiguousarray(absorbed.transpose(1,0,2))
+        cache = np.pad(kv, ((0,256-len(kv)),(0,0)))
+        mask = np.full((len(absorbed),256), -np.inf, np.float32)
+        for t, indices in enumerate(selected):
+            mask[t,indices] = 0
+        y = np.empty_like(q)
+        check(self.native.ops.absorb(len(absorbed),q,cache,mask,y))
+        return y.transpose(1,0,2)
+
+    def step(self, s):
+        if s.shape != (len(s),4,4096) or not 1 <= len(s) <= 8:
+            raise ValueError("expected 1..8 S24 tokens")
+        if self.history is not None and self.history.length+len(s) > History.capacity:
+            raise ValueError("short probe context exceeded")
+        x, merge = self.prepare(s, "attn")
+        if self.layer in s24.DSA:
+            attn, _ = self.attention(x)
+        else:
+            attn = dict(attn_out=self.recurrent(x))
+        mid = merge(attn["attn_out"])
+        z, merge = self.prepare(mid, "ffn")
+        if self.layer < 3:
+            u = self.activate(self.rows("ffn_gate",z), self.rows("ffn_up",z))
+            return dict(out=merge(self.rows("ffn_down",u))), None
+        moe, ids = self.moe(z)
+        out = merge(moe["routed"] + moe["shared"])
+        return dict(attn_norm=x,**attn,attn_post=mid,ffn_norm=z,**moe,out=out), ids
+
+
+def output_head(model, native, s):
+    x = sum(s[-1:,i] for i in range(4)) * np.float32(.25)
+    normalized = np.empty_like(x)
+    weight = np.frombuffer(model.read("output_norm.weight"),"<f4")
+    check(native.ops.norm(*x.shape,x,weight,normalized))
+    key = "output.weight"
+    t = model.tensors[key]
+    logits = np.empty(t.ne[1],np.float32)
+    for start in range(0,len(logits),8192):
+        part = logits[start:start+8192]
+        raw = model.read(key,start*t.row_bytes,len(part)*t.row_bytes)
+        w = np.frombuffer(raw,np.uint8).reshape(len(part),-1)
+        part[:] = native.matmul(w,t.kind,normalized,(start//8192)%2)[0]
+    return normalized,logits
+
+
+def difference(x, ref):
+    if x.shape != ref.shape or not np.isfinite(x).all() or not np.isfinite(ref).all():
+        raise ValueError("invalid comparison")
+    return dict(l2=float(np.linalg.norm(x-ref)/max(np.linalg.norm(ref),1e-30)),
+                mismatches=int(np.count_nonzero(x != ref)), elements=int(x.size))
+
+
+def compare(model, native, probe, trunk=False):
+    s = Stage(model,native).embedding(IDS)[:,None,:].repeat(4,axis=1)
+    report = dict(backend="cuda" if native.cuda else "ggml-cpu", input_ids=IDS,
+                  blocks={}, same_slots=0, total_slots=0)
+    for i in range(45 if trunk else 4):
+        stage = Stage(model,native,layer=i)
+        got, ids = stage.step(s)
+        before, s = s, got["out"]
+        ref = read_dump(probe, f"l_out-{i}").reshape(s.shape)
+        block = difference(s,ref)
+        report["blocks"][str(i)] = block
+        if ids is not None:
+            target = read_dump(probe,f"ffn_moe_topk-{i}","<i4").reshape(ids.shape)
+            block["same_slots"] = int((ids==target).sum())
+            report["same_slots"] += block["same_slots"]
+            report["total_slots"] += ids.size
+        if i==3:
+            report["external"] = external(probe,stage,got,ids)
+            weights = read_dump(probe,"ffn_moe_weights_scaled-3").reshape(ids.shape)
+            report["max_weight_error"] = float(np.abs(weights-got["weights"]).max())
+            if native.cuda:
+                # Paired A/B from the computed block-2 output. Keep the
+                # unmodified CPU attention branch for the exact trunk test.
+                native.native_mla = True
+                try:
+                    alt, alt_ids = stage.step(before)
+                finally:
+                    native.native_mla = False
+                report["cuda_mla"] = external(probe,stage,alt,alt_ids)
+        if block["mismatches"]:
+            print(f"block {i} {block}",file=sys.stderr)
+    if trunk:
+        x, logits = output_head(model,native,s)
+        ref = read_dump(probe,"result_output")
+        report["head"] = difference(x.ravel(),read_dump(probe,"result_norm"))
+        report["logits"] = difference(logits,ref)
+        report["greedy"] = int(logits.argmax())
+        report["reference"] = int(ref.argmax())
+        report["top5"] = np.argsort(-logits)[:5].tolist()
+        report["scores"] = logits[report["top5"]].tolist()
+    report["calls"] = native.count
+    return report
+
+
+def validate(result):
+    if any(b["mismatches"] for b in result["blocks"].values()):
+        raise ValueError("block output differs from llama.cpp")
+    if result["same_slots"] != result["total_slots"] or result["max_weight_error"] != 0:
+        raise ValueError("router differs from llama.cpp")
+    if "logits" in result and (result["logits"]["mismatches"] or result["head"]["mismatches"]):
+        raise ValueError("output head differs from llama.cpp")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--cuda",action="store_true")
+    parser.add_argument("--trunk",action="store_true")
+    parser.add_argument("--probe",type=Path,default=Path("probe"))
+    parser.add_argument("files",nargs="+")
+    args = parser.parse_args()
+    with s24.Model(args.files) as model:
+        result = compare(model,Q8(args.cuda),args.probe,args.trunk)
+        print(json.dumps(result,indent=2,allow_nan=False),flush=True)
+        validate(result)
