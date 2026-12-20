@@ -230,12 +230,28 @@ void test_single_rng_stream_linear_spec_equivalence() {
     assert(ns_out == df_out);
 }
 
+void test_tiny_positive_temperature_stays_finite() {
+    auto eval_two = [](float v0, float v1, float temp) -> std::pair<float, float> {
+        double inv_t = 1.0 / (double)temp;
+        double p0 = std::exp((double)(v0 - v0) * inv_t);
+        double p1 = std::exp((double)(v1 - v0) * inv_t);
+        double sum = p0 + p1;
+        return {(float)(p0 / sum), (float)(p1 / sum)};
+    };
+    for (float t : {1e-37f, 1e-39f, std::numeric_limits<float>::denorm_min()}) {
+        auto [p0, p1] = eval_two(0.0f, -1.0f, t);
+        assert(std::isfinite(p0) && std::isfinite(p1));
+        assert(p0 == 1.0f && p1 == 0.0f);
+    }
+}
+
 } // namespace
 
 int main() {
     test_neg_zero_sortable_key();
     test_random_and_tie_merges();
     test_single_rng_stream_linear_spec_equivalence();
+    test_tiny_positive_temperature_stays_finite();
     std::printf("sm75_tp2_sampling_test: PASS\n");
     return 0;
 }

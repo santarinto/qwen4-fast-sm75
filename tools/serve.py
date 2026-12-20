@@ -156,6 +156,14 @@ def binary_supports_prefix_cache(bin_path: Any) -> bool:
     return _binary_contains_marker(bin_path, b"--prefix-cache-slots")
 
 
+def binary_supports_tp2_serve(bin_path: Any) -> bool:
+    """Instant (<5 ms), zero-subprocess check for --tp2 --serve-stdin support in native engine binary."""
+    return (
+        _binary_contains_marker(bin_path, b"TP2_ACTIVE")
+        and _binary_contains_marker(bin_path, b"unsupported_mode_tp2")
+    )
+
+
 def _prompt_to_i64_array(ids: List[int]) -> array.array:
     arr = array.array("q", ids)
     if sys.byteorder != "little":
@@ -283,29 +291,36 @@ def detect_nvidia_gpus() -> List[Tuple[str, str, int, int, int]]:
                 all_rows.append(((parts[0], parts[1], int(float(parts[2])), cc_maj, cc_min), uuid_str))
         if not all_rows:
             return []
-        cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
-        if cvd == "-1":
+        cvd_raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+        if cvd_raw is None:
+            return [g for g, _ in all_rows]
+        cvd = cvd_raw.strip()
+        if cvd == "" or cvd == "-1":
             return []
-        if cvd and cvd != "all":
-            by_idx = {g[0]: g for g, _ in all_rows}
-            vis: List[Tuple[str, str, int, int, int]] = []
-            for raw_tok in cvd.split(","):
-                tok = raw_tok.strip()
-                if not tok:
+        if cvd == "all":
+            return [g for g, _ in all_rows]
+        by_idx = {g[0]: g for g, _ in all_rows}
+        vis: List[Tuple[str, str, int, int, int]] = []
+        for raw_tok in cvd.split(","):
+            tok = raw_tok.strip()
+            if not tok or tok == "-1":
+                break
+            if tok in by_idx:
+                vis.append(by_idx[tok])
+                continue
+            if tok.lower().startswith("gpu-"):
+                tok_l = tok.lower()
+                exact = [g for g, u in all_rows if u.lower() == tok_l]
+                if len(exact) == 1:
+                    vis.append(exact[0])
                     continue
-                if tok in by_idx:
-                    vis.append(by_idx[tok])
-                elif tok.lower().startswith("gpu-"):
-                    tok_l = tok.lower()
-                    exact = [g for g, u in all_rows if u.lower() == tok_l]
-                    if len(exact) == 1:
-                        vis.append(exact[0])
-                    else:
-                        pref = [g for g, u in all_rows if u.lower().startswith(tok_l)]
-                        if len(pref) == 1:
-                            vis.append(pref[0])
-            return vis
-        return [g for g, _ in all_rows]
+                pref = [g for g, u in all_rows if u.lower().startswith(tok_l)]
+                if len(pref) == 1:
+                    vis.append(pref[0])
+                    continue
+            # Match CUDA driver behavior: stop at the first invalid/ambiguous selector.
+            break
+        return vis
     except Exception:
         return []
 
@@ -432,6 +447,7 @@ def build_default_engine_cmd(
     expert_profile: Optional[str],
     tp2: bool = False,
     decode_mode: Optional[str] = None,
+    allow_auto_tp2: bool = True,
 ) -> Tuple[List[str], str]:
     """Auto-detect binary, weights, KV precision, TP2 (2x sm_75), and 12 GB / 16 GB expert profile."""
     if sys.platform == "darwin" or track == "metal":
@@ -493,8 +509,11 @@ def build_default_engine_cmd(
         ud_iq4_weights = _resolve_track_model(models_dir, "ud_iq4_xs")
         iq_weights = _resolve_track_model(models_dir, "iq3_xxs")
         can_auto_tp2 = (
-            two_sm75
+            allow_auto_tp2
+            and sys.platform.startswith("linux")
+            and two_sm75
             and iq_bin.exists()
+            and binary_supports_tp2_serve(iq_bin)
             and (max_seq is None or max_seq == 65536)
             and (kv_mode is None or kv_mode == "int8")
         )
@@ -583,6 +602,8 @@ def build_default_engine_cmd(
             "--kv", kv,
             "--serve-stdin",
         ])
+        if expert_profile:
+            cmd.extend(["--expert-profile", expert_profile])
         desc = f"{track} tp2 ({dm}, kv={kv}, max_seq={seq}, gpu={gpu_name or '2x sm_75'})"
         return cmd, desc
 
@@ -1240,6 +1261,12 @@ class EngineWorker:
                         return
                     elif s.startswith("ERR "):
                         err_msg = s[4:]
+                        if err_msg.startswith("tp2_fatal"):
+                            # Defense in depth for older TP2 binaries that emitted ERR tp2_fatal
+                            # before exiting: retire the failed process and raise a server error.
+                            finished = True
+                            self.stop()
+                            raise RuntimeError(err_msg)
                         if used_delta and err_msg == "prefix_mismatch":
                             # Engine rejected the delta prefix (e.g. restarted or diverged);
                             # seamlessly retry once with the full prompt.
@@ -3883,7 +3910,16 @@ def main() -> None:
             if sys.platform != "darwin":
                 gpus = detect_nvidia_gpus()
                 two_sm75 = len(gpus) == 2 and all((g[3], g[4]) == (7, 5) for g in gpus)
-                if two_sm75:
+                iq_bin = _exe(repo_root / "qwen4_fast_iq")
+                auto_tp2_eligible = (
+                    sys.platform.startswith("linux")
+                    and two_sm75
+                    and iq_bin.exists()
+                    and binary_supports_tp2_serve(iq_bin)
+                    and (args.max_seq is None or args.max_seq == 65536)
+                    and (args.kv is None or args.kv == "int8")
+                )
+                if args.tp2 or auto_tp2_eligible:
                     cand_tracks = ["ud_q6_k", "q8_0", "ud_iq4_xs", "iq3_xxs"]
                 else:
                     _, vm, cm = detect_nvidia_gpu()
@@ -4005,6 +4041,54 @@ def main() -> None:
 
     try:
         worker = EngineWorker(cmd, default_mode=worker_mode, sampling_enabled=sampling_enabled)
+    except RuntimeError as e:
+        can_fallback_single = (
+            not args.engine_cmd
+            and not args.tp2
+            and args.track == "auto"
+            and " tp2 (" in backend_desc
+            and eff_track not in ("ud_q6_k", "q8_0")
+        )
+        if not can_fallback_single:
+            httpd.server_close()
+            raise
+        print(f"[serve] Auto-TP2 startup failed ({e}); retrying single-GPU backend...", flush=True)
+        try:
+            cmd, backend_desc = build_default_engine_cmd(
+                repo_root=repo_root,
+                models_dir=models_dir,
+                track=args.track,
+                prec_flag="--fp4" if args.fp4 else "--fp6",
+                max_seq=args.max_seq,
+                kv_mode=args.kv,
+                expert_profile=args.expert_profile,
+                tp2=False,
+                decode_mode=args.mode,
+                allow_auto_tp2=False,
+            )
+            if sampling_enabled and "--allow-sampling" not in cmd and "--temp" not in cmd:
+                cmd.append("--allow-sampling")
+            if eff_pc_slots > 0 and "--prefix-cache-slots" not in cmd and "--no-prefix-cache" not in cmd:
+                cmd.extend(["--prefix-cache-slots", str(eff_pc_slots)])
+            if "--max-seq" in cmd:
+                try:
+                    eff_max_seq = int(cmd[cmd.index("--max-seq") + 1])
+                except Exception:
+                    pass
+            bd = backend_desc.lower()
+            if "metal" in bd:
+                eff_track = "metal"
+            elif "nvfp4" in bd:
+                eff_track = "nvfp4"
+            elif "ud_iq4_xs" in bd:
+                eff_track = "ud_iq4_xs"
+            else:
+                eff_track = "iq3_xxs"
+            worker_mode = _resolve_worker_mode(cmd, args.mode)
+            worker = EngineWorker(cmd, default_mode=worker_mode, sampling_enabled=sampling_enabled)
+        except Exception:
+            httpd.server_close()
+            raise
     except Exception:
         httpd.server_close()
         raise

@@ -1,4 +1,5 @@
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -49,10 +50,23 @@ class TestDetectNvidiaGpus(unittest.TestCase):
         self.assertEqual((gpus[0][3], gpus[0][4]), (7, 5))
         self.assertEqual((gpus[1][3], gpus[1][4]), (12, 0))
 
-    def test_cvd_minus_one_returns_empty(self):
+    def test_cvd_minus_one_and_empty_and_stop_at_invalid(self):
+        smi = (
+            "0, Quadro RTX 6000, 24576, 7.5, GPU-aaaa-1111\n"
+            "1, Quadro RTX 6000, 24576, 7.5, GPU-bbbb-2222\n"
+        )
         with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "-1"}, clear=False):
-            with self._mock_output("0, Quadro RTX 6000, 24576, 7.5, GPU-aaaa-1111\n"):
+            with self._mock_output(smi):
                 self.assertEqual(serve.detect_nvidia_gpus(), [])
+        with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": ""}, clear=False):
+            with self._mock_output(smi):
+                self.assertEqual(serve.detect_nvidia_gpus(), [])
+        with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0,-1,1"}, clear=False):
+            with self._mock_output(smi):
+                self.assertEqual(
+                    serve.detect_nvidia_gpus(),
+                    [("0", "Quadro RTX 6000", 24576, 7, 5)],
+                )
 
     def test_cvd_uuid_full_and_prefix_selectors(self):
         smi = (
@@ -92,10 +106,11 @@ class TestServeTp2CommandBuilder(unittest.TestCase):
         ("1", "NVIDIA A100", 40960, 8, 0),
     ]
 
-    def _make_fake_repo(self, root: Path) -> tuple[Path, Path]:
+    def _make_fake_repo(self, root: Path, tp2_capable: bool = True) -> tuple[Path, Path]:
         repo = root / "repo"
         repo.mkdir()
-        (repo / "qwen4_fast_iq").write_text("#!/bin/sh\n", encoding="utf-8")
+        marker = "# TP2_ACTIVE unsupported_mode_tp2\n" if tp2_capable else ""
+        (repo / "qwen4_fast_iq").write_text("#!/bin/sh\n" + marker, encoding="utf-8")
         models = root / "models"
         (models / "iq3_xxs").mkdir(parents=True)
         (models / "iq3_xxs" / "Qwen4-35B-A3B-ngram-IQ4_NL.gguf").write_bytes(b"ple")
@@ -134,7 +149,7 @@ class TestServeTp2CommandBuilder(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("--mode") + 1], "dflash2")
             self.assertEqual(cmd[cmd.index("--kv") + 1], "int8")
             self.assertEqual(cmd[cmd.index("--max-seq") + 1], "65536")
-            self.assertTrue(cmd[cmd.index("--model") + 1].endswith("q6_k/qwen4_q6.q4iq"))
+            self.assertEqual(Path(cmd[cmd.index("--model") + 1]), models / "q6_k" / "qwen4_q6.q4iq")
             self.assertIn("--dflash", cmd)
             self.assertNotIn("--expert-profile", cmd)
             self.assertIn("ud_q6_k tp2", desc)
@@ -144,10 +159,11 @@ class TestServeTp2CommandBuilder(unittest.TestCase):
             with mock.patch.object(sys, "platform", "linux"), \
                  mock.patch.object(serve, "detect_nvidia_gpus", return_value=self.TWO_SM75):
                 cmd, desc = serve.build_default_engine_cmd(
-                    repo, models, "auto", "--fp6", None, None, None, decode_mode="nospec"
+                    repo, models, "auto", "--fp6", None, None, "/tmp/prof.bin", decode_mode="nospec"
                 )
-            self.assertTrue(cmd[cmd.index("--model") + 1].endswith("q8_0/qwen4_q8_0.q4iq"))
+            self.assertEqual(Path(cmd[cmd.index("--model") + 1]), models / "q8_0" / "qwen4_q8_0.q4iq")
             self.assertEqual(cmd[cmd.index("--mode") + 1], "nospec")
+            self.assertEqual(cmd[cmd.index("--expert-profile") + 1], "/tmp/prof.bin")
             self.assertNotIn("--dflash", cmd)
             self.assertIn("q8_0 tp2", desc)
 
@@ -280,7 +296,7 @@ class TestServeTp2CommandBuilder(unittest.TestCase):
                 sampling_enabled=True,
             )
             try:
-                self.assertTrue(w.cancel_supported)
+                self.assertEqual(w.cancel_supported, hasattr(signal, "SIGUSR1"))
                 toks = []
                 stats = {}
                 for kind, payload in w.stream_tokens(
@@ -304,6 +320,48 @@ class TestServeTp2CommandBuilder(unittest.TestCase):
             lines = log.read_text(encoding="utf-8").strip().splitlines()
             self.assertTrue(lines[0].startswith("GEN_S dflash2 4 0.7"))
             self.assertEqual(lines[-1], "QUIT")
+
+    def test_auto_tp2_skipped_on_windows_and_old_binary(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, models = self._make_fake_repo(Path(td), tp2_capable=False)
+            (models / "ud_iq4_xs").mkdir()
+            (models / "ud_iq4_xs" / "qwen4_ud_iq4xs.q4iq").write_bytes(b"iq4")
+
+            # Old binary lacking TP2 serve markers must stay single-GPU on Linux.
+            with mock.patch.object(sys, "platform", "linux"), \
+                 mock.patch.object(serve, "detect_nvidia_gpus", return_value=self.TWO_SM75):
+                cmd, _ = serve.build_default_engine_cmd(
+                    repo, models, "auto", "--fp6", None, None, None
+                )
+                self.assertNotIn("--tp2", cmd)
+
+            # Even with TP2-capable binary, Windows must not auto-select TP2.
+            (repo / "qwen4_fast_iq").write_text("#!/bin/sh\n# TP2_ACTIVE unsupported_mode_tp2\n", encoding="utf-8")
+            with mock.patch.object(sys, "platform", "win32"), \
+                 mock.patch.object(serve, "detect_nvidia_gpus", return_value=self.TWO_SM75):
+                cmd, _ = serve.build_default_engine_cmd(
+                    repo, models, "auto", "--fp6", None, None, None
+                )
+                self.assertNotIn("--tp2", cmd)
+
+    def test_tp2_fatal_err_retires_child_as_runtime_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            script = Path(td) / "fake_fatal.py"
+            script.write_text(
+                "import sys\n"
+                "print('READY', flush=True)\n"
+                "for ln in sys.stdin:\n"
+                "    print('ERR tp2_fatal verify timeout', flush=True)\n"
+                "    sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            w = serve.EngineWorker([sys.executable, str(script), "--tp2", "--mode", "dflash2"], default_mode="dflash2")
+            try:
+                with self.assertRaises(RuntimeError):
+                    list(w.stream_tokens([1, 2, 3], max_new=4, stop_ids=[248046]))
+                self.assertIsNone(w.proc)
+            finally:
+                w.stop()
 
 
 if __name__ == "__main__":

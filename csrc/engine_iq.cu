@@ -1919,6 +1919,10 @@ struct Qwen4IQEngine {
                        sm75_gu_mode, (int)sm75_conf_T_mode,
                        sm75_leaf_mode == 0 ? 'A' : (sm75_leaf_mode == 1 ? 'B' : 'C'));
             }
+            if (tp2_mode && (router_hist_enabled || !router_hist_out_path.empty())) {
+                fprintf(stderr, "ERROR: --tp2 does not support Q4SM_ROUTER_HIST or Q4SM_HIST_OUT.\n");
+                std::exit(1);
+            }
             if ((router_hist_enabled || !router_hist_out_path.empty()) && !serve_stdin_mode) {
                 fprintf(stderr, "ERROR: Q4SM_ROUTER_HIST and Q4SM_HIST_OUT require --serve-stdin.\n");
                 std::exit(1);
@@ -8052,6 +8056,7 @@ struct TP2Runner {
         int draft_next;  // EXP-013 opt: fuse next draft into CMD_COMMIT_DRAFT (rank1)
         int inject_skip_commit;  // EXP-013 P0-4 test: rank skipping this window's commit, -1 = none
         int use_sampling;
+        int record_pf_event;
         int64_t tok[8];
         TreeSpecIQ tree_spec;
         int8_t cpath[8];
@@ -8172,7 +8177,12 @@ struct TP2Runner {
                         CUDA_CHECK(cudaMemsetAsync(e->d_tp2_err, 0,
                                                    2 * sizeof(unsigned long long), e->stream));
                     e->tp2_prefill_defer_err = true;
+                    const bool rec_ev = (ctl->record_pf_event != 0 && e->pf_event_timing);
+                    if (rec_ev) e->prefill_event_mark();
+                    const double pf_t0 = rec_ev ? now_sec() : 0.0;
                     int64_t a = e->prefill(*active_prompt, nullptr);
+                    const double pf_dt = rec_ev ? (now_sec() - pf_t0) : 0.0;
+                    if (rec_ev) e->prefill_event_report(active_prompt->size(), pf_dt);
                     e->tp2_prefill_defer_err = false;
                     ctl->anchor_out[r] = a;
                     if (ctl->use_sampling) {
@@ -8384,10 +8394,11 @@ struct TP2Runner {
     }
 
     void fail_fatal(const char* what) {
-        if (ranks[0] && ranks[0]->serve_stdin_mode) {
-            std::printf("ERR tp2_fatal %s\n", what);
-            std::fflush(stdout);
-        }
+        // Log to stderr and exit without writing ERR on stdout so serve.py sees
+        // EOF/non-zero exit -> HTTP 500 server_error and never treats a fatal
+        // rank/exchange fault as HTTP 400 or reuses the dying child.
+        std::fprintf(stderr, "ERROR: [TP2] fatal: %s\n", what ? what : "unknown");
+        std::fflush(stderr);
         stop_workers();
         std::exit(1);
     }
@@ -9405,6 +9416,7 @@ struct TP2Runner {
         std::memset(ctl, 0, sizeof(*ctl));
         ctl->inject_skip_commit = -1;
         ctl->use_sampling = use_sampling ? 1 : 0;
+        ctl->record_pf_event = 1;
         active_prompt = &prompt;
 
         auto fail_abort = [&](const char* what) {

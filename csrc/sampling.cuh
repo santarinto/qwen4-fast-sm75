@@ -321,12 +321,12 @@ inline SampleDist build_sample_dist(const float* vals, const int* ids, const Sam
         return d;
     }
     int K = (cfg.top_k > 0 && cfg.top_k < SAMPLE_TOPK) ? cfg.top_k : SAMPLE_TOPK;
-    float inv_t = 1.0f / cfg.temp;
+    double inv_t = 1.0 / (double)cfg.temp;
     float vmax = vals[0];
     double sum = 0.0;
     double tmp[SAMPLE_TOPK];
     for (int i = 0; i < K; ++i) {
-        double p = std::exp((double)(vals[i] - vmax) * (double)inv_t);
+        double p = std::exp((double)(vals[i] - vmax) * inv_t);
         tmp[i] = p;
         sum += p;
     }
