@@ -11,9 +11,13 @@ This fork optimizes the inference engine for **NVIDIA Turing (compute capability
 - **Qwen4-35B-A3B on sm_75 (1× Quadro RTX 6000)** — nospec + linear DFlash2 decoding. Hot-resident packs fit fully in VRAM (UD-IQ2_XS, GSQ-RCO-IQ3_XXS, UD-IQ4_XS; Cyber-Q4_K_M is a different fine-tune, also hot-resident). Heavy packs (UD-Q4_K_XL, UD-Q5_K_XL, UD-Q6_K) run with UVA RAM offload of cold experts. UD-IQ4_XS is the characterized 24 GiB candidate default; GSQ-RCO-IQ3_XXS remains the ≤16 GiB option.
 - **Qwen4-35B-A3B on sm_75 (2× Quadro RTX 6000, NVLink / TP2)** — TP2 nospec + linear DFlash2 decoding. `tools/serve.py` auto-detects 2× sm_75 GPUs and selects TP2 (explicit `--tp2` is also supported), with persistent `--tp2 --serve-stdin` serving, cooperative `SIGUSR1` cancellation, and `--allow-sampling` sampling support. First 2× TP2 results and 2× llama.cpp reference numbers are below and in [BENCHMARKS-SM75.md](docs/BENCHMARKS-SM75.md).
 
+### Experimental
+
+- **GLM-5.3-Flash** — [two-GPU prototype](exp/glm53-sm75/README.md). In the separate [P1 benchmark of standalone `strata-poly`](exp/glm53-sm75/README.md#p1-expert-placement-on-standalone-strata-poly), Profiled Freeze improved decode by **20–22%** over vanilla Freeze at equal GPU slot counts with identical forced continuations. Dynamic was faster on warm repeats. Each Freeze mode reproduced its own predictions, but the two modes disagreed.
+
 ### Planned
 
-- **GLM-5.3-Flash** and **HY4-Flash** — planned sm_75 targets; no sm_75 bring-up in this engine yet (reference numbers in [BENCHMARKS-SM75.md](docs/BENCHMARKS-SM75.md)). **DeepSeek-V4.1-Flash** (UD-IQ1_S/IQ1_M) is likewise reference-only for now: measured with llama.cpp on 2× RTX 6000 (see the benchmarks doc), no sm_75 bring-up yet.
+- **HY4-Flash** — planned sm_75 target; no sm_75 bring-up in this engine yet (reference numbers in [BENCHMARKS-SM75.md](docs/BENCHMARKS-SM75.md)). **DeepSeek-V4.1-Flash** (UD-IQ1_S/IQ1_M) is likewise reference-only for now: measured with llama.cpp on 2× RTX 6000 (see the benchmarks doc), no sm_75 bring-up yet.
 
 Apart from the explicitly linked Turing measurements below, benchmark figures in the inherited documentation and web dashboard are **upstream results** (Ampere or newer, or Apple Silicon/Metal) and must not be used as sm_75 claims. The original upstream README is preserved in [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md).
 

@@ -47,3 +47,32 @@ F has no long-context measurement here. The standalone engine produced
 different greedy continuations across repeats at every length. Responses
 addressed the task but included mistakes such as selecting 16 experts when
 the test required eight. We did not score coding accuracy.
+
+## P1 expert placement on standalone `strata-poly`
+
+**Profiled Freeze improved decode by 20–22% over vanilla Freeze** on two
+held-out coding prompts. Both fixed placements used 2,173 expert slots on
+GPU 0 and 2,192 on GPU 1, with identical quotas for each slot size. The
+profile prioritized experts used most often on six separate coding tasks.
+This result applies only to the standalone Shale build above.
+
+For each prompt we recorded each mode's greedy predictions and fed back the
+same fixed continuation IDs in every mode. This kept the input history
+identical even when predictions differed. We measured 47 decode steps after
+the first prediction, with batch size 1 and speculation disabled. Each rate
+is the mean of two runs in opposite mode order on the same Maya-S24 shards
+and two Quadro RTX 6000 GPUs. Warm repeats reused all but the last input token.
+
+| Input tokens | Prefix | Vanilla Freeze (tokens/s) | Profiled Freeze (tokens/s) | Gain | Dynamic (tokens/s) |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 8,215 | Full input | 8.56 | 10.46 | +22.1% | 9.55 |
+| 8,215 | Warm repeat | 8.49 | 10.40 | +22.4% | 13.27 |
+| 15,549 | Full input | 8.59 | 10.31 | +20.0% | 12.90 |
+| 15,549 | Warm repeat | 8.42 | 10.25 | +21.8% | 13.72 |
+
+Gains use unrounded rates. Dynamic could resize its cache and was fastest on
+both warm repeats. Within each Freeze mode, full input and warm repeat
+produced bit-identical logits, ordered expert IDs and routing weights.
+Across the two Freeze modes, greedy predictions first differed at token 5
+on both prompts. This test measures throughput on a fixed continuation.
+It does not establish answer quality or a cumulative speedup over variant F.
