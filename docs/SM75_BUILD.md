@@ -24,7 +24,7 @@ cuobjdump --dump-sass build-isa/engine-sm75.cubin
 )
 ```
 
-The script accepts extra nvcc arguments after the output directory, and `NVCC`/`CUOBJDUMP` overrides. It compiles four probes to cubin, PTX and a host object (including the CUDA host parsing pass), checks the emitted INT8/FP16 PTX shapes and SASS, and requires zero stack/local memory for the probes. The compile-only workflows save disassembly/resource artifacts: sm_75 runs on every PR and main push, sm_80 runs when CUDA/build paths change, and sm_86/sm_89 run daily or through the extended manual workflow. It does not publish sm_75 release binaries or run any executable/kernel.
+The script accepts extra nvcc arguments after the output directory, and `NVCC`/`CUOBJDUMP` overrides. It compiles the four probes once to a fatbin object carrying both sm_75 SASS and compute_75 PTX (including the CUDA host parsing pass), extracts PTX/SASS/resources from that object, checks the emitted INT8/FP16 PTX shapes and SASS, requires zero stack/local memory for the probes, and links the numerical test against the same object instead of recompiling the probe source. In CI, `tools/ci_compile_iq.sh` runs the sm_75 engine cubin build, `check_sm75_build.sh` and the compile-only `bench_sm75_dp4a_vs_s8tc.sh` in parallel and fails if any job fails. The compile-only workflows save disassembly/resource artifacts: sm_75 runs on every PR and main push, sm_80 runs when CUDA/build paths change, and sm_86/sm_89 run daily or through the extended manual workflow. It does not publish sm_75 release binaries or run any executable/kernel.
 
 A complete host executable can be linked without running it:
 
