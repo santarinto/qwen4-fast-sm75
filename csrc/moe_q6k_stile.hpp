@@ -4,6 +4,8 @@
 //
 // This header has no CUDA dependency so the byte-level repack can be tested
 // with a host-only C++17 compiler (tests/sm75_q6k_stile_repack_test.cpp).
+// The byte/lane contract, golden fixture and parity commands are documented in
+// docs/SM75_Q6K_STILE_SPEC.md.
 //
 // Layout goal: one warp consumes one 16-row x 256-K stile with native sm_75
 // m8n8k16 INT8 MMAs. Every lane gets its four A operands (rows gid/gid+8, K

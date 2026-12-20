@@ -16,7 +16,7 @@
 #define CUDA_CHECK(call) do { \
     cudaError_t _e = (call); \
     if (_e != cudaSuccess) { \
-        std::fprintf(stderr, "CUDA ERROR %s:%d: %s\\n", __FILE__, __LINE__, cudaGetErrorString(_e)); \
+        std::fprintf(stderr, "CUDA ERROR %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(_e)); \
         std::exit(1); \
     } \
 } while (0)
@@ -82,7 +82,7 @@ struct HybridPrefixCache {
         destroy();
         if (requested_slots <= 0) return;
         if (state_heads != 16 && state_heads != 32) {
-            std::fprintf(stderr, "WARNING: prefix cache disabled: invalid GDN state-head count %d\\n", state_heads);
+            std::fprintf(stderr, "WARNING: prefix cache disabled: invalid GDN state-head count %d\n", state_heads);
             return;
         }
         gdn_state_heads = state_heads;
@@ -105,7 +105,7 @@ struct HybridPrefixCache {
             if (rc != cudaSuccess) {
                 (void)cudaGetLastError();
                 std::fprintf(stderr,
-                    "WARNING: prefix cache pinned allocation failed at slot %d (%.1f MiB); using %d slots\\n",
+                    "WARNING: prefix cache pinned allocation failed at slot %d (%.1f MiB); using %d slots\n",
                     i, (double)s.blob_bytes / (1024.0 * 1024.0), i);
                 slots.resize(static_cast<size_t>(i));
                 break;
@@ -115,7 +115,7 @@ struct HybridPrefixCache {
         enabled = allocated_slots > 0;
         if (enabled) {
             const double mb = (double)slots[0].blob_bytes / (1024.0 * 1024.0);
-            std::fprintf(stderr, "IQPrefixCache: %d slots x %.1f MiB = %.1f MiB pinned host RAM (GDN=%d heads, DFlash2=%s)\\n",
+            std::fprintf(stderr, "IQPrefixCache: %d slots x %.1f MiB = %.1f MiB pinned host RAM (GDN=%d heads, DFlash2=%s)\n",
                          allocated_slots, mb, mb * allocated_slots, gdn_state_heads,
                          with_dflash ? "on" : "off");
         }

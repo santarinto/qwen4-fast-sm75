@@ -1091,6 +1091,7 @@ struct Qwen4IQEngine {
     __nv_bfloat16* d_tp2_dn_full = nullptr;
     block_q8_1* d_tp2_gu_local_canon = nullptr;
     Tp2LmPair* d_tp2_lm_local = nullptr;
+    Tp2LmPair* d_tp2_lm_topk_local = nullptr;
     bool tp2_capture_no_warmup = false;
     bool tp2_verify_only = false;    // TP2 rank0 verify/commit support without drafter weights
     bool tp2_prefill_defer_err = false;  // TP2 CMD_PREFILL: controller collects err/seq itself (EXP-013 P1-5)
@@ -1393,20 +1394,32 @@ struct Qwen4IQEngine {
     // CUDA Graphs (0 CPU launch overhead for T=1/2/3/4/5/6/8/16/32/64/128, DFlash2+Verify mega-graph, and commit[1..8]!)
     cudaGraphExec_t graph_t1_dense         = nullptr;
     cudaGraphExec_t graph_t1_sparse        = nullptr;
+    cudaGraphExec_t graph_t1_dense_s       = nullptr; // TP2 sampling LM-head graphs
+    cudaGraphExec_t graph_t1_sparse_s      = nullptr;
     cudaGraphExec_t graph_t1v_dense        = nullptr; // T=1 verify (no state commit)
     cudaGraphExec_t graph_t1v_sparse       = nullptr;
+    cudaGraphExec_t graph_t1v_dense_s      = nullptr;
+    cudaGraphExec_t graph_t1v_sparse_s     = nullptr;
     cudaGraphExec_t graph_t2_dense         = nullptr;
     cudaGraphExec_t graph_t2_sparse        = nullptr;
+    cudaGraphExec_t graph_t2_dense_s       = nullptr;
+    cudaGraphExec_t graph_t2_sparse_s      = nullptr;
     cudaGraphExec_t graph_t3_dense         = nullptr;
     cudaGraphExec_t graph_t3_sparse        = nullptr;
     cudaGraphExec_t graph_t4_dense         = nullptr;
     cudaGraphExec_t graph_t4_sparse        = nullptr;
+    cudaGraphExec_t graph_t4_dense_s       = nullptr;
+    cudaGraphExec_t graph_t4_sparse_s      = nullptr;
     cudaGraphExec_t graph_t5_dense         = nullptr;
     cudaGraphExec_t graph_t5_sparse        = nullptr;
     cudaGraphExec_t graph_t6_dense         = nullptr;
     cudaGraphExec_t graph_t6_sparse        = nullptr;
+    cudaGraphExec_t graph_t6_dense_s       = nullptr;
+    cudaGraphExec_t graph_t6_sparse_s      = nullptr;
     cudaGraphExec_t graph_t8_dense         = nullptr;
     cudaGraphExec_t graph_t8_sparse        = nullptr;
+    cudaGraphExec_t graph_t8_dense_s       = nullptr;
+    cudaGraphExec_t graph_t8_sparse_s      = nullptr;
     cudaGraphExec_t graph_t4_tree_dense    = nullptr;
     cudaGraphExec_t graph_t4_tree_sparse   = nullptr;
     cudaGraphExec_t graph_t6_tree_dense    = nullptr;
@@ -1772,10 +1785,6 @@ struct Qwen4IQEngine {
                 std::fprintf(stderr, "ERROR: --tp2 Stage A requires --max-seq 65536\n");
                 std::exit(1);
             }
-            if (enable_sampling) {
-                std::fprintf(stderr, "ERROR: --tp2 Stage A requires greedy temp=0 (sampling unsupported)\n");
-                std::exit(1);
-            }
         }
         if (pp2_stage_mode) {
             if (!is_sm75) {
@@ -1924,6 +1933,10 @@ struct Qwen4IQEngine {
                 printf("sm75 debug: gu_mode=%d conf_T=%d leaf_mode=%c gqa_ls=1\n",
                        sm75_gu_mode, (int)sm75_conf_T_mode,
                        sm75_leaf_mode == 0 ? 'A' : (sm75_leaf_mode == 1 ? 'B' : 'C'));
+            }
+            if (tp2_mode && (router_hist_enabled || !router_hist_out_path.empty())) {
+                fprintf(stderr, "ERROR: --tp2 does not support Q4SM_ROUTER_HIST or Q4SM_HIST_OUT.\n");
+                std::exit(1);
             }
             if ((router_hist_enabled || !router_hist_out_path.empty()) && !serve_stdin_mode) {
                 fprintf(stderr, "ERROR: Q4SM_ROUTER_HIST and Q4SM_HIST_OUT require --serve-stdin.\n");
@@ -3818,14 +3831,27 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaMalloc(&d_lm_part_i, (size_t)max_verify_T * 512 * sizeof(int)));
         if (enable_sampling) {
             using namespace q4_sample;
-            int sample_chunk = std::min(max_verify_T, 16); // <= 15.9 MiB even when max_verify_T=128!
-            CUDA_CHECK(cudaMalloc(&d_sample_logits, (size_t)sample_chunk * VOCAB_SIZE * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_topk_part_v,   (size_t)max_verify_T * SAMPLE_TOPK_PARTS * SAMPLE_TOPK * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_topk_part_i,   (size_t)max_verify_T * SAMPLE_TOPK_PARTS * SAMPLE_TOPK * sizeof(int)));
-            CUDA_CHECK(cudaMalloc(&d_topk_v,        (size_t)max_verify_T * SAMPLE_TOPK * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_topk_i,        (size_t)max_verify_T * SAMPLE_TOPK * sizeof(int)));
-            CUDA_CHECK(cudaHostAlloc(&h_topk_v_pin, (size_t)max_verify_T * SAMPLE_TOPK * sizeof(float), cudaHostAllocDefault));
-            CUDA_CHECK(cudaHostAlloc(&h_topk_i_pin, (size_t)max_verify_T * SAMPLE_TOPK * sizeof(int),   cudaHostAllocDefault));
+            if (tp2_mode) {
+                // TP2 shards lm_head by half-vocab (124160 rows/rank) and max_verify_T <= 8 on sm_75:
+                // allocate ~3.9 MiB/rank instead of full-vocab [16, 248320].
+                CUDA_CHECK(cudaMalloc(&d_sample_logits,     (size_t)max_verify_T * TP2_LM_ROWS * sizeof(float)));
+                CUDA_CHECK(cudaMalloc(&d_topk_part_v,       (size_t)max_verify_T * TP2_SAMPLE_TOPK_PARTS * SAMPLE_TOPK * sizeof(float)));
+                CUDA_CHECK(cudaMalloc(&d_topk_part_i,       (size_t)max_verify_T * TP2_SAMPLE_TOPK_PARTS * SAMPLE_TOPK * sizeof(int)));
+                CUDA_CHECK(cudaMalloc(&d_topk_v,            (size_t)max_verify_T * SAMPLE_TOPK * sizeof(float)));
+                CUDA_CHECK(cudaMalloc(&d_topk_i,            (size_t)max_verify_T * SAMPLE_TOPK * sizeof(int)));
+                CUDA_CHECK(cudaMalloc(&d_tp2_lm_topk_local, (size_t)max_verify_T * SAMPLE_TOPK * sizeof(Tp2LmPair)));
+                CUDA_CHECK(cudaHostAlloc(&h_topk_v_pin,     (size_t)max_verify_T * SAMPLE_TOPK * sizeof(float), cudaHostAllocDefault));
+                CUDA_CHECK(cudaHostAlloc(&h_topk_i_pin,     (size_t)max_verify_T * SAMPLE_TOPK * sizeof(int),   cudaHostAllocDefault));
+            } else {
+                int sample_chunk = std::min(max_verify_T, 16); // <= 15.9 MiB even when max_verify_T=128!
+                CUDA_CHECK(cudaMalloc(&d_sample_logits, (size_t)sample_chunk * VOCAB_SIZE * sizeof(float)));
+                CUDA_CHECK(cudaMalloc(&d_topk_part_v,   (size_t)max_verify_T * SAMPLE_TOPK_PARTS * SAMPLE_TOPK * sizeof(float)));
+                CUDA_CHECK(cudaMalloc(&d_topk_part_i,   (size_t)max_verify_T * SAMPLE_TOPK_PARTS * SAMPLE_TOPK * sizeof(int)));
+                CUDA_CHECK(cudaMalloc(&d_topk_v,        (size_t)max_verify_T * SAMPLE_TOPK * sizeof(float)));
+                CUDA_CHECK(cudaMalloc(&d_topk_i,        (size_t)max_verify_T * SAMPLE_TOPK * sizeof(int)));
+                CUDA_CHECK(cudaHostAlloc(&h_topk_v_pin, (size_t)max_verify_T * SAMPLE_TOPK * sizeof(float), cudaHostAllocDefault));
+                CUDA_CHECK(cudaHostAlloc(&h_topk_i_pin, (size_t)max_verify_T * SAMPLE_TOPK * sizeof(int),   cudaHostAllocDefault));
+            }
         }
 
         // Prefill cuBLAS workspace: W [12288, 2048] = 48 MiB + A_f16 [C, 4096] = 8-16 MiB (for 114-TFLOPS FP16-TC!)
@@ -4090,7 +4116,8 @@ struct Qwen4IQEngine {
     // ========================================================================
     void tp2_forward_body(int B, bool is_verify, bool use_sparse, const int* pos_ptr, int pos_imm,
                           bool run_lm_head, bool use_tree_spec = false,
-                          bool merged = false, const int* slice_rows_h = nullptr, int n_slices = 0) {
+                          bool merged = false, const int* slice_rows_h = nullptr, int n_slices = 0,
+                          bool lm_sample = false) {
         if (!tp2_mode) {
             std::fprintf(stderr, "ERROR: tp2_forward_body called without --tp2\n");
             std::exit(1);
@@ -4476,30 +4503,52 @@ struct Qwen4IQEngine {
             matmul_iq(w_out_hc_up, d_hc_down, nullptr, d_hc_up, lm_B, false, false, true);
             k_hc_mix_finalize_q8<<<lm_B, 256, 0, stream>>>(norm_src, d_hc_up, d_mixed, d_q8_2048);
 
-            constexpr int lm_parts = 485;
-            const int lm_rows = VOCAB_SIZE / 2;
-            const int n_tiles = lm_rows / 16;
-            const int base_id = tp2_rank * lm_rows;
-            auto launch_lm_range = [&](auto bt_tag) {
-                constexpr int BT = decltype(bt_tag)::value;
-                if (tp2_no_lm_prefetch) {
-                    #define CALL_TLM_NP(GT) k_lmhead_packed_argmax_range<GT, BT, false><<<dim3(lm_parts, 1), 128, 0, stream>>>(w_lm_head.ptr, d_q8_2048, d_lm_part_v, d_lm_part_i, lm_B, n_tiles, base_id)
-                    DISPATCH_S8TC_TYPE(w_lm_head.gtype, CALL_TLM_NP);
-                    #undef CALL_TLM_NP
-                } else {
-                    #define CALL_TLM(GT) k_lmhead_packed_argmax_range<GT, BT, true><<<dim3(lm_parts, 1), 128, 0, stream>>>(w_lm_head.ptr, d_q8_2048, d_lm_part_v, d_lm_part_i, lm_B, n_tiles, base_id)
-                    DISPATCH_S8TC_TYPE(w_lm_head.gtype, CALL_TLM);
-                    #undef CALL_TLM
+            if (lm_sample) {
+                if (!enable_sampling || !w_lm_head.is_s8tc || lm_B > max_verify_T ||
+                    d_sample_logits == nullptr || d_tp2_lm_topk_local == nullptr) {
+                    std::fprintf(stderr,
+                                 "ERROR: [TP2] invalid sampling LM launch (enabled=%d s8tc=%d lm_B=%d max_verify_T=%d)\n",
+                                 (int)enable_sampling, (int)w_lm_head.is_s8tc, lm_B, max_verify_T);
+                    std::exit(1);
                 }
-            };
-            if      (lm_B <= 8)  launch_lm_range(std::integral_constant<int, 1>{});
-            else if (lm_B <= 16) launch_lm_range(std::integral_constant<int, 2>{});
-            else if (lm_B <= 32) launch_lm_range(std::integral_constant<int, 4>{});
-            else                 launch_lm_range(std::integral_constant<int, 8>{});
-            k_tp2_lm_local_stage2<<<lm_B, 256, 0, stream>>>(d_lm_part_v, d_lm_part_i, d_tp2_lm_local, lm_parts);
-            do_xfer(d_tp2_lm_local, 1, 8 * lm_B, 8 * lm_B, 0, 8 * lm_B, 0, nullptr);
-            k_tp2_lm_merge<<<lm_B, 32, 0, stream>>>(
-                d_tp2_lm_local, d_tp2_inbox, d_tp2_cur_seq, d_out_ids, lm_B);
+                using namespace q4_sample;
+                const int base_id = tp2_rank * TP2_LM_ROWS;
+                matmul_iq(w_lm_head, d_mixed, d_q8_2048, d_sample_logits, lm_B, true, false, true);
+                k_tp2_logits_topk64_stage1<<<dim3(TP2_SAMPLE_TOPK_PARTS, lm_B), 256, 0, stream>>>(
+                    d_sample_logits, d_topk_part_v, d_topk_part_i, base_id);
+                k_tp2_logits_topk64_stage2<<<lm_B, 256, 0, stream>>>(
+                    d_topk_part_v, d_topk_part_i, d_tp2_lm_topk_local);
+                const int xfer_bytes = lm_B * SAMPLE_TOPK * (int)sizeof(Tp2LmPair);
+                do_xfer(d_tp2_lm_topk_local, 1, xfer_bytes, xfer_bytes, 0, xfer_bytes, 0, nullptr);
+                k_tp2_lm_topk64_merge<<<lm_B, 128, 0, stream>>>(
+                    d_tp2_lm_topk_local, d_tp2_inbox, d_tp2_cur_seq,
+                    d_topk_v, d_topk_i, d_out_ids, lm_B);
+            } else {
+                constexpr int lm_parts = 485;
+                const int lm_rows = VOCAB_SIZE / 2;
+                const int n_tiles = lm_rows / 16;
+                const int base_id = tp2_rank * lm_rows;
+                auto launch_lm_range = [&](auto bt_tag) {
+                    constexpr int BT = decltype(bt_tag)::value;
+                    if (tp2_no_lm_prefetch) {
+                        #define CALL_TLM_NP(GT) k_lmhead_packed_argmax_range<GT, BT, false><<<dim3(lm_parts, 1), 128, 0, stream>>>(w_lm_head.ptr, d_q8_2048, d_lm_part_v, d_lm_part_i, lm_B, n_tiles, base_id)
+                        DISPATCH_S8TC_TYPE(w_lm_head.gtype, CALL_TLM_NP);
+                        #undef CALL_TLM_NP
+                    } else {
+                        #define CALL_TLM(GT) k_lmhead_packed_argmax_range<GT, BT, true><<<dim3(lm_parts, 1), 128, 0, stream>>>(w_lm_head.ptr, d_q8_2048, d_lm_part_v, d_lm_part_i, lm_B, n_tiles, base_id)
+                        DISPATCH_S8TC_TYPE(w_lm_head.gtype, CALL_TLM);
+                        #undef CALL_TLM
+                    }
+                };
+                if      (lm_B <= 8)  launch_lm_range(std::integral_constant<int, 1>{});
+                else if (lm_B <= 16) launch_lm_range(std::integral_constant<int, 2>{});
+                else if (lm_B <= 32) launch_lm_range(std::integral_constant<int, 4>{});
+                else                 launch_lm_range(std::integral_constant<int, 8>{});
+                k_tp2_lm_local_stage2<<<lm_B, 256, 0, stream>>>(d_lm_part_v, d_lm_part_i, d_tp2_lm_local, lm_parts);
+                do_xfer(d_tp2_lm_local, 1, 8 * lm_B, 8 * lm_B, 0, 8 * lm_B, 0, nullptr);
+                k_tp2_lm_merge<<<lm_B, 32, 0, stream>>>(
+                    d_tp2_lm_local, d_tp2_inbox, d_tp2_cur_seq, d_out_ids, lm_B);
+            }
         } else {
             // Keep a matching exchange step on both ranks even when LM is skipped.
             do_xfer(nullptr, 0, 0, 0, 0, 0, 0, nullptr);
@@ -4514,10 +4563,11 @@ struct Qwen4IQEngine {
     // pos_imm is the window base position. Sequential parts run per slice
     // in order; only the routed-MoE GU/DN run once over the merged lists.
     void forward_target_body(int B, bool is_verify, bool use_sparse, const int* pos_ptr, int pos_imm, bool run_lm_head, bool use_tree_spec = false,
-                             bool merged = false, const int* slice_rows_h = nullptr, int n_slices = 0) {
+                             bool merged = false, const int* slice_rows_h = nullptr, int n_slices = 0,
+                             bool lm_sample = false) {
         if (tp2_mode) {
             tp2_forward_body(B, is_verify, use_sparse, pos_ptr, pos_imm, run_lm_head,
-                             use_tree_spec, merged, slice_rows_h, n_slices);
+                             use_tree_spec, merged, slice_rows_h, n_slices, lm_sample);
             return;
         }
         if (is_sm75 && !merged && (B < 1 || B > (is_verify ? 8 : pf_chunk) || B > 64 ||
@@ -5629,13 +5679,19 @@ struct Qwen4IQEngine {
     void capture_graphs() {
         auto clr = [](cudaGraphExec_t& g) { if (g) { cudaGraphExecDestroy(g); g = nullptr; } };
         clr(graph_t1_dense);         clr(graph_t1_sparse);
+        clr(graph_t1_dense_s);       clr(graph_t1_sparse_s);
         clr(graph_t1v_dense);        clr(graph_t1v_sparse);
+        clr(graph_t1v_dense_s);      clr(graph_t1v_sparse_s);
         clr(graph_t2_dense);         clr(graph_t2_sparse);
+        clr(graph_t2_dense_s);       clr(graph_t2_sparse_s);
         clr(graph_t3_dense);         clr(graph_t3_sparse);
         clr(graph_t4_dense);         clr(graph_t4_sparse);
+        clr(graph_t4_dense_s);       clr(graph_t4_sparse_s);
         clr(graph_t5_dense);         clr(graph_t5_sparse);
         clr(graph_t6_dense);         clr(graph_t6_sparse);
+        clr(graph_t6_dense_s);       clr(graph_t6_sparse_s);
         clr(graph_t8_dense);         clr(graph_t8_sparse);
+        clr(graph_t8_dense_s);       clr(graph_t8_sparse_s);
         clr(graph_t4_tree_dense);    clr(graph_t4_tree_sparse);
         clr(graph_t6_tree_dense);    clr(graph_t6_tree_sparse);
         clr(graph_t8_tree_dense);    clr(graph_t8_tree_sparse);
@@ -5676,6 +5732,10 @@ struct Qwen4IQEngine {
         if (tp2_mode) {
             graph_t1_dense  = cap([&]() { forward_target_body(1, false, false, d_pos, 0, true); });
             graph_t1_sparse = cap([&]() { forward_target_body(1, false, true,  d_pos, 0, true); });
+            if (enable_sampling) {
+                graph_t1_dense_s  = cap([&]() { forward_target_body(1, false, false, d_pos, 0, true, false, false, nullptr, 0, true); });
+                graph_t1_sparse_s = cap([&]() { forward_target_body(1, false, true,  d_pos, 0, true, false, false, nullptr, 0, true); });
+            }
             const bool verify_graphs = has_dflash || tp2_verify_only;
             if (verify_graphs && !sm75_eager_verify) {
                 graph_t1v_dense  = cap([&]() { forward_target_body(1, true, false, d_pos, 0, true); });
@@ -5688,6 +5748,18 @@ struct Qwen4IQEngine {
                 graph_t6_sparse = cap([&]() { forward_target_body(6, true, true,  d_pos, 0, true); });
                 graph_t8_dense  = cap([&]() { forward_target_body(8, true, false, d_pos, 0, true); });
                 graph_t8_sparse = cap([&]() { forward_target_body(8, true, true,  d_pos, 0, true); });
+                if (enable_sampling) {
+                    graph_t1v_dense_s  = cap([&]() { forward_target_body(1, true, false, d_pos, 0, true, false, false, nullptr, 0, true); });
+                    graph_t1v_sparse_s = cap([&]() { forward_target_body(1, true, true,  d_pos, 0, true, false, false, nullptr, 0, true); });
+                    graph_t2_dense_s   = cap([&]() { forward_target_body(2, true, false, d_pos, 0, true, false, false, nullptr, 0, true); });
+                    graph_t2_sparse_s  = cap([&]() { forward_target_body(2, true, true,  d_pos, 0, true, false, false, nullptr, 0, true); });
+                    graph_t4_dense_s   = cap([&]() { forward_target_body(4, true, false, d_pos, 0, true, false, false, nullptr, 0, true); });
+                    graph_t4_sparse_s  = cap([&]() { forward_target_body(4, true, true,  d_pos, 0, true, false, false, nullptr, 0, true); });
+                    graph_t6_dense_s   = cap([&]() { forward_target_body(6, true, false, d_pos, 0, true, false, false, nullptr, 0, true); });
+                    graph_t6_sparse_s  = cap([&]() { forward_target_body(6, true, true,  d_pos, 0, true, false, false, nullptr, 0, true); });
+                    graph_t8_dense_s   = cap([&]() { forward_target_body(8, true, false, d_pos, 0, true, false, false, nullptr, 0, true); });
+                    graph_t8_sparse_s  = cap([&]() { forward_target_body(8, true, true,  d_pos, 0, true, false, false, nullptr, 0, true); });
+                }
                 graph_t4_tree_dense = cap([&]() { forward_target_body(4, true, false, d_pos, 0, true, true); });
                 graph_t6_tree_dense = cap([&]() { forward_target_body(6, true, false, d_pos, 0, true, true); });
                 graph_t8_tree_dense = cap([&]() { forward_target_body(8, true, false, d_pos, 0, true, true); });
@@ -5710,7 +5782,8 @@ struct Qwen4IQEngine {
             }
             graphs_captured = true;
             if (debug_log) {
-                printf("[TP2] graphs captured: T1 ns dense/sparse%s%s\n",
+                printf("[TP2] graphs captured: T1 ns dense/sparse%s%s%s\n",
+                       enable_sampling ? " (+sampling)" : "",
                        (verify_graphs && !sm75_eager_verify) ? ", T1v/linear2/4/6/8 dense+sparse, tree4/6/8 dense, commit[1..8]"
                        : (verify_graphs ? ", verify/commit eager (no verify graphs)" : ""),
                        has_dflash ? ", draft" : "");
@@ -5960,7 +6033,8 @@ struct Qwen4IQEngine {
                 }
             }
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, ids.data() + p, B * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
-            forward_target_body(B, false, sparse, nullptr, p, is_last);
+            const bool tp2_lm_sample = is_last && tp2_mode && enable_sampling && sample_cfg.temp > 0.0f;
+            forward_target_body(B, false, sparse, nullptr, p, is_last, false, false, nullptr, 0, tp2_lm_sample);
             if (dump_fout) emit_dump_logits(dump_fout, d_normed, B, dump_f32, dump_f16, *dump_host, dump_cap);
             if (hybrid_offload && B <= 8) CUDA_CHECK(cudaStreamSynchronize(stream));
             if (has_dflash && p + B > df_win_start) {
@@ -5972,9 +6046,12 @@ struct Qwen4IQEngine {
         }
         int64_t next_tok = 0;
         if (enable_sampling && sample_cfg.temp > 0.0f && rng != nullptr) {
+            if (tp2_mode) CUDA_CHECK(cudaMemcpyAsync(h_tp2_err_pin, d_tp2_err, 2 * sizeof(unsigned long long),
+                                                     cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
+            tp2_check_err_host("prefill");
             next_tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg), *rng);
         } else {
             if (tp2_mode) CUDA_CHECK(cudaMemcpyAsync(h_tp2_err_pin, d_tp2_err, 2 * sizeof(unsigned long long),
@@ -6043,16 +6120,21 @@ struct Qwen4IQEngine {
         int ns_steps = 0;
         while ((int)out.size() < max_new && cur_pos + 1 < max_seq) {
 #if defined(SIGUSR1)
-            if (q4_cancel_pending()) break;  // client disconnected mid-stream: free the GPU now
+            if (!tp2_mode && q4_cancel_pending()) break;  // client disconnected mid-stream: free the GPU now
 #endif
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, &tok, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
-            cudaGraphExec_t g = (cur_pos + 1 > 2051) ? graph_t1_sparse : graph_t1_dense;
+            cudaGraphExec_t g = (tp2_mode && use_sampling)
+                ? ((cur_pos + 1 > 2051) ? graph_t1_sparse_s : graph_t1_dense_s)
+                : ((cur_pos + 1 > 2051) ? graph_t1_sparse : graph_t1_dense);
             CUDA_CHECK(cudaGraphLaunch(g, stream));
             if (use_sampling) {
+                if (tp2_mode) CUDA_CHECK(cudaMemcpyAsync(h_tp2_err_pin, d_tp2_err, 2 * sizeof(unsigned long long),
+                                                         cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaStreamSynchronize(stream));
+                tp2_check_err_host("decode");
                 tok = q4_sample::sample_from_dist(q4_sample::build_sample_dist(h_topk_v_pin, h_topk_i_pin, sample_cfg), rng);
             } else {
                 if (tp2_mode) CUDA_CHECK(cudaMemcpyAsync(h_tp2_err_pin, d_tp2_err, 2 * sizeof(unsigned long long),
@@ -8042,6 +8124,8 @@ struct TP2Runner {
         int extra_dirty;
         int draft_next;  // EXP-013 opt: fuse next draft into CMD_COMMIT_DRAFT (rank1)
         int inject_skip_commit;  // EXP-013 P0-4 test: rank skipping this window's commit, -1 = none
+        int use_sampling;
+        int record_pf_event;
         int64_t tok[8];
         TreeSpecIQ tree_spec;
         int8_t cpath[8];
@@ -8050,17 +8134,361 @@ struct TP2Runner {
         int64_t draft_block[8];
         int verify_len[22];
         int64_t verify_ids[2][8];
+        float topk_v[2][8 * q4_sample::SAMPLE_TOPK];
+        int topk_i[2][8 * q4_sample::SAMPLE_TOPK];
         int64_t anchor_out[2];
         unsigned long long errs[2][2];
         unsigned long long seq_after[2];
     };
     Tp2DfControl* h_ctl = nullptr;
 
+    enum Tp2Cmd {
+        CMD_NONE = 0,
+        CMD_PREFILL = 1,
+        CMD_DRAFT = 2,
+        CMD_VERIFY = 3,
+        CMD_COMMIT_DRAFT = 4,
+        CMD_RECOVER_PREFILL = 5,
+        CMD_NOSPEC_STEP = 6
+    };
+    struct PairSync {
+        std::mutex m;
+        std::condition_variable cv;
+        uint64_t gen = 0;
+        uint64_t done[2] = {0, 0};
+        int cmd = CMD_NONE;
+        bool quit = false;
+    };
+    PairSync sync;
+    std::thread thr[2];
+    bool workers_started = false;
+    const std::vector<int64_t>* active_prompt = nullptr;
+
     TP2Runner(Qwen4IQEngine* r0, Qwen4IQEngine* r1) {
         ranks[0] = r0; ranks[1] = r1;
     }
     ~TP2Runner() {
+        stop_workers();
         if (h_ctl) { (void)cudaFreeHost(h_ctl); h_ctl = nullptr; }
+    }
+
+    void start_workers() {
+        if (workers_started) return;
+        {
+            std::lock_guard<std::mutex> lk(sync.m);
+            sync.gen = 0;
+            sync.done[0] = sync.done[1] = 0;
+            sync.cmd = CMD_NONE;
+            sync.quit = false;
+        }
+        Tp2DfControl* ctl = h_ctl;
+        for (int r = 0; r < 2; ++r) {
+            thr[r] = std::thread([this, ctl, r]() {
+                if (pp2_bind_thread_to_numa_node(nodes[r], r == 0 ? "tp2 rank0" : "tp2 rank1", false) < 0)
+                    std::exit(1);
+                CUDA_CHECK(cudaSetDevice(r));
+                Qwen4IQEngine* e = ranks[r];
+                uint64_t seen = 0;
+                // Draft body shared by CMD_DRAFT and the fused CMD_COMMIT_DRAFT (rank1 only).
+                auto run_draft_body = [&]() {
+                    CUDA_CHECK(cudaMemcpyAsync(e->d_df_anchor, &ctl->anchor, sizeof(int64_t),
+                                               cudaMemcpyHostToDevice, e->stream));
+                    CUDA_CHECK(cudaMemcpyAsync(e->d_df_ctx_len, &ctl->base_pos, sizeof(int),
+                                               cudaMemcpyHostToDevice, e->stream));
+                    if (ctl->extra_dirty) {
+                        int n = *e->h_df_num_extra;
+                        if (n > 0)
+                            CUDA_CHECK(cudaMemcpyAsync(e->d_df_extra_tiles, e->h_df_extra_tiles,
+                                                       (size_t)n * sizeof(int),
+                                                       cudaMemcpyHostToDevice, e->stream));
+                        CUDA_CHECK(cudaMemcpyAsync(e->d_df_num_extra, e->h_df_num_extra,
+                                                   sizeof(int), cudaMemcpyHostToDevice, e->stream));
+                    }
+                    {
+                        static const bool dbg_extra = []() {
+                            const char* v = std::getenv("Q4SM_TP2_DEBUG_EXTRA");
+                            return v != nullptr && std::strcmp(v, "1") == 0;
+                        }();
+                        if (dbg_extra && ctl->epoch == 0 && e->d_df_num_extra != nullptr) {
+                            CUDA_CHECK(cudaStreamSynchronize(e->stream));
+                            int ndev = -1;
+                            CUDA_CHECK(cudaMemcpy(&ndev, e->d_df_num_extra, sizeof(int),
+                                                  cudaMemcpyDeviceToHost));
+                            int tiles_dev[512];
+                            int nt = (ndev > 0 && ndev <= 512) ? ndev : 0;
+                            if (nt > 0)
+                                CUDA_CHECK(cudaMemcpy(tiles_dev, e->d_df_extra_tiles,
+                                                      (size_t)nt * sizeof(int),
+                                                      cudaMemcpyDeviceToHost));
+                            std::printf("[TP2][EXTRA] epoch=0 device_num_extra=%d host_num_extra=%d tiles:",
+                                        ndev, e->h_df_num_extra ? *e->h_df_num_extra : -1);
+                            for (int i = 0; i < nt; ++i) std::printf(" %d", tiles_dev[i]);
+                            std::printf("\n");
+                            std::fflush(stdout);
+                        }
+                    }
+                    bool want_leaf = (ctl->leaf_sel_now != 0);
+                    bool use_graph = (e->graph_df_draft != nullptr &&
+                                      e->graph_df_draft_leaf_ok == want_leaf);
+                    e->sm75_leaf_sel_now = want_leaf;
+                    if (use_graph) CUDA_CHECK(cudaGraphLaunch(e->graph_df_draft, e->stream));
+                    else e->dflash2_draft_body(e->d_df_ctx_len, 0);
+                    e->sm75_leaf_sel_now = false;
+                    CUDA_CHECK(cudaMemcpyAsync(ctl->draft_block, e->d_df_block,
+                                               8 * sizeof(int64_t), cudaMemcpyDeviceToHost, e->stream));
+                    CUDA_CHECK(cudaMemcpyAsync(ctl->verify_len, e->d_df_verify_len,
+                                               22 * sizeof(int), cudaMemcpyDeviceToHost, e->stream));
+                    CUDA_CHECK(cudaStreamSynchronize(e->stream));
+                };
+                // Prefill body shared by CMD_PREFILL and CMD_RECOVER_PREFILL.
+                auto run_prefill_body = [&](bool clear_err) {
+                    if (clear_err)
+                        CUDA_CHECK(cudaMemsetAsync(e->d_tp2_err, 0,
+                                                   2 * sizeof(unsigned long long), e->stream));
+                    e->tp2_prefill_defer_err = true;
+                    const bool rec_ev = (ctl->record_pf_event != 0 && e->pf_event_timing);
+                    if (rec_ev) e->prefill_event_mark();
+                    const double pf_t0 = rec_ev ? now_sec() : 0.0;
+                    int64_t a = e->prefill(*active_prompt, nullptr);
+                    const double pf_dt = rec_ev ? (now_sec() - pf_t0) : 0.0;
+                    if (rec_ev) e->prefill_event_report(active_prompt->size(), pf_dt);
+                    e->tp2_prefill_defer_err = false;
+                    ctl->anchor_out[r] = a;
+                    if (ctl->use_sampling) {
+                        CUDA_CHECK(cudaMemcpy(ctl->topk_v[r], e->d_topk_v,
+                                              q4_sample::SAMPLE_TOPK * sizeof(float),
+                                              cudaMemcpyDeviceToHost));
+                        CUDA_CHECK(cudaMemcpy(ctl->topk_i[r], e->d_topk_i,
+                                              q4_sample::SAMPLE_TOPK * sizeof(int),
+                                              cudaMemcpyDeviceToHost));
+                    }
+                    CUDA_CHECK(cudaMemcpy(ctl->errs[r], e->d_tp2_err,
+                                          2 * sizeof(unsigned long long),
+                                          cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(&ctl->seq_after[r], e->d_tp2_cur_seq,
+                                          sizeof(unsigned long long),
+                                          cudaMemcpyDeviceToHost));
+                };
+                auto run_commit_body = [&](bool do_sync) {
+                    int n = ctl->n_acc;
+                    bool tree = (ctl->tree != 0);
+                    if (ctl->inject_skip_commit == r) {
+                        std::fprintf(stderr, "[TP2][INJECT] rank%d SKIPPED commit (epoch=%d n_acc=%d); peer commit launched\n",
+                                     r, ctl->epoch, n);
+                        std::fflush(stderr);
+                        CUDA_CHECK(cudaMemsetAsync(e->d_tp2_err, 1, 1, e->stream));
+                        CUDA_CHECK(cudaMemcpyAsync(ctl->errs[r], e->d_tp2_err,
+                                                   2 * sizeof(unsigned long long),
+                                                   cudaMemcpyDeviceToHost, e->stream));
+                        if (do_sync) CUDA_CHECK(cudaStreamSynchronize(e->stream));
+                        return;
+                    }
+                    if (ctl->inject_skip_commit >= 0 && ctl->inject_skip_commit != r) {
+                        std::fprintf(stderr, "[TP2][INJECT] rank%d commit launched (epoch=%d n_acc=%d); peer skipped; controller will roll both ranks back to the confirmed prefix\n",
+                                     r, ctl->epoch, n);
+                        std::fflush(stderr);
+                    }
+                    if (tree) {
+                        CUDA_CHECK(cudaMemcpyAsync(e->d_commit_path, ctl->cpath,
+                                                   8 * sizeof(int8_t), cudaMemcpyHostToDevice, e->stream));
+                    }
+                    cudaGraphExec_t g = (n >= 1 && n <= 8)
+                        ? (tree ? e->graph_commit_tree[n - 1] : e->graph_commit[n - 1]) : nullptr;
+                    if (e->sm75_eager_verify || g == nullptr)
+                        e->tp2_commit_verify_state_body(n, e->d_pos, 0, tree);
+                    else
+                        CUDA_CHECK(cudaGraphLaunch(g, e->stream));
+                    {
+                        static const bool inject_c = []() {
+                            const char* v = std::getenv("Q4SM_TP2_INJECT_ERR_AFTER_COMMIT");
+                            return v != nullptr && std::strcmp(v, "1") == 0;
+                        }();
+                        if (inject_c && r == 1)
+                            CUDA_CHECK(cudaMemsetAsync(e->d_tp2_err, 1, 1, e->stream));
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(ctl->errs[r], e->d_tp2_err,
+                                               2 * sizeof(unsigned long long),
+                                               cudaMemcpyDeviceToHost, e->stream));
+                    if (do_sync) CUDA_CHECK(cudaStreamSynchronize(e->stream));
+                };
+                for (;;) {
+                    int cmd = CMD_NONE;
+                    {
+                        std::unique_lock<std::mutex> lk(sync.m);
+                        sync.cv.wait(lk, [&]() { return sync.quit || sync.gen != seen; });
+                        if (sync.quit) break;
+                        seen = sync.gen;
+                        cmd = sync.cmd;
+                    }
+                    if (cmd == CMD_PREFILL) {
+                        run_prefill_body(false);
+                    } else if (cmd == CMD_RECOVER_PREFILL) {
+                        run_prefill_body(true);
+                    } else if (cmd == CMD_DRAFT) {
+                        if (r == 1) run_draft_body();
+                    } else if (cmd == CMD_VERIFY) {
+                        int T = ctl->T_exec;
+                        bool sparse = (ctl->sparse != 0);
+                        bool tree = (ctl->tree != 0);
+                        bool sample = (ctl->use_sampling != 0);
+                        CUDA_CHECK(cudaMemcpyAsync(e->d_pos, &ctl->base_pos, sizeof(int),
+                                                   cudaMemcpyHostToDevice, e->stream));
+                        CUDA_CHECK(cudaMemcpyAsync(e->d_tok_ids, ctl->tok, 8 * sizeof(int64_t),
+                                                   cudaMemcpyHostToDevice, e->stream));
+                        if (tree) {
+                            CUDA_CHECK(cudaMemcpyAsync(e->d_tree_spec, &ctl->tree_spec,
+                                                       sizeof(TreeSpecIQ), cudaMemcpyHostToDevice, e->stream));
+                        }
+                        cudaGraphExec_t g = nullptr;
+                        if (tree) {
+                            if      (T == 4) g = e->graph_t4_tree_dense;
+                            else if (T == 6) g = e->graph_t6_tree_dense;
+                            else if (T == 8) g = e->graph_t8_tree_dense;
+                        } else if (sample) {
+                            if      (T == 1) g = sparse ? e->graph_t1v_sparse_s : e->graph_t1v_dense_s;
+                            else if (T == 2) g = sparse ? e->graph_t2_sparse_s  : e->graph_t2_dense_s;
+                            else if (T == 4) g = sparse ? e->graph_t4_sparse_s  : e->graph_t4_dense_s;
+                            else if (T == 6) g = sparse ? e->graph_t6_sparse_s  : e->graph_t6_dense_s;
+                            else if (T == 8) g = sparse ? e->graph_t8_sparse_s  : e->graph_t8_dense_s;
+                        } else if (T == 1) {
+                            g = sparse ? e->graph_t1v_sparse : e->graph_t1v_dense;
+                        } else if (T == 2) {
+                            g = sparse ? e->graph_t2_sparse : e->graph_t2_dense;
+                        } else if (T == 4) {
+                            g = sparse ? e->graph_t4_sparse : e->graph_t4_dense;
+                        } else if (T == 6) {
+                            g = sparse ? e->graph_t6_sparse : e->graph_t6_dense;
+                        } else if (T == 8) {
+                            g = sparse ? e->graph_t8_sparse : e->graph_t8_dense;
+                        }
+                        if (e->sm75_eager_verify || g == nullptr)
+                            e->forward_target_body(T, true, sparse, e->d_pos, 0, true, tree, false, nullptr, 0, sample);
+                        else
+                            CUDA_CHECK(cudaGraphLaunch(g, e->stream));
+                        if (sample) {
+                            CUDA_CHECK(cudaMemcpyAsync(ctl->topk_v[r], e->d_topk_v,
+                                                       (size_t)T * q4_sample::SAMPLE_TOPK * sizeof(float),
+                                                       cudaMemcpyDeviceToHost, e->stream));
+                            CUDA_CHECK(cudaMemcpyAsync(ctl->topk_i[r], e->d_topk_i,
+                                                       (size_t)T * q4_sample::SAMPLE_TOPK * sizeof(int),
+                                                       cudaMemcpyDeviceToHost, e->stream));
+                        } else {
+                            CUDA_CHECK(cudaMemcpyAsync(ctl->verify_ids[r], e->d_out_ids,
+                                                       (size_t)T * sizeof(int64_t), cudaMemcpyDeviceToHost, e->stream));
+                        }
+                        {
+                            static const bool inject_v = []() {
+                                const char* v = std::getenv("Q4SM_TP2_INJECT_ERR_AFTER_VERIFY");
+                                return v != nullptr && std::strcmp(v, "1") == 0;
+                            }();
+                            if (inject_v && r == 1)
+                                CUDA_CHECK(cudaMemsetAsync(e->d_tp2_err, 1, 1, e->stream));
+                        }
+                        CUDA_CHECK(cudaMemcpyAsync(ctl->errs[r], e->d_tp2_err,
+                                                   2 * sizeof(unsigned long long),
+                                                   cudaMemcpyDeviceToHost, e->stream));
+                        CUDA_CHECK(cudaMemcpyAsync(&ctl->seq_after[r], e->d_tp2_cur_seq,
+                                                   sizeof(unsigned long long),
+                                                   cudaMemcpyDeviceToHost, e->stream));
+                        CUDA_CHECK(cudaStreamSynchronize(e->stream));
+                    } else if (cmd == CMD_COMMIT_DRAFT) {
+                        bool with_draft = (r == 1 && ctl->draft_next != 0);
+                        run_commit_body(!with_draft);
+                        if (with_draft) run_draft_body();
+                    } else if (cmd == CMD_NOSPEC_STEP) {
+                        bool sparse = (ctl->sparse != 0);
+                        bool sample = (ctl->use_sampling != 0);
+                        CUDA_CHECK(cudaMemcpyAsync(e->d_tok_ids, &ctl->tok[0], sizeof(int64_t),
+                                                   cudaMemcpyHostToDevice, e->stream));
+                        CUDA_CHECK(cudaMemcpyAsync(e->d_pos, &ctl->base_pos, sizeof(int),
+                                                   cudaMemcpyHostToDevice, e->stream));
+                        cudaGraphExec_t g = sample
+                            ? (sparse ? e->graph_t1_sparse_s : e->graph_t1_dense_s)
+                            : (sparse ? e->graph_t1_sparse   : e->graph_t1_dense);
+                        if (g != nullptr)
+                            CUDA_CHECK(cudaGraphLaunch(g, e->stream));
+                        else
+                            e->forward_target_body(1, false, sparse, e->d_pos, 0, true, false, false, nullptr, 0, sample);
+                        if (sample) {
+                            CUDA_CHECK(cudaMemcpyAsync(ctl->topk_v[r], e->d_topk_v,
+                                                       q4_sample::SAMPLE_TOPK * sizeof(float),
+                                                       cudaMemcpyDeviceToHost, e->stream));
+                            CUDA_CHECK(cudaMemcpyAsync(ctl->topk_i[r], e->d_topk_i,
+                                                       q4_sample::SAMPLE_TOPK * sizeof(int),
+                                                       cudaMemcpyDeviceToHost, e->stream));
+                        } else {
+                            CUDA_CHECK(cudaMemcpyAsync(&ctl->verify_ids[r][0], e->d_out_ids,
+                                                       sizeof(int64_t), cudaMemcpyDeviceToHost, e->stream));
+                        }
+                        CUDA_CHECK(cudaMemcpyAsync(ctl->errs[r], e->d_tp2_err,
+                                                   2 * sizeof(unsigned long long),
+                                                   cudaMemcpyDeviceToHost, e->stream));
+                        CUDA_CHECK(cudaMemcpyAsync(&ctl->seq_after[r], e->d_tp2_cur_seq,
+                                                   sizeof(unsigned long long),
+                                                   cudaMemcpyDeviceToHost, e->stream));
+                        CUDA_CHECK(cudaStreamSynchronize(e->stream));
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(sync.m);
+                        sync.done[r] = seen;
+                        sync.cv.notify_all();
+                    }
+                }
+            });
+        }
+        workers_started = true;
+    }
+
+    void stop_workers() {
+        if (!workers_started) return;
+        {
+            std::lock_guard<std::mutex> lk(sync.m);
+            sync.quit = true;
+            sync.cv.notify_all();
+        }
+        for (int r = 0; r < 2; ++r) {
+            if (thr[r].joinable()) thr[r].join();
+        }
+        workers_started = false;
+    }
+
+    bool dispatch_phase(int cmd) {
+        std::unique_lock<std::mutex> lk(sync.m);
+        if (sync.quit) return false;
+        sync.cmd = cmd;
+        uint64_t g = ++sync.gen;
+        sync.cv.notify_all();
+        sync.cv.wait(lk, [&]() { return sync.done[0] >= g && sync.done[1] >= g; });
+        return true;
+    }
+
+    void fail_fatal(const char* what) {
+        // Log to stderr and exit without writing ERR on stdout so serve.py sees
+        // EOF/non-zero exit -> HTTP 500 server_error and never treats a fatal
+        // rank/exchange fault as HTTP 400 or reuses the dying child.
+        std::fprintf(stderr, "ERROR: [TP2] fatal: %s\n", what ? what : "unknown");
+        std::fflush(stderr);
+        stop_workers();
+        std::exit(1);
+    }
+
+    void check_topk_match_or_abort(int T, const char* where) {
+        const size_t n = (size_t)T * q4_sample::SAMPLE_TOPK;
+        if (std::memcmp(h_ctl->topk_v[0], h_ctl->topk_v[1], n * sizeof(float)) != 0 ||
+            std::memcmp(h_ctl->topk_i[0], h_ctl->topk_i[1], n * sizeof(int)) != 0) {
+            for (size_t j = 0; j < n; ++j) {
+                if (h_ctl->topk_i[0][j] != h_ctl->topk_i[1][j] ||
+                    std::memcmp(&h_ctl->topk_v[0][j], &h_ctl->topk_v[1][j], sizeof(float)) != 0) {
+                    std::fprintf(stderr, "ERROR: [TP2] %s topk64 mismatch at idx %zu: "
+                                         "rank0=(%.8g,%d) rank1=(%.8g,%d)\n",
+                                 where, j, h_ctl->topk_v[0][j], h_ctl->topk_i[0][j],
+                                 h_ctl->topk_v[1][j], h_ctl->topk_i[1][j]);
+                    break;
+                }
+            }
+            std::fflush(stderr);
+            fail_fatal(where);
+        }
     }
 
     void init() {
@@ -8192,6 +8620,15 @@ struct TP2Runner {
                          (int)r1->tp2_verify_only, (int)r1->has_dflash);
             std::exit(1);
         }
+        if (r0->enable_sampling != r1->enable_sampling) {
+            std::fprintf(stderr, "ERROR: [TP2] rank0/rank1 enable_sampling mismatch (%d vs %d)\n",
+                         (int)r0->enable_sampling, (int)r1->enable_sampling);
+            std::exit(1);
+        }
+        if (r0->enable_sampling && (!r0->w_lm_head.is_s8tc || !r1->w_lm_head.is_s8tc)) {
+            std::fprintf(stderr, "ERROR: [TP2] sampling requires packed s8tc lm_head on both ranks\n");
+            std::exit(1);
+        }
 
         if (!h_ctl) {
             CUDA_CHECK(cudaHostAlloc(&h_ctl, sizeof(Tp2DfControl), cudaHostAllocDefault));
@@ -8204,18 +8641,30 @@ struct TP2Runner {
         {
             int64_t dummy[128];
             for (int i = 0; i < 128; ++i) dummy[i] = 1;
-            struct WarmSpec { int T; bool verify; bool sparse; bool tree; };
+            struct WarmSpec { int T; bool verify; bool sparse; bool tree; bool lm_sample; };
             std::vector<WarmSpec> specs;
-            specs.push_back({1, false, false, false});
-            specs.push_back({1, false, true,  false});
+            specs.push_back({1, false, false, false, false});
+            specs.push_back({1, false, true,  false, false});
+            if (r0->enable_sampling) {
+                specs.push_back({1, false, false, false, true});
+                specs.push_back({1, false, true,  false, true});
+            }
             if (dflash_mode) {
-                specs.push_back({1, true, false, false});
-                specs.push_back({1, true, true,  false});
+                specs.push_back({1, true, false, false, false});
+                specs.push_back({1, true, true,  false, false});
                 for (int T : {2, 4, 6, 8}) {
-                    specs.push_back({T, true, false, false});
-                    specs.push_back({T, true, true,  false});
+                    specs.push_back({T, true, false, false, false});
+                    specs.push_back({T, true, true,  false, false});
                 }
-                for (int T : {4, 6, 8}) specs.push_back({T, true, false, true});
+                if (r0->enable_sampling) {
+                    specs.push_back({1, true, false, false, true});
+                    specs.push_back({1, true, true,  false, true});
+                    for (int T : {2, 4, 6, 8}) {
+                        specs.push_back({T, true, false, false, true});
+                        specs.push_back({T, true, true,  false, true});
+                    }
+                }
+                for (int T : {4, 6, 8}) specs.push_back({T, true, false, true, false});
             }
             std::thread t0([&]() {
                 if (pp2_bind_thread_to_numa_node(nodes[0], "tp2 rank0 warmup", false) < 0) std::exit(1);
@@ -8227,7 +8676,8 @@ struct TP2Runner {
                 CUDA_CHECK(cudaMemcpyAsync(e->d_pos, &z, sizeof(int), cudaMemcpyHostToDevice, e->stream));
                 if (e->d_tree_spec) k_set_linear_tree_spec_iq<<<1, 32, 0, e->stream>>>(e->d_tree_spec);
                 for (const auto& sp : specs)
-                    e->forward_target_body(sp.T, sp.verify, sp.sparse, e->d_pos, 0, true, sp.tree);
+                    e->forward_target_body(sp.T, sp.verify, sp.sparse, e->d_pos, 0, true, sp.tree,
+                                           false, nullptr, 0, sp.lm_sample);
                 CUDA_CHECK(cudaStreamSynchronize(e->stream));
             });
             std::thread t1([&]() {
@@ -8240,7 +8690,8 @@ struct TP2Runner {
                 CUDA_CHECK(cudaMemcpyAsync(e->d_pos, &z, sizeof(int), cudaMemcpyHostToDevice, e->stream));
                 if (e->d_tree_spec) k_set_linear_tree_spec_iq<<<1, 32, 0, e->stream>>>(e->d_tree_spec);
                 for (const auto& sp : specs)
-                    e->forward_target_body(sp.T, sp.verify, sp.sparse, e->d_pos, 0, true, sp.tree);
+                    e->forward_target_body(sp.T, sp.verify, sp.sparse, e->d_pos, 0, true, sp.tree,
+                                           false, nullptr, 0, sp.lm_sample);
                 CUDA_CHECK(cudaStreamSynchronize(e->stream));
             });
             t0.join(); t1.join();
@@ -8276,6 +8727,13 @@ struct TP2Runner {
             std::fprintf(stderr, "ERROR: [TP2] per-rank T1 graphs missing after capture\n");
             std::exit(1);
         }
+        if (r0->enable_sampling) {
+            if (!ranks[0]->graph_t1_dense_s || !ranks[0]->graph_t1_sparse_s ||
+                !ranks[1]->graph_t1_dense_s || !ranks[1]->graph_t1_sparse_s) {
+                std::fprintf(stderr, "ERROR: [TP2] per-rank T1 sampling graphs missing after capture\n");
+                std::exit(1);
+            }
+        }
         if (dflash_mode) {
             // EXP-013 P1-3: with Q4SM_SM75_EAGER_VERIFY=1 capture_graphs()
             // deliberately skips verify/tree/commit graphs and CMD_VERIFY /
@@ -8294,6 +8752,16 @@ struct TP2Runner {
                         std::fprintf(stderr, "ERROR: [TP2] rank%d verify/tree graphs missing after capture\n", r);
                         std::exit(1);
                     }
+                    if (e->enable_sampling) {
+                        if (!e->graph_t1v_dense_s || !e->graph_t1v_sparse_s ||
+                            !e->graph_t2_dense_s  || !e->graph_t2_sparse_s  ||
+                            !e->graph_t4_dense_s  || !e->graph_t4_sparse_s  ||
+                            !e->graph_t6_dense_s  || !e->graph_t6_sparse_s  ||
+                            !e->graph_t8_dense_s  || !e->graph_t8_sparse_s) {
+                            std::fprintf(stderr, "ERROR: [TP2] rank%d verify sampling graphs missing after capture\n", r);
+                            std::exit(1);
+                        }
+                    }
                     for (int n = 0; n < 8; ++n) {
                         if (!e->graph_commit[n] || !e->graph_commit_tree[n]) {
                             std::fprintf(stderr, "ERROR: [TP2] rank%d commit graphs missing after capture\n", r);
@@ -8307,6 +8775,7 @@ struct TP2Runner {
                 std::exit(1);
             }
         }
+        start_workers();
         for (int d = 0; d < 2; ++d) {
             CUDA_CHECK(cudaSetDevice(d));
             size_t free_b = 0, total_b = 0;
@@ -8328,268 +8797,40 @@ struct TP2Runner {
             std::fprintf(stderr, "ERROR: [TP2] generate_spec requires dflash mode\n");
             std::exit(1);
         }
-        if (!h_ctl) {
-            std::fprintf(stderr, "ERROR: [TP2] control slot not allocated\n");
+        if (!h_ctl || !workers_started) {
+            std::fprintf(stderr, "ERROR: [TP2] control slot or persistent workers not initialized\n");
             std::exit(1);
         }
         pf_sec = 0.0; dec_sec = 1e-9; avg_accept = 1.0;
         if (max_new < 1 || prompt_ids.empty()) return {};
         Qwen4IQEngine* r0 = ranks[0];
         Qwen4IQEngine* r1 = ranks[1];
+        const q4_sample::SampleConfig sample_cfg = r0->sample_cfg;
+        if (r1->sample_cfg.temp != sample_cfg.temp ||
+            r1->sample_cfg.top_p != sample_cfg.top_p ||
+            r1->sample_cfg.top_k != sample_cfg.top_k ||
+            r1->sample_cfg.seed != sample_cfg.seed) {
+            std::fprintf(stderr, "ERROR: [TP2] rank0/rank1 sample_cfg mismatch\n");
+            fail_fatal("sample_cfg mismatch");
+        }
+        const bool use_sampling = (r0->enable_sampling && sample_cfg.temp > 0.0f);
+        std::mt19937_64 rng(sample_cfg.seed);
         Tp2DfControl* ctl = h_ctl;
         std::memset(ctl, 0, sizeof(*ctl));
         ctl->inject_skip_commit = -1;  // memset would leave rank0; -1 = none
+        ctl->use_sampling = use_sampling ? 1 : 0;
         const int max_seq = r0->max_seq;
         const int max_verify_T = r0->max_verify_T;
+        active_prompt = &prompt_ids;
 
-        struct PairSync {
-            std::mutex m;
-            std::condition_variable cv;
-            uint64_t gen = 0;
-            uint64_t done[2] = {0, 0};
-            int cmd = 0;
-            bool quit = false;
-        };
-        enum { CMD_NONE = 0, CMD_PREFILL = 1, CMD_DRAFT = 2, CMD_VERIFY = 3, CMD_COMMIT_DRAFT = 4, CMD_RECOVER_PREFILL = 5 };
-        PairSync sync;
-        const std::vector<int64_t>* prompt_ptr = &prompt_ids;
-        std::thread thr[2];
-        for (int r = 0; r < 2; ++r) {
-            thr[r] = std::thread([&, r]() {
-                if (pp2_bind_thread_to_numa_node(nodes[r], r == 0 ? "tp2 rank0" : "tp2 rank1", false) < 0)
-                    std::exit(1);
-                CUDA_CHECK(cudaSetDevice(r));
-                Qwen4IQEngine* e = ranks[r];
-                uint64_t seen = 0;
-                // EXP-013 opt: draft body shared by CMD_DRAFT and the
-                // fused CMD_COMMIT_DRAFT (rank1 only).
-                auto run_draft_body = [&]() {
-                        CUDA_CHECK(cudaMemcpyAsync(e->d_df_anchor, &ctl->anchor, sizeof(int64_t),
-                                                   cudaMemcpyHostToDevice, e->stream));
-                        CUDA_CHECK(cudaMemcpyAsync(e->d_df_ctx_len, &ctl->base_pos, sizeof(int),
-                                                   cudaMemcpyHostToDevice, e->stream));
-                        if (ctl->extra_dirty) {
-                            int n = *e->h_df_num_extra;
-                            if (n > 0)
-                                CUDA_CHECK(cudaMemcpyAsync(e->d_df_extra_tiles, e->h_df_extra_tiles,
-                                                           (size_t)n * sizeof(int),
-                                                           cudaMemcpyHostToDevice, e->stream));
-                            CUDA_CHECK(cudaMemcpyAsync(e->d_df_num_extra, e->h_df_num_extra,
-                                                       sizeof(int), cudaMemcpyHostToDevice, e->stream));
-                        }
-                        {
-                            // EXP-013 fix-1 verification aid (env-gated, off by
-                            // default): print the device-side shortlist staged
-                            // for the first draft of a prompt.
-                            static const bool dbg_extra = []() {
-                                const char* v = std::getenv("Q4SM_TP2_DEBUG_EXTRA");
-                                return v != nullptr && std::strcmp(v, "1") == 0;
-                            }();
-                            if (dbg_extra && ctl->epoch == 0 && e->d_df_num_extra != nullptr) {
-                                CUDA_CHECK(cudaStreamSynchronize(e->stream));
-                                int ndev = -1;
-                                CUDA_CHECK(cudaMemcpy(&ndev, e->d_df_num_extra, sizeof(int),
-                                                      cudaMemcpyDeviceToHost));
-                                int tiles_dev[512];
-                                int nt = (ndev > 0 && ndev <= 512) ? ndev : 0;
-                                if (nt > 0)
-                                    CUDA_CHECK(cudaMemcpy(tiles_dev, e->d_df_extra_tiles,
-                                                          (size_t)nt * sizeof(int),
-                                                          cudaMemcpyDeviceToHost));
-                                std::printf("[TP2][EXTRA] epoch=0 device_num_extra=%d host_num_extra=%d tiles:",
-                                            ndev, e->h_df_num_extra ? *e->h_df_num_extra : -1);
-                                for (int i = 0; i < nt; ++i) std::printf(" %d", tiles_dev[i]);
-                                std::printf("\n");
-                                std::fflush(stdout);
-                            }
-                        }
-                        bool want_leaf = (ctl->leaf_sel_now != 0);
-                        bool use_graph = (e->graph_df_draft != nullptr &&
-                                          e->graph_df_draft_leaf_ok == want_leaf);
-                        e->sm75_leaf_sel_now = want_leaf;
-                        if (use_graph) CUDA_CHECK(cudaGraphLaunch(e->graph_df_draft, e->stream));
-                        else e->dflash2_draft_body(e->d_df_ctx_len, 0);
-                        e->sm75_leaf_sel_now = false;
-                        CUDA_CHECK(cudaMemcpyAsync(ctl->draft_block, e->d_df_block,
-                                                   8 * sizeof(int64_t), cudaMemcpyDeviceToHost, e->stream));
-                        CUDA_CHECK(cudaMemcpyAsync(ctl->verify_len, e->d_df_verify_len,
-                                                   22 * sizeof(int), cudaMemcpyDeviceToHost, e->stream));
-                        CUDA_CHECK(cudaStreamSynchronize(e->stream));
-                };
-                // EXP-013 P0-4 recovery: prefill body shared by CMD_PREFILL
-                // and CMD_RECOVER_PREFILL (re-prefill of the original
-                // prompt; the main loop then deterministically replays
-                // the confirmed windows). Recovery clears the rank err
-                // slot first so the
-                // controller adjudicates only errors from the recovery
-                // prefill itself, not the injected skip-commit error.
-                auto run_prefill_body = [&](bool clear_err) {
-                        if (clear_err)
-                            CUDA_CHECK(cudaMemsetAsync(e->d_tp2_err, 0,
-                                                       2 * sizeof(unsigned long long), e->stream));
-                        e->tp2_prefill_defer_err = true;
-                        int64_t a = e->prefill(*prompt_ptr, nullptr);
-                        e->tp2_prefill_defer_err = false;
-                        ctl->anchor_out[r] = a;
-                        CUDA_CHECK(cudaMemcpy(ctl->errs[r], e->d_tp2_err,
-                                              2 * sizeof(unsigned long long),
-                                              cudaMemcpyDeviceToHost));
-                        CUDA_CHECK(cudaMemcpy(&ctl->seq_after[r], e->d_tp2_cur_seq,
-                                              sizeof(unsigned long long),
-                                              cudaMemcpyDeviceToHost));
-                    };
-                // EXP-013 opt: commit body. do_sync=false when the next
-                // draft is fused on the same stream (single sync at draft end).
-                auto run_commit_body = [&](bool do_sync) {
-                    int n = ctl->n_acc;
-                    bool tree = (ctl->tree != 0);
-                    if (ctl->inject_skip_commit == r) {
-                        // EXP-013 P0-4 fault injection (env-gated): this rank
-                        // skips the commit its peer launches for the same
-                        // window and reports a synthetic exchange error. The
-                        // controller discards the pending window (host state
-                        // was never advanced) and recovers both ranks from
-                        // the last confirmed prefix.
-                        std::fprintf(stderr, "[TP2][INJECT] rank%d SKIPPED commit (epoch=%d n_acc=%d); peer commit launched\n",
-                                     r, ctl->epoch, n);
-                        std::fflush(stderr);
-                        CUDA_CHECK(cudaMemsetAsync(e->d_tp2_err, 1, 1, e->stream));
-                        CUDA_CHECK(cudaMemcpyAsync(ctl->errs[r], e->d_tp2_err,
-                                                   2 * sizeof(unsigned long long),
-                                                   cudaMemcpyDeviceToHost, e->stream));
-                        if (do_sync) CUDA_CHECK(cudaStreamSynchronize(e->stream));
-                        return;
-                    }
-                    if (ctl->inject_skip_commit >= 0 && ctl->inject_skip_commit != r) {
-                        std::fprintf(stderr, "[TP2][INJECT] rank%d commit launched (epoch=%d n_acc=%d); peer skipped; controller will roll both ranks back to the confirmed prefix\n",
-                                     r, ctl->epoch, n);
-                        std::fflush(stderr);
-                    }
-                    if (tree) {
-                        CUDA_CHECK(cudaMemcpyAsync(e->d_commit_path, ctl->cpath,
-                                                   8 * sizeof(int8_t), cudaMemcpyHostToDevice, e->stream));
-                    }
-                    cudaGraphExec_t g = (n >= 1 && n <= 8)
-                        ? (tree ? e->graph_commit_tree[n - 1] : e->graph_commit[n - 1]) : nullptr;
-                    if (e->sm75_eager_verify || g == nullptr)
-                        e->tp2_commit_verify_state_body(n, e->d_pos, 0, tree);
-                    else
-                        CUDA_CHECK(cudaGraphLaunch(g, e->stream));
-                    {
-                        // EXP-013 Part 3 fault injection (env-gated): corrupt
-                        // rank1 err after local commit launch, before reporting.
-                        static const bool inject_c = []() {
-                            const char* v = std::getenv("Q4SM_TP2_INJECT_ERR_AFTER_COMMIT");
-                            return v != nullptr && std::strcmp(v, "1") == 0;
-                        }();
-                        if (inject_c && r == 1)
-                            CUDA_CHECK(cudaMemsetAsync(e->d_tp2_err, 1, 1, e->stream));
-                    }
-                    CUDA_CHECK(cudaMemcpyAsync(ctl->errs[r], e->d_tp2_err,
-                                               2 * sizeof(unsigned long long),
-                                               cudaMemcpyDeviceToHost, e->stream));
-                    if (do_sync) CUDA_CHECK(cudaStreamSynchronize(e->stream));
-                };
-                for (;;) {
-                    int cmd = CMD_NONE;
-                    {
-                        std::unique_lock<std::mutex> lk(sync.m);
-                        sync.cv.wait(lk, [&]() { return sync.quit || sync.gen != seen; });
-                        if (sync.quit) break;
-                        seen = sync.gen;
-                        cmd = sync.cmd;
-                    }
-                    if (cmd == CMD_PREFILL) {
-                        // EXP-013 P1-5: defer the in-prefill err exit to the
-                        // controller; report both err slots and the exchange
-                        // seq so the main thread can adjudicate before issuing
-                        // the anchor (including EOS / max_new=1 early exits).
-                        run_prefill_body(false);
-                    } else if (cmd == CMD_RECOVER_PREFILL) {
-                        // EXP-013 P0-4: re-prefill the original prompt after
-                        // a partial commit (confirmed windows are replayed
-                        // by the main loop); err slot cleared first.
-                        run_prefill_body(true);
-                    } else if (cmd == CMD_DRAFT) {
-                        if (r == 1) run_draft_body();
-                    } else if (cmd == CMD_VERIFY) {
-                        int T = ctl->T_exec;
-                        bool sparse = (ctl->sparse != 0);
-                        bool tree = (ctl->tree != 0);
-                        CUDA_CHECK(cudaMemcpyAsync(e->d_pos, &ctl->base_pos, sizeof(int),
-                                                   cudaMemcpyHostToDevice, e->stream));
-                        CUDA_CHECK(cudaMemcpyAsync(e->d_tok_ids, ctl->tok, 8 * sizeof(int64_t),
-                                                   cudaMemcpyHostToDevice, e->stream));
-                        if (tree) {
-                            CUDA_CHECK(cudaMemcpyAsync(e->d_tree_spec, &ctl->tree_spec,
-                                                       sizeof(TreeSpecIQ), cudaMemcpyHostToDevice, e->stream));
-                        }
-                        cudaGraphExec_t g = nullptr;
-                        if (tree) {
-                            if      (T == 4) g = e->graph_t4_tree_dense;
-                            else if (T == 6) g = e->graph_t6_tree_dense;
-                            else if (T == 8) g = e->graph_t8_tree_dense;
-                        } else if (T == 1) {
-                            g = sparse ? e->graph_t1v_sparse : e->graph_t1v_dense;
-                        } else if (T == 2) {
-                            g = sparse ? e->graph_t2_sparse : e->graph_t2_dense;
-                        } else if (T == 4) {
-                            g = sparse ? e->graph_t4_sparse : e->graph_t4_dense;
-                        } else if (T == 6) {
-                            g = sparse ? e->graph_t6_sparse : e->graph_t6_dense;
-                        } else if (T == 8) {
-                            g = sparse ? e->graph_t8_sparse : e->graph_t8_dense;
-                        }
-                        if (e->sm75_eager_verify || g == nullptr)
-                            e->forward_target_body(T, true, sparse, e->d_pos, 0, true, tree);
-                        else
-                            CUDA_CHECK(cudaGraphLaunch(g, e->stream));
-                        CUDA_CHECK(cudaMemcpyAsync(ctl->verify_ids[r], e->d_out_ids,
-                                                   (size_t)T * sizeof(int64_t), cudaMemcpyDeviceToHost, e->stream));
-                        {
-                            // EXP-013 Part 3 fault injection (env-gated): corrupt
-                            // rank1 err after verify launch, before reporting.
-                            static const bool inject_v = []() {
-                                const char* v = std::getenv("Q4SM_TP2_INJECT_ERR_AFTER_VERIFY");
-                                return v != nullptr && std::strcmp(v, "1") == 0;
-                            }();
-                            if (inject_v && r == 1)
-                                CUDA_CHECK(cudaMemsetAsync(e->d_tp2_err, 1, 1, e->stream));
-                        }
-                        CUDA_CHECK(cudaMemcpyAsync(ctl->errs[r], e->d_tp2_err,
-                                                   2 * sizeof(unsigned long long),
-                                                   cudaMemcpyDeviceToHost, e->stream));
-                        CUDA_CHECK(cudaMemcpyAsync(&ctl->seq_after[r], e->d_tp2_cur_seq,
-                                                   sizeof(unsigned long long),
-                                                   cudaMemcpyDeviceToHost, e->stream));
-                        CUDA_CHECK(cudaStreamSynchronize(e->stream));
-                    } else if (cmd == CMD_COMMIT_DRAFT) {
-                        bool with_draft = (r == 1 && ctl->draft_next != 0);
-                        run_commit_body(!with_draft);
-                        if (with_draft) run_draft_body();
-                    }
-                    {
-                        std::lock_guard<std::mutex> lk(sync.m);
-                        sync.done[r] = seen;
-                        sync.cv.notify_all();
-                    }
-                }
-            });
-        }
         // EXP-013 opt profiling (env-gated, off by default): wall time the
         // main thread spends in each paired phase (worker execution + sync
-        // wakeups), verify split by T_exec. Used to size the COMMIT pause
-        // before fusing COMMIT with the next DRAFT.
+        // wakeups), verify split by T_exec.
         const bool ph_timing = []() {
             const char* v = std::getenv("Q4SM_TP2_PHASE_TIMING");
             return v != nullptr && std::strcmp(v, "1") == 0;
         }();
-        // EXP-013 P0-4 honest partial-commit recovery test (env-gated, off
-        // by default): at window Q4SM_TP2_INJECT_SKIP_COMMIT_WINDOW the
-        // rank Q4SM_TP2_INJECT_SKIP_COMMIT_RANK (default 1) skips its
-        // commit while the peer commits; the controller then discards the
-        // pending window and re-prefills both ranks from the confirmed
-        // prefix instead of exiting.
+        // EXP-013 P0-4 honest partial-commit recovery test (env-gated, off by default).
         const int inject_skip_window = []() {
             const char* v = std::getenv("Q4SM_TP2_INJECT_SKIP_COMMIT_WINDOW");
             return v != nullptr ? std::atoi(v) : -1;
@@ -8599,11 +8840,11 @@ struct TP2Runner {
             return v != nullptr ? std::atoi(v) : 1;
         }();
         bool inject_fired = false;
-        double ph_ms[6] = {0, 0, 0, 0, 0, 0};
-        long ph_n[6] = {0, 0, 0, 0, 0, 0};
+        double ph_ms[8] = {0};
+        long ph_n[8] = {0};
         double ph_verify_T_ms[9] = {0};
         long ph_verify_T_n[9] = {0};
-        long ph_draft_next_n = 0;  // windows whose next draft was fused into commit
+        long ph_draft_next_n = 0;
         auto print_phase_timing = [&]() {
             if (!ph_timing) return;
             auto avg = [&](double s, long n) { return n > 0 ? s / (double)n : 0.0; };
@@ -8622,15 +8863,10 @@ struct TP2Runner {
         };
         auto run_phase = [&](int cmd) -> bool {
             double ph_t0 = ph_timing ? now_sec() : 0.0;
-            std::unique_lock<std::mutex> lk(sync.m);
-            if (sync.quit) return false;
-            sync.cmd = cmd;
-            uint64_t g = ++sync.gen;
-            sync.cv.notify_all();
-            sync.cv.wait(lk, [&]() { return sync.done[0] >= g && sync.done[1] >= g; });
+            if (!dispatch_phase(cmd)) return false;
             if (ph_timing) {
                 double dt_ms = (now_sec() - ph_t0) * 1e3;
-                if (cmd >= 0 && cmd < 6) { ph_ms[cmd] += dt_ms; ph_n[cmd]++; }
+                if (cmd >= 0 && cmd < 8) { ph_ms[cmd] += dt_ms; ph_n[cmd]++; }
                 if (cmd == CMD_VERIFY && ctl->T_exec >= 0 && ctl->T_exec < 9) {
                     ph_verify_T_ms[ctl->T_exec] += dt_ms;
                     ph_verify_T_n[ctl->T_exec]++;
@@ -8639,19 +8875,11 @@ struct TP2Runner {
             }
             return true;
         };
-        auto quit_workers = [&]() {
-            {
-                std::lock_guard<std::mutex> lk(sync.m);
-                sync.quit = true;
-                sync.cv.notify_all();
-            }
-            for (int r = 0; r < 2; ++r) if (thr[r].joinable()) thr[r].join();
-        };
         auto fail_abort = [&](const char* what) {
             std::fprintf(stderr, "ERROR: [TP2] dflash transaction abort: %s (host state held at last confirmed prefix; process exits, no tokens published)\n", what);
             std::fflush(stderr);
-            quit_workers();
-            std::exit(1);
+            active_prompt = nullptr;
+            fail_fatal(what);
         };
         auto check_errs = [&](const char* where) {
             if (ctl->errs[0][0] || ctl->errs[0][1] || ctl->errs[1][0] || ctl->errs[1][1]) {
@@ -8665,7 +8893,7 @@ struct TP2Runner {
         };
 
         auto choose_common_prefix = [&]() {
-            const int common_pos = r0->prefix_cache.common_prefix_pos(r1->prefix_cache, *prompt_ptr,
+            const int common_pos = r0->prefix_cache.common_prefix_pos(r1->prefix_cache, prompt_ids,
                 r0->prefix_cache_resident_ids, r1->prefix_cache_resident_ids);
             r0->forced_prefix_pos = common_pos;
             r1->forced_prefix_pos = common_pos;
@@ -8683,12 +8911,20 @@ struct TP2Runner {
             fail_abort("prefill seq mismatch");
         }
         unsigned long long prefill_seq[2] = {ctl->seq_after[0], ctl->seq_after[1]};
-        int64_t anchor = ctl->anchor_out[0];
-        if (ctl->anchor_out[0] != ctl->anchor_out[1]) {
-            std::fprintf(stderr, "ERROR: [TP2] prefill rank0/rank1 anchor mismatch (%lld vs %lld)\n",
-                         (long long)ctl->anchor_out[0], (long long)ctl->anchor_out[1]);
-            fail_abort("prefill anchor mismatch");
+        int64_t anchor = 0;
+        if (use_sampling) {
+            check_topk_match_or_abort(1, "prefill");
+            anchor = q4_sample::sample_from_dist(
+                q4_sample::build_sample_dist(ctl->topk_v[0], ctl->topk_i[0], sample_cfg), rng);
+        } else {
+            anchor = ctl->anchor_out[0];
+            if (ctl->anchor_out[0] != ctl->anchor_out[1]) {
+                std::fprintf(stderr, "ERROR: [TP2] prefill rank0/rank1 anchor mismatch (%lld vs %lld)\n",
+                             (long long)ctl->anchor_out[0], (long long)ctl->anchor_out[1]);
+                fail_abort("prefill anchor mismatch");
+            }
         }
+        const std::mt19937_64 rng_after_prefill = rng;
         int cur_pos = (int)prompt_ids.size();
         if (r0->cur_pos != cur_pos || r1->cur_pos != cur_pos) {
             std::fprintf(stderr, "ERROR: [TP2] prefill cur_pos mismatch (%d/%d expected %d)\n",
@@ -8705,7 +8941,7 @@ struct TP2Runner {
         hist.push_back(anchor);
         if (stream_tokens) { std::printf("T %lld\n", (long long)anchor); std::fflush(stdout); }
         if (is_stop(anchor) || max_new <= 1) {
-            quit_workers();
+            active_prompt = nullptr;
             print_phase_timing();
             dec_sec = 1e-9; avg_accept = 1.0;
             return out;
@@ -8737,19 +8973,11 @@ struct TP2Runner {
         };
         for (int64_t t : prompt_ids) add_df_extra(t);
         add_df_extra(anchor);
-        // NOTE: do not flush here. flush_df_extra() clears df_extra_dirty and
-        // only stages the tiles in pinned host memory; the loop-top flush sets
-        // ctl->extra_dirty=1 for the CMD_DRAFT H2D. Flushing here and then
-        // zeroing extra_dirty at loop top silently dropped the initial
-        // prompt tiles on device (EXP-013 fix 1).
-        // EXP-013 P0-4 recovery snapshots the initial shortlist so a
-        // deterministic replay rewind restores it exactly.
         const std::vector<int> init_df_extra_tiles = df_extra_tiles;
         const std::unordered_set<int> init_df_extra_tile_set = df_extra_tile_set;
         bool replaying = false;
         std::vector<int64_t> replay_saved_out;
 
-        const bool use_sampling = false;
         const bool use_prompt_lookup = false;
         const bool leaf_bc = r1->is_sm75 && (r1->sm75_verify_T <= 0) && !r1->sm75_teach_mode &&
                              (r1->sm75_leaf_mode >= 1) && r1->has_dflash &&
@@ -8759,9 +8987,6 @@ struct TP2Runner {
         const char* ctrace_env = std::getenv("Q4SM_TP2_DF_TRACE");
         const bool ctl_trace = ctrace_env && !std::strcmp(ctrace_env, "1");
         int steps = 0, total_acc = 0;
-        // P0-4 recovery rewinds steps/total_acc; snapshot the engine-side
-        // window counters too so TP2_DFLASH2_STATS stays on the same
-        // confirmed-steps basis (failed + replayed windows not double counted).
         uint64_t stat_conf_T0[9];
         for (int t = 0; t < 9; ++t) stat_conf_T0[t] = r1->sm75_conf_T_counts[t];
         const uint64_t stat_leaf0 = r1->sm75_leaf_steps;
@@ -8772,12 +8997,15 @@ struct TP2Runner {
         int sm75_cur_T = (r1->sm75_verify_T <= 0) ? 4 : 8;
         double sm75_acc_ema = 0.0;
         int sm75_adapt_steps = 0;
-        // EXP-013 P1-5: seed prev_seq from the prefill snapshot so the first
-        // verify window's +122 meeting delta is checked like every other.
         unsigned long long prev_seq[2] = {prefill_seq[0], prefill_seq[1]};
         double td0 = now_sec();
-        bool have_draft = false;  // draft already computed by fused CMD_COMMIT_DRAFT
+        bool have_draft = false;
         while ((int)out.size() < max_new && cur_pos + 1 < max_seq) {
+#if defined(SIGUSR1)
+            // Cancel strictly on the controller thread between complete paired
+            // phases so both ranks never diverge mid-exchange (no deadlock/timeout).
+            if (!replaying && q4_cancel_pending()) break;
+#endif
             if (!have_draft) {
                 ctl->extra_dirty = 0;
                 flush_df_extra();
@@ -8885,12 +9113,16 @@ struct TP2Runner {
                 }
             }
             int64_t verify_ids[8] = {0,0,0,0,0,0,0,0};
-            for (int k = 0; k < T_exec; ++k) {
-                verify_ids[k] = ctl->verify_ids[0][k];
-                if (ctl->verify_ids[0][k] != ctl->verify_ids[1][k]) {
-                    std::fprintf(stderr, "ERROR: [TP2] verify ID mismatch row %d: rank0=%lld rank1=%lld\n",
-                                 k, (long long)ctl->verify_ids[0][k], (long long)ctl->verify_ids[1][k]);
-                    fail_abort("verify ID mismatch");
+            if (use_sampling) {
+                check_topk_match_or_abort(T_exec, "verify");
+            } else {
+                for (int k = 0; k < T_exec; ++k) {
+                    verify_ids[k] = ctl->verify_ids[0][k];
+                    if (ctl->verify_ids[0][k] != ctl->verify_ids[1][k]) {
+                        std::fprintf(stderr, "ERROR: [TP2] verify ID mismatch row %d: rank0=%lld rank1=%lld\n",
+                                     k, (long long)ctl->verify_ids[0][k], (long long)ctl->verify_ids[1][k]);
+                        fail_abort("verify ID mismatch");
+                    }
                 }
             }
             int8_t h_cpath[8] = {0, 1, 2, 3, 4, 5, 6, 7};
@@ -8927,12 +9159,30 @@ struct TP2Runner {
                 if (side_acc) r1->sm75_leaf_side_accepted_steps++;
                 r1->sm75_leaf_side_accepted_nodes += (uint64_t)side_nodes_acc;
             } else {
+                // Linear verification: exact 1-RNG-call-per-token sampling when
+                // use_sampling is true so TP2 dflash2 matches TP2 nospec 0-diff
+                // for the same (temp, top_p, top_k, seed).
                 n_acc = 1;
-                for (int k = 0; k < T_use; ++k) {
-                    emitted[k] = verify_ids[k];
-                    if (is_stop(emitted[k])) break;
-                    if (k + 1 < T_use && verify_ids[k] == draft_blk[k + 1]) n_acc++;
-                    else break;
+                if (use_sampling) {
+                    for (int k = 0; k < T_use; ++k) {
+                        auto dist = q4_sample::build_sample_dist(
+                            ctl->topk_v[0] + (size_t)k * q4_sample::SAMPLE_TOPK,
+                            ctl->topk_i[0] + (size_t)k * q4_sample::SAMPLE_TOPK,
+                            sample_cfg
+                        );
+                        int64_t pred = q4_sample::sample_from_dist(dist, rng);
+                        emitted[k] = pred;
+                        if (is_stop(pred)) break;
+                        if (k + 1 < T_use && pred == draft_blk[k + 1]) n_acc++;
+                        else break;
+                    }
+                } else {
+                    for (int k = 0; k < T_use; ++k) {
+                        emitted[k] = verify_ids[k];
+                        if (is_stop(emitted[k])) break;
+                        if (k + 1 < T_use && verify_ids[k] == draft_blk[k + 1]) n_acc++;
+                        else break;
+                    }
                 }
             }
             bool stop_flag = is_stop(emitted[n_acc - 1]);
@@ -9040,29 +9290,40 @@ struct TP2Runner {
                                  (unsigned long long)ctl->seq_after[1]);
                     fail_abort("recover seq mismatch");
                 }
-                if (ctl->anchor_out[0] != ctl->anchor_out[1]) {
-                    std::fprintf(stderr, "ERROR: [TP2] recover anchor mismatch rank0=%lld rank1=%lld\n",
-                                 (long long)ctl->anchor_out[0], (long long)ctl->anchor_out[1]);
-                    fail_abort("recover anchor mismatch");
+                int64_t rec_anchor = 0;
+                if (use_sampling) {
+                    check_topk_match_or_abort(1, "recover-prefill");
+                    std::mt19937_64 rec_rng(sample_cfg.seed);
+                    rec_anchor = q4_sample::sample_from_dist(
+                        q4_sample::build_sample_dist(ctl->topk_v[0], ctl->topk_i[0], sample_cfg),
+                        rec_rng);
+                } else {
+                    if (ctl->anchor_out[0] != ctl->anchor_out[1]) {
+                        std::fprintf(stderr, "ERROR: [TP2] recover anchor mismatch rank0=%lld rank1=%lld\n",
+                                     (long long)ctl->anchor_out[0], (long long)ctl->anchor_out[1]);
+                        fail_abort("recover anchor mismatch");
+                    }
+                    rec_anchor = ctl->anchor_out[0];
                 }
                 if (r0->cur_pos != (int)prompt_ids.size() || r1->cur_pos != (int)prompt_ids.size()) {
                     std::fprintf(stderr, "ERROR: [TP2] recover cur_pos mismatch (%d/%d expected %zu)\n",
                                  r0->cur_pos, r1->cur_pos, prompt_ids.size());
                     fail_abort("recover cur_pos mismatch");
                 }
-                if (ctl->anchor_out[0] != replay_saved_out[0]) {
+                if (rec_anchor != replay_saved_out[0]) {
                     std::fprintf(stderr, "ERROR: [TP2] recover anchor_out=%lld != initial anchor=%lld\n",
-                                 (long long)ctl->anchor_out[0], (long long)replay_saved_out[0]);
+                                 (long long)rec_anchor, (long long)replay_saved_out[0]);
                     fail_abort("recover anchor_out mismatch");
                 }
                 std::fprintf(stderr, "[TP2][RECOVER] both ranks restored from confirmed prefix; replay prefill anchor_out=%lld initial_anchor=%lld match=%d seq=[%llu,%llu]; deterministic replay of %zu confirmed token(s), then live generation\n",
-                             (long long)ctl->anchor_out[0], (long long)replay_saved_out[0],
-                             (int)(ctl->anchor_out[0] == replay_saved_out[0]),
+                             (long long)rec_anchor, (long long)replay_saved_out[0],
+                             (int)(rec_anchor == replay_saved_out[0]),
                              (unsigned long long)ctl->seq_after[0],
                              (unsigned long long)ctl->seq_after[1],
                              replay_saved_out.size());
                 std::fflush(stderr);
                 // Rewind host state to just-after-initial-prefill.
+                rng = rng_after_prefill;
                 anchor = replay_saved_out[0];
                 out.clear();
                 out.push_back(anchor);
@@ -9195,7 +9456,7 @@ struct TP2Runner {
             fail_abort("recover replay incomplete");
         }
         double dec_end = now_sec();
-        quit_workers();
+        active_prompt = nullptr;
         print_phase_timing();
         dec_sec = dec_end - td0;
         avg_accept = (steps > 0) ? ((double)total_acc / steps) : 1.0;
@@ -9204,43 +9465,146 @@ struct TP2Runner {
         return out;
     }
 
-    struct PromptRes {
-        double pf_sec = 0.0, dec_sec = 0.0;
-        std::vector<int64_t> out;
-    };
-
     void run_prompt(const std::vector<int64_t>& prompt, int max_new,
                     const std::vector<int64_t>& stop_ids, double& pf_sec, double& dec_sec,
-                    std::vector<int64_t>& out) {
-        const int common_pos = ranks[0]->prefix_cache.common_prefix_pos(ranks[1]->prefix_cache, prompt,
-            ranks[0]->prefix_cache_resident_ids, ranks[1]->prefix_cache_resident_ids);
-        ranks[0]->forced_prefix_pos = common_pos;
-        ranks[1]->forced_prefix_pos = common_pos;
-        PromptRes res[2];
-        std::thread thr[2];
-        for (int r = 0; r < 2; ++r) {
-            thr[r] = std::thread([&, r]() {
-                if (pp2_bind_thread_to_numa_node(nodes[r], r == 0 ? "tp2 rank0" : "tp2 rank1", false) < 0)
-                    std::exit(1);
-                CUDA_CHECK(cudaSetDevice(r));
-                res[r].out = ranks[r]->generate_nospec(prompt, max_new, stop_ids,
-                                                       res[r].pf_sec, res[r].dec_sec, false);
-            });
-        }
-        thr[0].join();
-        thr[1].join();
-        if (res[0].out != res[1].out) {
-            size_t n = std::min(res[0].out.size(), res[1].out.size());
-            size_t first = 0;
-            while (first < n && res[0].out[first] == res[1].out[first]) ++first;
-            std::fprintf(stderr, "ERROR: [TP2] rank0/rank1 output mismatch at index %zu "
-                                 "(len %zu/%zu)\n", first, res[0].out.size(), res[1].out.size());
-            std::fflush(stderr);
+                    std::vector<int64_t>& out, bool stream_tokens = false) {
+        if (!h_ctl || !workers_started) {
+            std::fprintf(stderr, "ERROR: [TP2] control slot or persistent workers not initialized\n");
             std::exit(1);
         }
-        out = res[0].out;
-        pf_sec = res[0].pf_sec;
-        dec_sec = res[0].dec_sec;
+        pf_sec = 0.0;
+        dec_sec = 1e-9;
+        out.clear();
+        if (max_new < 1 || prompt.empty()) return;
+
+        Qwen4IQEngine* r0 = ranks[0];
+        Qwen4IQEngine* r1 = ranks[1];
+        const int common_pos = r0->prefix_cache.common_prefix_pos(r1->prefix_cache, prompt,
+            r0->prefix_cache_resident_ids, r1->prefix_cache_resident_ids);
+        r0->forced_prefix_pos = common_pos;
+        r1->forced_prefix_pos = common_pos;
+        const q4_sample::SampleConfig sample_cfg = r0->sample_cfg;
+        if (r1->sample_cfg.temp != sample_cfg.temp ||
+            r1->sample_cfg.top_p != sample_cfg.top_p ||
+            r1->sample_cfg.top_k != sample_cfg.top_k ||
+            r1->sample_cfg.seed != sample_cfg.seed) {
+            std::fprintf(stderr, "ERROR: [TP2] rank0/rank1 sample_cfg mismatch\n");
+            fail_fatal("sample_cfg mismatch");
+        }
+        const bool use_sampling = (r0->enable_sampling && sample_cfg.temp > 0.0f);
+        std::mt19937_64 rng(sample_cfg.seed);
+        Tp2DfControl* ctl = h_ctl;
+        std::memset(ctl, 0, sizeof(*ctl));
+        ctl->inject_skip_commit = -1;
+        ctl->use_sampling = use_sampling ? 1 : 0;
+        ctl->record_pf_event = 1;
+        active_prompt = &prompt;
+
+        auto fail_abort = [&](const char* what) {
+            std::fprintf(stderr, "ERROR: [TP2] nospec abort: %s\n", what);
+            std::fflush(stderr);
+            active_prompt = nullptr;
+            fail_fatal(what);
+        };
+        auto check_errs = [&](const char* where) {
+            if (ctl->errs[0][0] || ctl->errs[0][1] || ctl->errs[1][0] || ctl->errs[1][1]) {
+                std::fprintf(stderr, "ERROR: [TP2] exchange failure/timeout at %s "
+                                     "(r0=%llu/%llu r1=%llu/%llu)\n",
+                             where, ctl->errs[0][0], ctl->errs[0][1],
+                             ctl->errs[1][0], ctl->errs[1][1]);
+                std::fflush(stderr);
+                fail_abort(where);
+            }
+        };
+
+        double t0 = now_sec();
+        if (!dispatch_phase(CMD_PREFILL)) {
+            active_prompt = nullptr;
+            return;
+        }
+        pf_sec = now_sec() - t0;
+        check_errs("nospec-prefill");
+        if (ctl->seq_after[0] != ctl->seq_after[1]) {
+            std::fprintf(stderr, "ERROR: [TP2] nospec prefill seq mismatch rank0=%llu rank1=%llu\n",
+                         (unsigned long long)ctl->seq_after[0],
+                         (unsigned long long)ctl->seq_after[1]);
+            fail_abort("nospec prefill seq mismatch");
+        }
+        unsigned long long prev_seq[2] = {ctl->seq_after[0], ctl->seq_after[1]};
+        int64_t tok = 0;
+        if (use_sampling) {
+            check_topk_match_or_abort(1, "nospec-prefill");
+            tok = q4_sample::sample_from_dist(
+                q4_sample::build_sample_dist(ctl->topk_v[0], ctl->topk_i[0], sample_cfg), rng);
+        } else {
+            if (ctl->anchor_out[0] != ctl->anchor_out[1]) {
+                std::fprintf(stderr, "ERROR: [TP2] nospec prefill anchor mismatch (%lld vs %lld)\n",
+                             (long long)ctl->anchor_out[0], (long long)ctl->anchor_out[1]);
+                fail_abort("nospec prefill anchor mismatch");
+            }
+            tok = ctl->anchor_out[0];
+        }
+        int cur_pos = (int)prompt.size();
+        if (r0->cur_pos != cur_pos || r1->cur_pos != cur_pos) {
+            std::fprintf(stderr, "ERROR: [TP2] nospec prefill cur_pos mismatch (%d/%d expected %d)\n",
+                         r0->cur_pos, r1->cur_pos, cur_pos);
+            fail_abort("nospec prefill cur_pos mismatch");
+        }
+
+        out.reserve(max_new);
+        auto is_stop = [&](int64_t t) {
+            return std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end();
+        };
+        out.push_back(tok);
+        if (stream_tokens) { std::printf("T %lld\n", (long long)tok); std::fflush(stdout); }
+        if (is_stop(tok) || max_new <= 1) {
+            active_prompt = nullptr;
+            dec_sec = 1e-9;
+            return;
+        }
+
+        double td0 = now_sec();
+        const int max_seq = r0->max_seq;
+        while ((int)out.size() < max_new && cur_pos + 1 < max_seq) {
+#if defined(SIGUSR1)
+            if (q4_cancel_pending()) break;
+#endif
+            ctl->tok[0] = tok;
+            ctl->base_pos = cur_pos;
+            ctl->sparse = (cur_pos + 1 > 2051) ? 1 : 0;
+            if (!dispatch_phase(CMD_NOSPEC_STEP)) break;
+            check_errs("nospec-decode");
+            if (ctl->seq_after[0] != ctl->seq_after[1] ||
+                ctl->seq_after[0] - prev_seq[0] != 122 ||
+                ctl->seq_after[1] - prev_seq[1] != 122) {
+                std::fprintf(stderr, "ERROR: [TP2] nospec seq delta mismatch "
+                                     "rank0=%llu rank1=%llu (expected +122)\n",
+                             (unsigned long long)(ctl->seq_after[0] - prev_seq[0]),
+                             (unsigned long long)(ctl->seq_after[1] - prev_seq[1]));
+                fail_abort("nospec seq delta mismatch");
+            }
+            prev_seq[0] = ctl->seq_after[0];
+            prev_seq[1] = ctl->seq_after[1];
+            if (use_sampling) {
+                check_topk_match_or_abort(1, "nospec-decode");
+                tok = q4_sample::sample_from_dist(
+                    q4_sample::build_sample_dist(ctl->topk_v[0], ctl->topk_i[0], sample_cfg), rng);
+            } else {
+                if (ctl->verify_ids[0][0] != ctl->verify_ids[1][0]) {
+                    std::fprintf(stderr, "ERROR: [TP2] nospec decode ID mismatch: rank0=%lld rank1=%lld\n",
+                                 (long long)ctl->verify_ids[0][0], (long long)ctl->verify_ids[1][0]);
+                    fail_abort("nospec decode ID mismatch");
+                }
+                tok = ctl->verify_ids[0][0];
+            }
+            cur_pos += 1;
+            r0->cur_pos = r1->cur_pos = cur_pos;
+            out.push_back(tok);
+            if (stream_tokens) { std::printf("T %lld\n", (long long)tok); std::fflush(stdout); }
+            if (is_stop(tok)) break;
+        }
+        active_prompt = nullptr;
+        dec_sec = now_sec() - td0;
     }
 };
 
@@ -9603,8 +9967,12 @@ int main(int argc, char** argv) {
             return tp2_fail("--tp2 does not support --cvec");
         if (profile_step || !dump_prof.empty() || !dump_logits.empty())
             return tp2_fail("--tp2 does not support profiling/logits dumps");
-        if (allow_sampling || sample_cfg.temp != 0.0f)
-            return tp2_fail("--tp2 requires greedy temp=0 (sampling unsupported)");
+        if (!std::isfinite(sample_cfg.temp) || sample_cfg.temp < 0.0f)
+            return tp2_fail("--tp2 --temp must be finite and >= 0");
+        if (!std::isfinite(sample_cfg.top_p) || sample_cfg.top_p < 0.0f || sample_cfg.top_p > 1.0f)
+            return tp2_fail("--tp2 --top-p must be finite and in [0, 1]");
+        if (sample_cfg.top_k < 0)
+            return tp2_fail("--tp2 --top-k must be >= 0");
         if (kv_mode != 1)
             return tp2_fail("--tp2 requires --kv int8");
         if (max_seq != 65536)
@@ -9627,7 +9995,7 @@ int main(int argc, char** argv) {
             e->df_conf_thresh = 0.0f;
             e->disable_wy = no_wy;
             e->force_embed_uva = embed_uva;
-            e->enable_sampling = false;
+            e->enable_sampling = allow_sampling;
             e->sample_cfg = sample_cfg;
             e->tp2_mode = true;
             e->tp2_rank = rank;
@@ -9664,97 +10032,196 @@ int main(int argc, char** argv) {
                     tp2_dflash ? "dflash2" : "nospec", (int)runner.p2p_enabled);
         std::fflush(stdout);
         std::vector<int64_t> tp2_stop_ids = parse_i64_csv(stop_str);
-
         if (serve_stdin) {
-            // TP2's paired controller is the single persistent-worker endpoint:
-            // prompt reconstruction happens once here, then both ranks receive
-            // the same complete token vector and choose one common cache depth.
-            std::printf("CAPS delta_prompt\nREADY\n");
+            const auto default_sample = s0->sample_cfg;
+            auto greedy_sample = default_sample;
+            greedy_sample.temp = 0.0f;
+            s0->sample_cfg = greedy_sample;
+            s1->sample_cfg = greedy_sample;
+            std::vector<int64_t> w_ids = {9707, 1879};
+            double wp = 0.0, wd = 0.0, wa = 1.0;
+            std::vector<int64_t> w_out;
+            runner.run_prompt(w_ids, 4, tp2_stop_ids, wp, wd, w_out, false);
+            if (tp2_dflash) {
+                runner.generate_spec(w_ids, 8, tp2_stop_ids, wp, wd, wa, false);
+            }
+            runner.spec_steps = 0;
+            runner.spec_acc = 0;
+            for (int t = 0; t < 9; ++t) s1->sm75_conf_T_counts[t] = 0;
+            s1->sm75_leaf_steps = 0;
+            s1->sm75_leaf_tree_steps = 0;
+            s1->sm75_leaf_side_selected = 0;
+            s1->sm75_leaf_side_accepted_steps = 0;
+            s1->sm75_leaf_side_accepted_nodes = 0;
+            s0->sample_cfg = default_sample;
+            s1->sample_cfg = default_sample;
+#if defined(SIGUSR1)
+            std::signal(SIGUSR1, q4_on_cancel_signal);
+            std::printf("CAPS cancel_sigusr1 delta_prompt\n");
+            std::fflush(stdout);
+#else
+            std::printf("CAPS delta_prompt\n");
+            std::fflush(stdout);
+#endif
+            std::printf("READY\n");
             std::fflush(stdout);
             std::vector<int64_t> last_prompt_ids;
-            std::string request_line;
-            while (std::getline(std::cin, request_line)) {
-                if (!request_line.empty() && request_line.back() == '\r') request_line.pop_back();
-                if (request_line.empty()) continue;
-                if (request_line == "QUIT") break;
-                std::istringstream iss(request_line);
-                std::string cmd, req_mode, stops_text, ids_text, crc_text;
-                int req_max_new = 0;
-                size_t delta_len = 0;
-                uint32_t delta_crc = 0;
-                if (!(iss >> cmd >> req_mode >> req_max_new >> stops_text)) {
-                    std::printf("ERR bad_request\n"); std::fflush(stdout); continue;
+            std::string line;
+            while (std::getline(std::cin, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.empty()) continue;
+                if (line == "QUIT") break;
+                std::istringstream iss(line);
+                std::string cmd, req_mode, req_stops_str, req_ids_str, crc_text;
+                int req_max_new = 512;
+                size_t delta_prefix_len = 0;
+                uint32_t delta_prefix_crc = 0;
+                bool is_delta_prompt = false;
+                s0->sample_cfg = default_sample;
+                s1->sample_cfg = default_sample;
+                if (!(iss >> cmd)) {
+                    std::printf("ERR bad_request\n");
+                    std::fflush(stdout);
+                    continue;
                 }
-                const bool is_delta = cmd == "GEN_D";
-                if (cmd != "GEN" && !is_delta) {
-                    std::printf("ERR sampling_unsupported_tp2\n"); std::fflush(stdout); continue;
-                }
-                if (is_delta) {
-                    unsigned long long plen = 0;
-                    try {
-                        if (!(iss >> plen >> crc_text >> ids_text)) throw std::runtime_error("bad delta request");
-                        delta_len = (size_t)plen;
-                        delta_crc = (uint32_t)std::stoul(crc_text, nullptr, 16);
-                    } catch (...) {
-                        std::printf("ERR bad_request\n"); std::fflush(stdout); continue;
+                if (cmd == "GEN_S" || cmd == "GEN_DS") {
+                    is_delta_prompt = cmd == "GEN_DS";
+                    float r_temp = 0.0f, r_top_p = 1.0f;
+                    int r_top_k = 0;
+                    uint64_t r_seed = 42ULL;
+                    if (!(iss >> req_mode >> req_max_new >> r_temp >> r_top_p >> r_top_k >> r_seed >> req_stops_str)) {
+                        std::printf("ERR bad_request\n");
+                        std::fflush(stdout);
+                        continue;
                     }
-                } else if (!(iss >> ids_text)) {
-                    std::printf("ERR bad_request\n"); std::fflush(stdout); continue;
-                }
-                const bool req_df = req_mode == "dflash2" || req_mode == "hybrid";
-                if ((req_mode != "nospec" && !req_df) || (req_df && !tp2_dflash)) {
-                    std::printf("ERR unsupported_mode_tp2\n"); std::fflush(stdout); continue;
-                }
-                std::vector<int64_t> req_prompt;
-                std::string perr;
-                bool valid = true;
-                if (is_delta) {
-                    std::vector<int64_t> suffix;
-                    if (ids_text != "-" && !parse_i64_csv_strict(ids_text, suffix, perr)) valid = false;
-                    if (valid && !reconstruct_delta_prompt(last_prompt_ids, delta_len, delta_crc, suffix, req_prompt)) {
-                        std::printf("ERR prefix_mismatch\n"); std::fflush(stdout); continue;
+                    if (is_delta_prompt) {
+                        unsigned long long plen = 0;
+                        try {
+                            if (!(iss >> plen >> crc_text >> req_ids_str)) throw std::runtime_error("bad delta header");
+                            delta_prefix_len = (size_t)plen;
+                            delta_prefix_crc = (uint32_t)std::stoul(crc_text, nullptr, 16);
+                        } catch (...) {
+                            std::printf("ERR bad_request\n");
+                            std::fflush(stdout);
+                            continue;
+                        }
+                    } else if (!(iss >> req_ids_str)) {
+                        std::printf("ERR bad_request\n");
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    if (!std::isfinite(r_temp) || r_temp < 0.0f ||
+                        !std::isfinite(r_top_p) || r_top_p < 0.0f || r_top_p > 1.0f ||
+                        r_top_k < 0) {
+                        std::printf("ERR bad_sample_params\n");
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    if (r_temp > 0.0f && !s0->enable_sampling) {
+                        std::printf("ERR sampling_requires_allow_sampling\n");
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    q4_sample::SampleConfig sc;
+                    sc.temp = r_temp;
+                    sc.top_p = r_top_p;
+                    sc.top_k = r_top_k;
+                    sc.seed = r_seed;
+                    s0->sample_cfg = sc;
+                    s1->sample_cfg = sc;
+                } else if (cmd == "GEN" || cmd == "GEN_D") {
+                    is_delta_prompt = cmd == "GEN_D";
+                    if (!(iss >> req_mode >> req_max_new >> req_stops_str)) {
+                        std::printf("ERR bad_request\n");
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    if (is_delta_prompt) {
+                        unsigned long long plen = 0;
+                        try {
+                            if (!(iss >> plen >> crc_text >> req_ids_str)) throw std::runtime_error("bad delta header");
+                            delta_prefix_len = (size_t)plen;
+                            delta_prefix_crc = (uint32_t)std::stoul(crc_text, nullptr, 16);
+                        } catch (...) {
+                            std::printf("ERR bad_request\n");
+                            std::fflush(stdout);
+                            continue;
+                        }
+                    } else if (!(iss >> req_ids_str)) {
+                        std::printf("ERR bad_request\n");
+                        std::fflush(stdout);
+                        continue;
                     }
                 } else {
-                    valid = parse_i64_csv_strict(ids_text, req_prompt, perr);
+                    std::printf("ERR bad_request\n");
+                    std::fflush(stdout);
+                    continue;
                 }
-                if (!valid || !validate_prompt_ids(req_prompt, max_seq, VOCAB_SIZE, perr)) {
-                    std::printf("ERR bad_prompt %s\n", perr.c_str()); std::fflush(stdout); continue;
+                if (req_mode != "nospec" && !(req_mode == "dflash2" && tp2_dflash)) {
+                    std::printf("ERR unsupported_mode_tp2\n");
+                    std::fflush(stdout);
+                    continue;
                 }
-                if (req_max_new < 1) {
-                    std::printf("ERR bad_max_new\n"); std::fflush(stdout); continue;
-                }
-                const int avail = max_seq - (int)req_prompt.size() - 16;
-                if (avail < 1) {
-                    std::printf("ERR prompt_too_long %zu %d\n", req_prompt.size(), max_seq);
-                    std::fflush(stdout); continue;
-                }
-                if (req_max_new > avail) req_max_new = avail;
-                std::vector<int64_t> req_stops = tp2_stop_ids;
-                if (stops_text != "-") {
-                    if (!parse_i64_csv_strict(stops_text, req_stops, perr)) {
-                        std::printf("ERR bad_stop_ids %s\n", perr.c_str()); std::fflush(stdout); continue;
+                std::vector<int64_t> req_prompt;
+                {
+                    std::string perr;
+                    bool valid = true;
+                    if (is_delta_prompt) {
+                        std::vector<int64_t> suffix;
+                        if (req_ids_str != "-" && !parse_i64_csv_strict(req_ids_str, suffix, perr)) valid = false;
+                        if (valid && !reconstruct_delta_prompt(last_prompt_ids, delta_prefix_len,
+                                                               delta_prefix_crc, suffix, req_prompt)) {
+                            std::printf("ERR prefix_mismatch\n");
+                            std::fflush(stdout);
+                            continue;
+                        }
+                    } else {
+                        valid = parse_i64_csv_strict(req_ids_str, req_prompt, perr);
+                    }
+                    if (!valid || !validate_prompt_ids(req_prompt, s0->max_seq, VOCAB_SIZE, perr)) {
+                        std::printf("ERR bad_prompt %s\n", perr.c_str());
+                        std::fflush(stdout);
+                        continue;
                     }
                 }
                 last_prompt_ids = req_prompt;
+                int avail = s0->max_seq - (int)req_prompt.size() - 16;
+                if (avail < 1) {
+                    std::printf("ERR prompt_too_long %zu %d\n", req_prompt.size(), s0->max_seq);
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (req_max_new < 1) {
+                    std::printf("ERR bad_max_new %d\n", req_max_new);
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (req_max_new > avail) req_max_new = avail;
+                std::vector<int64_t> req_stops = tp2_stop_ids;
+                if (req_stops_str != "-") {
+                    std::string perr;
+                    if (!parse_i64_csv_strict(req_stops_str, req_stops, perr)) {
+                        std::printf("ERR bad_stop_ids %s\n", perr.c_str());
+                        std::fflush(stdout);
+                        continue;
+                    }
+                }
                 double pf_s = 1e-9, dec_s = 1e-9, avg_acc = 1.0;
                 std::vector<int64_t> out;
-                if (req_df) {
-                    out = runner.generate_spec(req_prompt, req_max_new, req_stops,
-                                               pf_s, dec_s, avg_acc, true);
+#if defined(SIGUSR1)
+                g_q4_cancel_req = 0;  // clear any late SIGUSR1 from the previous request
+#endif
+                if (req_mode == "nospec" || !tp2_dflash) {
+                    runner.run_prompt(req_prompt, req_max_new, req_stops, pf_s, dec_s, out, true);
                 } else {
-                    runner.run_prompt(req_prompt, req_max_new, req_stops, pf_s, dec_s, out);
+                    out = runner.generate_spec(req_prompt, req_max_new, req_stops, pf_s, dec_s, avg_acc, true);
                 }
-                if (!req_df && !out.empty()) {
-                    std::printf("T ");
-                    for (size_t i = 0; i < out.size(); ++i)
-                        std::printf("%s%lld", i ? "," : "", (long long)out[i]);
-                    std::printf("\n");
-                }
-                const double pf_tps = pf_s > 0.0 ? (double)req_prompt.size() / pf_s : 0.0;
-                const double dec_tps = out.size() > 1 && dec_s > 0.0 ? (double)(out.size() - 1) / dec_s : 0.0;
+                double pf_tps = (pf_s > 0.0) ? ((double)req_prompt.size() / pf_s) : 0.0;
+                double dec_tps = (out.size() > 1 && dec_s > 0.0) ? ((double)(out.size() - 1) / dec_s) : 0.0;
                 std::printf("DONE %zu %.1f %.1f %.3f\n", out.size(), pf_tps, dec_tps, avg_acc);
                 std::fflush(stdout);
             }
+            runner.stop_workers();
             return 0;
         }
 
@@ -9862,6 +10329,7 @@ int main(int argc, char** argv) {
                         (int)(e1->d_df_lm_q4 != nullptr));
             std::fflush(stdout);
         }
+        runner.stop_workers();
         return 0;
     }
 
