@@ -260,6 +260,44 @@ def probe_gpu_memory() -> Dict[str, Any]:
         return {}
 
 
+def detect_nvidia_gpus() -> List[Tuple[str, str, int, int, int]]:
+    """Return visible NVIDIA GPUs as (index, name, vram_mb, cc_major, cc_minor) without mutating os.environ."""
+    try:
+        lines = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,name,memory.total,compute_cap",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip().splitlines()
+        all_gpus: List[Tuple[str, str, int, int, int]] = []
+        for ln in lines:
+            parts = [p.strip() for p in ln.split(",")]
+            if len(parts) >= 4:
+                cc_parts = parts[3].split(".")
+                cc_maj = int(cc_parts[0])
+                cc_min = int(cc_parts[1]) if len(cc_parts) > 1 else 0
+                all_gpus.append((parts[0], parts[1], int(float(parts[2])), cc_maj, cc_min))
+        if not all_gpus:
+            return []
+        cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+        if cvd == "-1":
+            return []
+        if cvd and cvd != "all":
+            by_idx = {g[0]: g for g in all_gpus}
+            vis: List[Tuple[str, str, int, int, int]] = []
+            for tok in cvd.split(","):
+                idx = tok.strip()
+                if idx in by_idx:
+                    vis.append(by_idx[idx])
+            return vis
+        return all_gpus
+    except Exception:
+        return []
+
+
 def detect_nvidia_gpu() -> Tuple[str, int, int]:
     """Return (gpu_name, vram_mb, sm_major) respecting CUDA_VISIBLE_DEVICES (or highest-VRAM GPU)."""
     try:
@@ -324,6 +362,43 @@ def _exe(path: Path) -> Path:
     return path
 
 
+def _resolve_track_model(models_dir: Path, track: str) -> Optional[Path]:
+    """Resolve model pack path for a track, including fork Q6/Q8 filenames and layouts."""
+    candidates: Dict[str, List[Path]] = {
+        "ud_q6_k": [
+            models_dir / "ud_q6_k" / "qwen4_q6.q4iq",
+            models_dir / "q6_k" / "qwen4_q6.q4iq",
+            models_dir / "qwen4_q6.q4iq",
+        ],
+        "q8_0": [
+            models_dir / "q8_0" / "qwen4_q8_0.q4iq",
+            models_dir / "qwen4_q8_0.q4iq",
+        ],
+        "ud_iq4_xs": [models_dir / "ud_iq4_xs" / "qwen4_ud_iq4xs.q4iq"],
+        "iq3_xxs": [models_dir / "iq3_xxs" / "qwen4_iq.q4iq"],
+        "nvfp4": [models_dir / "nvfp4" / "qwen4_gpu.q4b"],
+    }
+    for p in candidates.get(track, []):
+        if p.exists():
+            return p
+    return None
+
+
+def _resolve_shared_iq_asset(models_dir: Path, track: str, filename: str) -> Path:
+    """Resolve shared IQ asset (PLE GGUF / DFlash2 pack) across fork and upstream layouts."""
+    subdirs: List[str] = [track]
+    if track == "ud_q6_k":
+        subdirs.append("q6_k")
+    for s in ("iq3_xxs", "ud_iq4_xs", "q8_0", ""):
+        if s not in subdirs:
+            subdirs.append(s)
+    for sub in subdirs:
+        cand = (models_dir / sub / filename) if sub else (models_dir / filename)
+        if cand.exists():
+            return cand
+    return models_dir / "iq3_xxs" / filename
+
+
 def build_default_engine_cmd(
     repo_root: Path,
     models_dir: Path,
@@ -332,9 +407,13 @@ def build_default_engine_cmd(
     max_seq: Optional[int],
     kv_mode: Optional[str],
     expert_profile: Optional[str],
+    tp2: bool = False,
+    decode_mode: Optional[str] = None,
 ) -> Tuple[List[str], str]:
-    """Auto-detect binary, weights, KV precision, and 12 GB / 16 GB expert profile."""
+    """Auto-detect binary, weights, KV precision, TP2 (2x sm_75), and 12 GB / 16 GB expert profile."""
     if sys.platform == "darwin" or track == "metal":
+        if tp2:
+            raise ValueError("--tp2 is not supported on Metal")
         chip, mem_gb = detect_apple_silicon()
         metal_bin = repo_root / "qwen4_fast_metal"
         if not metal_bin.exists():
@@ -363,28 +442,71 @@ def build_default_engine_cmd(
         desc = f"metal iq3_xxs (kv={kv}, max_seq={seq}, chip={chip} {mem_gb} GB)"
         return cmd, desc
 
-    gpu_name, vram_mb, cc_major = detect_nvidia_gpu()
+    # Call detect_nvidia_gpus() before detect_nvidia_gpu() so multi-GPU/TP2 paths
+    # never trip over detect_nvidia_gpu()'s CUDA_VISIBLE_DEVICES mutation.
+    gpus = detect_nvidia_gpus()
+    two_sm75 = len(gpus) == 2 and all((g[3], g[4]) == (7, 5) for g in gpus)
+    if tp2:
+        if not two_sm75:
+            raise ValueError(f"--tp2 requires exactly 2 visible sm_75 GPUs (found {len(gpus)}: {gpus})")
+        gpu_name = f"2x {gpus[0][1]}"
+        vram_mb = min(gpus[0][2], gpus[1][2])
+        cc_major = gpus[0][3]
+    elif two_sm75:
+        gpu_name = f"2x {gpus[0][1]}"
+        vram_mb = min(gpus[0][2], gpus[1][2])
+        cc_major = gpus[0][3]
+    else:
+        gpu_name, vram_mb, cc_major = detect_nvidia_gpu()
+
     nvfp4_bin = _exe(repo_root / "qwen4_fast")
     iq_bin = _exe(repo_root / "qwen4_fast_iq")
 
+    auto_tp2 = False
     if track == "auto":
-        nvfp4_weights = models_dir / "nvfp4" / "qwen4_gpu.q4b"
-        ud_iq4_weights = models_dir / "ud_iq4_xs" / "qwen4_ud_iq4xs.q4iq"
-        iq_weights = models_dir / "iq3_xxs" / "qwen4_iq.q4iq"
-        if cc_major >= 12 and vram_mb >= 28000 and nvfp4_bin.exists() and nvfp4_weights.exists():
-            track = "nvfp4"
-        elif vram_mb >= 22000 and iq_bin.exists() and ud_iq4_weights.exists():
+        nvfp4_weights = _resolve_track_model(models_dir, "nvfp4")
+        q6_weights = _resolve_track_model(models_dir, "ud_q6_k")
+        q8_weights = _resolve_track_model(models_dir, "q8_0")
+        ud_iq4_weights = _resolve_track_model(models_dir, "ud_iq4_xs")
+        iq_weights = _resolve_track_model(models_dir, "iq3_xxs")
+        can_auto_tp2 = (
+            two_sm75
+            and iq_bin.exists()
+            and (max_seq is None or max_seq == 65536)
+            and (kv_mode is None or kv_mode == "int8")
+        )
+        if can_auto_tp2 and q6_weights is not None:
+            track = "ud_q6_k"
+            auto_tp2 = True
+        elif can_auto_tp2 and q8_weights is not None:
+            track = "q8_0"
+            auto_tp2 = True
+        elif can_auto_tp2 and ud_iq4_weights is not None:
             track = "ud_iq4_xs"
-        elif iq_bin.exists() and iq_weights.exists():
+            auto_tp2 = True
+        elif can_auto_tp2 and iq_weights is not None:
             track = "iq3_xxs"
-        elif iq_bin.exists() and ud_iq4_weights.exists():
+            auto_tp2 = True
+        elif cc_major >= 12 and vram_mb >= 28000 and nvfp4_bin.exists() and nvfp4_weights is not None:
+            track = "nvfp4"
+        elif vram_mb >= 22000 and iq_bin.exists() and ud_iq4_weights is not None:
             track = "ud_iq4_xs"
-        elif nvfp4_bin.exists() and nvfp4_weights.exists():
+        elif iq_bin.exists() and iq_weights is not None:
+            track = "iq3_xxs"
+        elif iq_bin.exists() and ud_iq4_weights is not None:
+            track = "ud_iq4_xs"
+        elif nvfp4_bin.exists() and nvfp4_weights is not None:
             track = "nvfp4"
         else:
             track = "ud_iq4_xs" if vram_mb >= 22000 else "iq3_xxs"
 
+    use_tp2 = tp2 or auto_tp2 or (track in ("ud_q6_k", "q8_0") and two_sm75)
+    if track in ("ud_q6_k", "q8_0") and not use_tp2:
+        raise ValueError(f"track {track!r} requires --tp2 on 2 visible sm_75 GPUs")
+
     if track == "nvfp4":
+        if use_tp2:
+            raise ValueError("--tp2 is not supported on track nvfp4")
         binary = nvfp4_bin
         if not binary.exists():
             raise FileNotFoundError(f"Engine binary not found: {binary}. Run deploy.sh / deploy.ps1 first.")
@@ -406,6 +528,41 @@ def build_default_engine_cmd(
     binary = iq_bin
     if not binary.exists():
         raise FileNotFoundError(f"Engine binary not found: {binary}. Run deploy.sh / deploy.ps1 first.")
+
+    if use_tp2:
+        seq = max_seq if max_seq is not None else 65536
+        kv = kv_mode if kv_mode is not None else "int8"
+        if seq != 65536:
+            raise ValueError(f"--tp2 requires --max-seq 65536 (got {seq})")
+        if kv != "int8":
+            raise ValueError(f"--tp2 requires --kv int8 (got {kv!r})")
+        dm = decode_mode or "dflash2"
+        if dm == "hybrid":
+            dm = "dflash2"
+        if dm not in ("dflash2", "nospec"):
+            raise ValueError(f"--tp2 supports decode mode dflash2 or nospec (got {dm!r})")
+        model_path = _resolve_track_model(models_dir, track)
+        if model_path is None:
+            raise FileNotFoundError(f"Model pack not found for track {track!r} under {models_dir}")
+        ple_path = _resolve_shared_iq_asset(models_dir, track, "Qwen4-35B-A3B-ngram-IQ4_NL.gguf")
+        dflash_path = _resolve_shared_iq_asset(models_dir, track, "dflash2_q4.q4iq")
+        cmd = [
+            str(binary),
+            "--model", str(model_path),
+            "--ple-gguf", str(ple_path),
+        ]
+        if dm == "dflash2":
+            cmd.extend(["--dflash", str(dflash_path)])
+        cmd.extend([
+            "--tp2",
+            "--mode", dm,
+            "--max-seq", str(seq),
+            "--kv", kv,
+            "--serve-stdin",
+        ])
+        desc = f"{track} tp2 ({dm}, kv={kv}, max_seq={seq}, gpu={gpu_name or '2x sm_75'})"
+        return cmd, desc
+
     is_ud_iq4 = (track == "ud_iq4_xs")
     seq = max_seq or (32768 if (0 < vram_mb < 11000) else 65536)
     if kv_mode:
@@ -3646,7 +3803,8 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
     ap.add_argument("--models-dir", default=None, help="Directory containing downloaded weights & tokenizer-compat (auto-detects ~/.qwen4_fast/models or ./models)")
     ap.add_argument("--tokenizer", default=None, help="Override tokenizer path (default: <models-dir>/tokenizer-compat)")
-    ap.add_argument("--track", choices=["auto", "nvfp4", "ud_iq4_xs", "iq3_xxs", "metal"], default="auto", help="Weight track")
+    ap.add_argument("--track", choices=["auto", "nvfp4", "ud_q6_k", "q8_0", "ud_iq4_xs", "iq3_xxs", "metal"], default="auto", help="Weight track")
+    ap.add_argument("--tp2", action="store_true", help="Run tensor-parallel TP2 across 2 visible sm_75 GPUs (kv=int8, max_seq=65536)")
     ap.add_argument("--fp6", action="store_true", help="Use --fp6 (Zero-Loss default on Blackwell)")
     ap.add_argument("--fp4", action="store_true", help="Use --fp4 (Max Speed on Blackwell)")
     ap.add_argument("--max-seq", type=int, default=None, help="Context window limit (e.g. 65536, 262144)")
@@ -3691,23 +3849,28 @@ def main() -> None:
     if args.models_dir:
         models_dir = Path(os.path.expanduser(args.models_dir)).resolve()
     else:
-        if args.track in ("nvfp4", "ud_iq4_xs", "iq3_xxs"):
+        if args.track in ("nvfp4", "ud_q6_k", "q8_0", "ud_iq4_xs", "iq3_xxs"):
             cand_tracks = [args.track]
         elif args.track == "metal":
             cand_tracks = ["iq3_xxs"]
         else:
             cand_tracks = ["iq3_xxs"]
             if sys.platform != "darwin":
-                _, vm, cm = detect_nvidia_gpu()
-                if cm >= 12 and vm >= 28000:
-                    cand_tracks = ["nvfp4", "ud_iq4_xs", "iq3_xxs"]
-                elif vm >= 22000:
-                    cand_tracks = ["ud_iq4_xs", "iq3_xxs"]
+                gpus = detect_nvidia_gpus()
+                two_sm75 = len(gpus) == 2 and all((g[3], g[4]) == (7, 5) for g in gpus)
+                if two_sm75:
+                    cand_tracks = ["ud_q6_k", "q8_0", "ud_iq4_xs", "iq3_xxs"]
+                else:
+                    _, vm, cm = detect_nvidia_gpu()
+                    if cm >= 12 and vm >= 28000:
+                        cand_tracks = ["nvfp4", "ud_iq4_xs", "iq3_xxs"]
+                    elif vm >= 22000:
+                        cand_tracks = ["ud_iq4_xs", "iq3_xxs"]
         models_dir = (repo_root / "models").resolve()
         found = False
         for ct in cand_tracks:
             for c in (Path.home() / ".qwen4_fast" / "models", repo_root / "models", Path.home() / "qwen4_fast" / "models"):
-                if (c / ct).exists() and (c / "tokenizer-compat" / "tokenizer.json").exists():
+                if (_resolve_track_model(c, ct) is not None or (c / ct).exists()) and (c / "tokenizer-compat" / "tokenizer.json").exists():
                     models_dir = c.resolve()
                     found = True
                     break
@@ -3736,6 +3899,8 @@ def main() -> None:
             max_seq=args.max_seq,
             kv_mode=args.kv,
             expert_profile=args.expert_profile,
+            tp2=args.tp2,
+            decode_mode=args.mode,
         )
 
     eff_max_seq = 65536
@@ -3747,7 +3912,18 @@ def main() -> None:
     eff_track = args.track
     if eff_track == "auto":
         bd = backend_desc.lower()
-        eff_track = "metal" if "metal" in bd else ("nvfp4" if "nvfp4" in bd else ("ud_iq4_xs" if "ud_iq4_xs" in bd else "iq3_xxs"))
+        if "metal" in bd:
+            eff_track = "metal"
+        elif "nvfp4" in bd:
+            eff_track = "nvfp4"
+        elif "ud_q6_k" in bd:
+            eff_track = "ud_q6_k"
+        elif "q8_0" in bd:
+            eff_track = "q8_0"
+        elif "ud_iq4_xs" in bd:
+            eff_track = "ud_iq4_xs"
+        else:
+            eff_track = "iq3_xxs"
 
     # Reserve the TCP port BEFORE loading 15-45 GiB weights into VRAM!
     class _ReuseHTTPServer(ThreadingHTTPServer):
@@ -3800,8 +3976,15 @@ def main() -> None:
         except Exception:
             eff_pc_slots = 0
 
+    worker_mode = args.mode
+    if "--tp2" in cmd:
+        if "--mode" in cmd and cmd.index("--mode") + 1 < len(cmd):
+            worker_mode = cmd[cmd.index("--mode") + 1]
+        elif worker_mode == "hybrid":
+            worker_mode = "dflash2"
+
     try:
-        worker = EngineWorker(cmd, default_mode=args.mode, sampling_enabled=sampling_enabled)
+        worker = EngineWorker(cmd, default_mode=worker_mode, sampling_enabled=sampling_enabled)
     except Exception:
         httpd.server_close()
         raise
@@ -3855,7 +4038,7 @@ def main() -> None:
         f"  Telemetry: {ui_url}/v1/telemetry\n"
         f"  Model ID : {args.model_id}\n"
         f"  Backend  : {backend_desc}\n"
-        f"  Context  : {eff_max_seq:,} tok · Mode: {args.mode} · reasoning={args.reasoning_effort}\n"
+        f"  Context  : {eff_max_seq:,} tok · Mode: {worker_mode} · reasoning={args.reasoning_effort}\n"
         f"  Sampling : {samp_desc}\n"
         + (f"  Cache    : HybridPrefixCache ({eff_pc_slots} slots)\n" if eff_pc_slots > 0 else "")
         + (f"  Thinking : budget {ctx.thinking_budget:,} tok per reply, then a forced close\n" if ctx.thinking_budget > 0 else "")
