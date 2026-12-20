@@ -266,34 +266,46 @@ def detect_nvidia_gpus() -> List[Tuple[str, str, int, int, int]]:
         lines = subprocess.check_output(
             [
                 "nvidia-smi",
-                "--query-gpu=index,name,memory.total,compute_cap",
+                "--query-gpu=index,name,memory.total,compute_cap,uuid",
                 "--format=csv,noheader,nounits",
             ],
             text=True,
             stderr=subprocess.DEVNULL,
         ).strip().splitlines()
-        all_gpus: List[Tuple[str, str, int, int, int]] = []
+        all_rows: List[Tuple[Tuple[str, str, int, int, int], str]] = []
         for ln in lines:
             parts = [p.strip() for p in ln.split(",")]
             if len(parts) >= 4:
                 cc_parts = parts[3].split(".")
                 cc_maj = int(cc_parts[0])
                 cc_min = int(cc_parts[1]) if len(cc_parts) > 1 else 0
-                all_gpus.append((parts[0], parts[1], int(float(parts[2])), cc_maj, cc_min))
-        if not all_gpus:
+                uuid_str = parts[4] if len(parts) >= 5 else ""
+                all_rows.append(((parts[0], parts[1], int(float(parts[2])), cc_maj, cc_min), uuid_str))
+        if not all_rows:
             return []
         cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
         if cvd == "-1":
             return []
         if cvd and cvd != "all":
-            by_idx = {g[0]: g for g in all_gpus}
+            by_idx = {g[0]: g for g, _ in all_rows}
             vis: List[Tuple[str, str, int, int, int]] = []
-            for tok in cvd.split(","):
-                idx = tok.strip()
-                if idx in by_idx:
-                    vis.append(by_idx[idx])
+            for raw_tok in cvd.split(","):
+                tok = raw_tok.strip()
+                if not tok:
+                    continue
+                if tok in by_idx:
+                    vis.append(by_idx[tok])
+                elif tok.lower().startswith("gpu-"):
+                    tok_l = tok.lower()
+                    exact = [g for g, u in all_rows if u.lower() == tok_l]
+                    if len(exact) == 1:
+                        vis.append(exact[0])
+                    else:
+                        pref = [g for g, u in all_rows if u.lower().startswith(tok_l)]
+                        if len(pref) == 1:
+                            vis.append(pref[0])
             return vis
-        return all_gpus
+        return [g for g, _ in all_rows]
     except Exception:
         return []
 
@@ -384,12 +396,23 @@ def _resolve_track_model(models_dir: Path, track: str) -> Optional[Path]:
     return None
 
 
+def _resolve_worker_mode(cmd: List[str], requested_mode: str) -> str:
+    """Resolve effective EngineWorker default_mode, matching engine_iq.cu TP2 defaults."""
+    if "--tp2" in cmd:
+        if "--mode" in cmd and cmd.index("--mode") + 1 < len(cmd):
+            m = cmd[cmd.index("--mode") + 1]
+            return "dflash2" if m == "hybrid" else m
+        # Match engine_iq.cu default when --tp2 --serve-stdin omits --mode.
+        return "nospec"
+    return requested_mode
+
+
 def _resolve_shared_iq_asset(models_dir: Path, track: str, filename: str) -> Path:
     """Resolve shared IQ asset (PLE GGUF / DFlash2 pack) across fork and upstream layouts."""
     subdirs: List[str] = [track]
     if track == "ud_q6_k":
         subdirs.append("q6_k")
-    for s in ("iq3_xxs", "ud_iq4_xs", "q8_0", ""):
+    for s in ("iq3_xxs", "ud_iq4_xs", "q8_0", "ud_q6_k", "q6_k", ""):
         if s not in subdirs:
             subdirs.append(s)
     for sub in subdirs:
@@ -1116,6 +1139,8 @@ class EngineWorker:
         ending with ('done', stats_dict) or raising RuntimeError on ERR.
         """
         use_mode = mode or self.default_mode
+        if "--tp2" in self.cmd and use_mode == "hybrid":
+            use_mode = "dflash2"
         stops_csv = ",".join(str(x) for x in stop_ids) if stop_ids else "-"
         eff_seed = int(seed) if seed is not None else (int.from_bytes(os.urandom(8), "little") & ((1 << 63) - 1))
 
@@ -3976,12 +4001,7 @@ def main() -> None:
         except Exception:
             eff_pc_slots = 0
 
-    worker_mode = args.mode
-    if "--tp2" in cmd:
-        if "--mode" in cmd and cmd.index("--mode") + 1 < len(cmd):
-            worker_mode = cmd[cmd.index("--mode") + 1]
-        elif worker_mode == "hybrid":
-            worker_mode = "dflash2"
+    worker_mode = _resolve_worker_mode(cmd, args.mode)
 
     try:
         worker = EngineWorker(cmd, default_mode=worker_mode, sampling_enabled=sampling_enabled)

@@ -51,7 +51,33 @@ class TestDetectNvidiaGpus(unittest.TestCase):
 
     def test_cvd_minus_one_returns_empty(self):
         with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "-1"}, clear=False):
-            with self._mock_output("0, Quadro RTX 6000, 24576, 7.5\n"):
+            with self._mock_output("0, Quadro RTX 6000, 24576, 7.5, GPU-aaaa-1111\n"):
+                self.assertEqual(serve.detect_nvidia_gpus(), [])
+
+    def test_cvd_uuid_full_and_prefix_selectors(self):
+        smi = (
+            "0, Quadro RTX 6000, 24576, 7.5, GPU-11111111-aaaa-bbbb-cccc-000000000001\n"
+            "1, Quadro RTX 6000, 24576, 7.5, GPU-22222222-aaaa-bbbb-cccc-000000000002\n"
+            "2, NVIDIA RTX 5090, 32768, 12.0, GPU-33333333-aaaa-bbbb-cccc-000000000003\n"
+        )
+        with mock.patch.dict(
+            os.environ,
+            {"CUDA_VISIBLE_DEVICES": "GPU-22222222,GPU-11111111-aaaa-bbbb-cccc-000000000001"},
+            clear=False,
+        ):
+            with self._mock_output(smi):
+                gpus = serve.detect_nvidia_gpus()
+        self.assertEqual(
+            gpus,
+            [
+                ("1", "Quadro RTX 6000", 24576, 7, 5),
+                ("0", "Quadro RTX 6000", 24576, 7, 5),
+            ],
+        )
+
+        # Ambiguous UUID prefix must not select arbitrary GPUs.
+        with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "GPU-"}, clear=False):
+            with self._mock_output(smi):
                 self.assertEqual(serve.detect_nvidia_gpus(), [])
 
 
@@ -206,6 +232,29 @@ class TestServeTp2CommandBuilder(unittest.TestCase):
                 serve._resolve_shared_iq_asset(models, "q8_0", "dflash2_q4.q4iq"),
                 df,
             )
+            # Q8 must also find shared assets stored under ud_q6_k/ or q6_k/.
+            df.unlink()
+            q6_df = models / "q6_k" / "dflash2_q4.q4iq"
+            q6_df.write_bytes(b"q6-df")
+            self.assertEqual(
+                serve._resolve_shared_iq_asset(models, "q8_0", "dflash2_q4.q4iq"),
+                q6_df,
+            )
+            (models / "ud_q6_k").mkdir()
+            udq6_ple = models / "ud_q6_k" / "Qwen4-35B-A3B-ngram-IQ4_NL.gguf"
+            udq6_ple.write_bytes(b"udq6-ple")
+            ple.unlink()
+            self.assertEqual(
+                serve._resolve_shared_iq_asset(models, "q8_0", "Qwen4-35B-A3B-ngram-IQ4_NL.gguf"),
+                udq6_ple,
+            )
+
+    def test_resolve_worker_mode_matches_engine_tp2_default(self):
+        self.assertEqual(serve._resolve_worker_mode(["./qwen4_fast_iq", "--tp2", "--serve-stdin"], "hybrid"), "nospec")
+        self.assertEqual(serve._resolve_worker_mode(["./qwen4_fast_iq", "--tp2", "--mode", "dflash2"], "hybrid"), "dflash2")
+        self.assertEqual(serve._resolve_worker_mode(["./qwen4_fast_iq", "--tp2", "--mode", "nospec"], "hybrid"), "nospec")
+        self.assertEqual(serve._resolve_worker_mode(["./qwen4_fast_iq", "--tp2", "--mode", "hybrid"], "hybrid"), "dflash2")
+        self.assertEqual(serve._resolve_worker_mode(["./qwen4_fast_iq", "--serve-stdin"], "hybrid"), "hybrid")
 
     def test_engine_worker_sends_dflash2_and_honors_caps_cancel(self):
         with tempfile.TemporaryDirectory() as td:
@@ -238,6 +287,7 @@ class TestServeTp2CommandBuilder(unittest.TestCase):
                     [1, 2, 3],
                     max_new=4,
                     stop_ids=[248046],
+                    mode="hybrid",
                     temperature=0.7,
                     top_p=0.95,
                     top_k=20,
