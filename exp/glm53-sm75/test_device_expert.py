@@ -9,11 +9,18 @@ from q8 import Q8, Stage, s24
 def compare(name, actual, expected):
     if actual.shape != expected.shape or actual.dtype != expected.dtype:
         raise AssertionError(f"{name}: incompatible buffers")
-    dtype = np.uint32 if actual.dtype == np.float32 else np.uint8
+    if actual.dtype == np.float32:
+        if not (np.isfinite(actual).all() and np.isfinite(expected).all()):
+            bad = ~(np.isfinite(actual) & np.isfinite(expected))
+            at = tuple(int(i) for i in np.argwhere(bad)[0])
+            raise AssertionError(f"non-finite {name}{at}: E={expected[at]!r} D={actual[at]!r}")
+        dtype = np.uint32
+    else:
+        dtype = np.uint8
     diff = actual.view(dtype) != expected.view(dtype)
     if diff.any():
         at = tuple(int(i) for i in np.argwhere(diff)[0])
-        raise AssertionError(f"first divergence {name}{at}: E={actual[at]!r} D={expected[at]!r}, "
+        raise AssertionError(f"first divergence {name}{at}: E={expected[at]!r} D={actual[at]!r}, "
                              f"{diff.sum()} mismatches")
 
 

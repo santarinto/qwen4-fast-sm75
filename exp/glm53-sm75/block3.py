@@ -246,6 +246,10 @@ def external(path, stage, got, ids):
     report["indexer_score"] = float(np.linalg.norm(active-ref)/np.linalg.norm(ref))
     if not np.isfinite(list(report.values())).all():
         raise ValueError("invalid external comparison")
+    for key, rel in report.items():
+        # Same relative-L2 bound as parity.compare.
+        if rel > 1e-4:
+            raise ValueError(f"{key}: relative L2 {rel}")
     ext_ids = read_dump(path, "ffn_moe_topk-3", "<i4").reshape(ids.shape)
     # Isolate routing from GGML activation quantization in previous projections.
     normalized = read_dump(path, "ffn_norm-3").reshape(len(ids), -1)

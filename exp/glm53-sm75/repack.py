@@ -11,6 +11,20 @@ import numpy as np
 from s24 import Model, GGML_INFO, MAX_CONTEXT
 
 
+_LIB = None
+
+
+def _stile():
+    global _LIB
+    if _LIB is None:
+        lib = ct.CDLL(str(Path(__file__).with_name("libstile.so")))
+        buf = np.ctypeslib.ndpointer(np.uint8, flags="C_CONTIGUOUS")
+        lib.repack.argtypes = [ct.c_int]*3 + [buf, buf]
+        lib.repack.restype = ct.c_int
+        _LIB = lib
+    return _LIB
+
+
 def tile(raw, kind, rows, cols):
     return _tile_array(raw, kind, rows, cols).tobytes()
 
@@ -20,13 +34,13 @@ def _tile_array(raw, kind, rows, cols):
         raise ValueError("unsupported S24 matrix")
     pitch = cols // 256 * GGML_INFO[kind][2]
     src = np.frombuffer(raw, np.uint8).reshape(rows, pitch)
-    dst = np.empty_like(src)
-    lib = ct.CDLL(str(Path(__file__).with_name("libstile.so")))
-    buf = np.ctypeslib.ndpointer(np.uint8, flags="C_CONTIGUOUS")
-    lib.repack.argtypes = [ct.c_int]*3 + [buf, buf]
-    if lib.repack(kind, rows, cols, src, dst):
-        raise RuntimeError("repack failed")
-    return dst
+    try:
+        dst = np.empty_like(src)
+        if _stile().repack(kind, rows, cols, src, dst):
+            raise RuntimeError("repack failed")
+        return dst
+    finally:
+        del src
 
 
 class ExpertCache:

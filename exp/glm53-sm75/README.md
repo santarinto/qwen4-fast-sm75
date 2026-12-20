@@ -6,6 +6,22 @@ assigned GPU and collects the results once per active rank per layer. It
 restores top-8 order before summing. In a one-step trace, grouping reduced
 expert result copies from 336 to 83. The strict 5+1, code and text checks passed.
 
+## Reference build
+
+The CPU oracle and probes are built against an external llama.cpp checkout.
+The tested reference is `ggml-org/llama.cpp` `1.1.1-dev` (ggml `1.2.0`),
+commit `ab5ff2f` as recorded in the build metadata (`LLAMA_COMMIT` /
+`GGML_COMMIT`). That tree provides the GLM-specific GGML operators used by
+q8_ops.cpp: `ggml_swiglu_clamp`, `ggml_argsort_top_k`, `ggml_scale_bias`,
+`ggml_dsv4_hc_comb`, `ggml_dsv4_hc_pre`, `ggml_dsv4_hc_post` and
+`ggml_gated_delta_net_ext`.
+
+Select it before building with `LLAMA_CPP=/path/to/llama.cpp bash build-ref.sh`
+(an older or unrelated checkout will not compile). The script checks for the
+required operators and exits with an explicit error if they are missing.
+`build-ref.sh` writes `.ref/bin`, and `make q8` links `q8_ops.so` against those
+libraries.
+
 ## Short request
 
 Both engines used the same three Maya-S24 shards, two Quadro RTX 6000 GPUs,

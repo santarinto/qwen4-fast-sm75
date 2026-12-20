@@ -177,7 +177,8 @@ class NumericTests(unittest.TestCase):
                 got = candidate.run(ids)
                 compare(ref, got)
                 prefix = candidate.run(ids[:2])
-                np.testing.assert_array_equal(got["out"][:2], prefix["out"])
+                # NumPy/OpenBLAS GEMM may accumulate differently for 2 vs 5 rows.
+                np.testing.assert_allclose(got["out"][:2], prefix["out"], rtol=1e-5, atol=1e-6)
                 self.assertGreater(np.linalg.norm(got["state"]), 0)
                 self.assertFalse(np.allclose(got["out"][0], got["out"][-1]))
                 for name, array in candidate.run(ids).items():
