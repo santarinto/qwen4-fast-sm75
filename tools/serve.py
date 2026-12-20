@@ -4047,14 +4047,14 @@ def main() -> None:
             and not args.tp2
             and args.track == "auto"
             and " tp2 (" in backend_desc
-            and eff_track not in ("ud_q6_k", "q8_0")
         )
         if not can_fallback_single:
             httpd.server_close()
             raise
-        print(f"[serve] Auto-TP2 startup failed ({e}); retrying single-GPU backend...", flush=True)
+        fb_cmd: Optional[List[str]] = None
+        fb_desc = ""
         try:
-            cmd, backend_desc = build_default_engine_cmd(
+            cand_cmd, cand_desc = build_default_engine_cmd(
                 repo_root=repo_root,
                 models_dir=models_dir,
                 track=args.track,
@@ -4066,6 +4066,17 @@ def main() -> None:
                 decode_mode=args.mode,
                 allow_auto_tp2=False,
             )
+            fb_model = Path(cand_cmd[cand_cmd.index("--model") + 1]) if "--model" in cand_cmd else None
+            if fb_model is None or fb_model.exists():
+                fb_cmd, fb_desc = cand_cmd, cand_desc
+        except (FileNotFoundError, ValueError):
+            fb_cmd = None
+        if fb_cmd is None:
+            httpd.server_close()
+            raise
+        print(f"[serve] Auto-TP2 startup failed ({e}); retrying single-GPU backend...", flush=True)
+        try:
+            cmd, backend_desc = fb_cmd, fb_desc
             if sampling_enabled and "--allow-sampling" not in cmd and "--temp" not in cmd:
                 cmd.append("--allow-sampling")
             if eff_pc_slots > 0 and "--prefix-cache-slots" not in cmd and "--no-prefix-cache" not in cmd:

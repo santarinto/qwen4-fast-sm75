@@ -363,6 +363,65 @@ class TestServeTp2CommandBuilder(unittest.TestCase):
             finally:
                 w.stop()
 
+    def test_auto_tp2_q6_falls_back_to_single_gpu_when_available(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, models = self._make_fake_repo(Path(td))
+            (repo / "tools").mkdir()
+            (repo / "tools" / "serve.py").write_text("", encoding="utf-8")
+            (models / "q6_k").mkdir()
+            (models / "q6_k" / "qwen4_q6.q4iq").write_bytes(b"q6")
+            (models / "ud_iq4_xs").mkdir()
+            (models / "ud_iq4_xs" / "qwen4_ud_iq4xs.q4iq").write_bytes(b"iq4")
+
+            def run_main(argv, side_effect):
+                launched = []
+                fake_w = mock.MagicMock()
+                fake_w.cancel_supported = True
+
+                def fake_worker(cmd, **_kw):
+                    launched.append(list(cmd))
+                    res = side_effect[len(launched) - 1]
+                    if isinstance(res, Exception):
+                        raise res
+                    return fake_w if res is None else res
+
+                def fake_init(self, addr, _handler):
+                    self.server_address = addr
+                    self.daemon_threads = True
+
+                with mock.patch.object(serve, "__file__", str(repo / "tools" / "serve.py")), \
+                     mock.patch.object(sys, "platform", "linux"), \
+                     mock.patch.object(sys, "argv", ["serve.py", "--models-dir", str(models), "--tokenizer", str(models), *argv]), \
+                     mock.patch.object(serve, "detect_nvidia_gpus", return_value=self.TWO_SM75), \
+                     mock.patch.object(serve.ThreadingHTTPServer, "__init__", fake_init), \
+                     mock.patch.object(serve.ThreadingHTTPServer, "serve_forever", return_value=None), \
+                     mock.patch.object(serve.ThreadingHTTPServer, "server_close", return_value=None), \
+                     mock.patch.object(serve, "load_qwen4_tokenizer", return_value=mock.MagicMock()), \
+                     mock.patch.object(serve, "EngineWorker", side_effect=fake_worker):
+                    serve.main()
+                return launched
+
+            # 1) track=auto with Q6 + UD_IQ4_XS retries single-GPU UD_IQ4_XS.
+            launched = run_main([], [RuntimeError("no p2p"), None])
+            self.assertEqual(len(launched), 2)
+            self.assertIn("--tp2", launched[0])
+            self.assertEqual(Path(launched[0][launched[0].index("--model") + 1]), models / "q6_k" / "qwen4_q6.q4iq")
+            self.assertNotIn("--tp2", launched[1])
+            self.assertEqual(Path(launched[1][launched[1].index("--model") + 1]), models / "ud_iq4_xs" / "qwen4_ud_iq4xs.q4iq")
+
+            # 2) Explicit --track ud_q6_k stays fatal (no single-GPU retry).
+            with self.assertRaisesRegex(RuntimeError, "no p2p"):
+                run_main(["--track", "ud_q6_k"], [RuntimeError("no p2p")])
+
+            # 3) Explicit --tp2 stays fatal (no single-GPU retry).
+            with self.assertRaisesRegex(RuntimeError, "no p2p"):
+                run_main(["--tp2"], [RuntimeError("no p2p")])
+
+            # 4) track=auto with ONLY Q6 (no single-GPU pack) re-raises original TP2 error.
+            (models / "ud_iq4_xs" / "qwen4_ud_iq4xs.q4iq").unlink()
+            with self.assertRaisesRegex(RuntimeError, "no p2p"):
+                run_main([], [RuntimeError("no p2p")])
+
 
 if __name__ == "__main__":
     unittest.main()
