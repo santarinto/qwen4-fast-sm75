@@ -88,11 +88,14 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--cuda",action="store_true")
     p.add_argument("--resident-dense", action="store_true", help="preload dense projections on both CUDA ranks")
+    p.add_argument("--expert-cache-mib", type=int, default=0, help="RAM for packed experts with --resident-dense")
     p.add_argument("--probe",type=Path,default=Path("six"))
     p.add_argument("files",nargs="+")
     args = p.parse_args()
+    if args.expert_cache_mib < 0 or (args.expert_cache_mib and not args.resident_dense):
+        p.error("expert cache requires --resident-dense and a nonnegative size")
     with s24.Model(args.files) as model:
         backend = Q8(args.cuda)
         if args.resident_dense:
-            backend.load_dense(model)
+            backend.load_dense(model, args.expert_cache_mib << 20)
         print(json.dumps(parity(model,backend,args.probe),indent=2))

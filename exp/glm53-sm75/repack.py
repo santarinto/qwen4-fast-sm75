@@ -3,6 +3,7 @@ import argparse
 import ctypes as ct
 import hashlib
 import json
+from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
@@ -11,6 +12,10 @@ from s24 import Model, GGML_INFO, MAX_CONTEXT
 
 
 def tile(raw, kind, rows, cols):
+    return _tile_array(raw, kind, rows, cols).tobytes()
+
+
+def _tile_array(raw, kind, rows, cols):
     if kind not in (16, 18, 22) or cols not in (2048, 4096) or rows <= 0 or rows % 16:
         raise ValueError("unsupported S24 matrix")
     pitch = cols // 256 * GGML_INFO[kind][2]
@@ -21,7 +26,58 @@ def tile(raw, kind, rows, cols):
     lib.repack.argtypes = [ct.c_int]*3 + [buf, buf]
     if lib.repack(kind, rows, cols, src, dst):
         raise RuntimeError("repack failed")
-    return dst.tobytes()
+    return dst
+
+
+class ExpertCache:
+    """Single-model LRU of complete STile triples. Budget counts packed bytes."""
+
+    def __init__(self, model, capacity):
+        if capacity <= 0:
+            raise ValueError("expected a positive expert cache size")
+        self.model = model
+        self.capacity = capacity
+        self._slots = OrderedDict()
+        self.used = self.hits = self.misses = self.evictions = 0
+        model.callback(self.clear)
+
+    def clear(self):
+        self._slots.clear()
+        self.used = self.hits = self.misses = self.evictions = 0
+
+    def get(self, model, layer, expert):
+        if model is not self.model or not (3 <= layer < 45 and 0 <= expert < 288):
+            raise ValueError("invalid model or trunk expert")
+        key = layer, expert
+        if key in self._slots:
+            self.hits += 1
+            self._slots.move_to_end(key)
+            return self._slots[key][1]
+
+        self.misses += 1
+        tensors = {p: model.tensors[f"blk.{layer}.ffn_{p}_exps.weight"]
+                   for p in ("gate", "up", "down")}
+        size = sum(t.row_bytes * t.ne[1] for t in tensors.values())
+        if size <= self.capacity:
+            while self.used + size > self.capacity:
+                _, (old_size, _) = self._slots.popitem(last=False)
+                self.used -= old_size
+                self.evictions += 1
+
+        # Pack directly from each shard. Never keep an exported mmap view.
+        slot = {}
+        for p, t in tensors.items():
+            cols, rows, _ = t.ne
+            length = rows * t.row_bytes
+            start = t.offset + expert * length
+            with memoryview(model.shards[t.shard].mm)[start:start+length] as raw:
+                packed = _tile_array(raw, t.kind, rows, cols)
+            packed.flags.writeable = False
+            slot[p] = packed
+        if size <= self.capacity:
+            self._slots[key] = size, slot
+            self.used += size
+        return slot
 
 
 def untile(packed, kind, rows, cols):

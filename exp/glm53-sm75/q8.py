@@ -12,7 +12,7 @@ import s24
 from block3 import DSA, IDS, external, read_dump, select, softmax
 from ggml_activations import Rounded
 from parity import check
-from repack import untile
+from repack import ExpertCache, untile
 
 HERE = Path(__file__).resolve().parent
 HEAD_CHUNK = 8192
@@ -36,6 +36,8 @@ def dense_slices(model):
 
 
 class Q8(Rounded):
+    expert_cache = None
+
     def __init__(self, cuda=False, emulate=False):
         super().__init__(cuda, HERE if (HERE/"libggml-base.so").exists() else HERE/".ref/bin")
         self.ops = ct.CDLL(str(HERE/"q8_ops.so"))
@@ -61,9 +63,11 @@ class Q8(Rounded):
         self.count = [0, 0]
         self.native_mla = False
 
-    def load_dense(self, model):
+    def load_dense(self, model, expert_cache_bytes=0):
         if not self.cuda or self.dense_model is not None:
             raise ValueError("dense residency needs an unbound CUDA backend")
+        if expert_cache_bytes < 0:
+            raise ValueError("negative expert cache size")
         plan = list(dense_slices(model))
         sizes = [0, 0]
         for key, _, rows, rank in plan:
@@ -85,11 +89,14 @@ class Q8(Rounded):
                 pointers[key, start, rows, rank] = ptr
                 offsets[rank] += len(data)
             model.callback(cleanup.pop_all().close)
+        if expert_cache_bytes:
+            self.expert_cache = ExpertCache(model, expert_cache_bytes)
         self._dense = pointers
         self.dense_model = model
         return sizes
 
     def _free_dense(self, rank, base):
+        self.expert_cache = None
         self.dense_model = None
         self._dense = {}
         check(self.gpu.dense_free(rank, base))

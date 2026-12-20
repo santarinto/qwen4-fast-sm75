@@ -11,7 +11,7 @@ import numpy as np
 
 from s24 import ARCH, CONFIG, GGML_INFO, MAX_CONTEXT, Model, Tensor, schema
 from parity import Block, Native, compare, hc
-from repack import tile, untile
+from repack import ExpertCache, tile, untile
 from test_pack_gguf_iq_multishard import enc_kv, gguf_str, write_gguf
 from pack_gguf_iq import GGUFReaderFast
 
@@ -62,6 +62,40 @@ class LoaderTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+
+    def test_stile_lru(self):
+        paths = sparse_shards(self.root)
+        with Model(paths) as model:
+            small, large = 7012352, 7536640
+            cache = ExpertCache(model, small + large)
+            for layer in (3, 40):
+                for p in ("gate", "up", "down"):
+                    t = model.tensors[f"blk.{layer}.ffn_{p}_exps.weight"]
+                    with paths[t.shard].open("r+b") as f:
+                        f.seek(t.offset + 287 * (t.nbytes // 288))
+                        f.write(bytes([layer, len(p)]))
+                slot = cache.get(model, layer, 287)
+                for p, packed in slot.items():
+                    t = model.tensors[f"blk.{layer}.ffn_{p}_exps.weight"]
+                    raw = model.read(f"blk.{layer}.ffn_{p}_exps.weight", 287*packed.size, packed.size)
+                    self.assertEqual(packed.tobytes(), tile(raw, t.kind, t.ne[1], t.ne[0]))
+                    self.assertFalse(packed.flags.writeable)
+            self.assertEqual(cache.used, cache.capacity)
+            cache.get(model, 3, 287)  # refresh the larger slot
+            cache.get(model, 40, 0)
+            self.assertEqual((cache.hits, cache.misses, cache.evictions), (1, 3, 1))
+            self.assertIsNot(cache.get(model, 40, 287), slot)
+            self.assertEqual(cache.used, 2*small)
+            cache.get(model, 3, 0)
+            self.assertEqual(cache.used, small + large)
+            with self.assertRaises(ValueError):
+                cache.get(object(), 3, 0)
+            with self.assertRaises(ValueError):
+                cache.get(model, 3, 288)
+            tiny = ExpertCache(model, small - 1)
+            self.assertTrue(tiny.get(model, 40, 0))
+            self.assertEqual(tiny.used, 0)
+        self.assertEqual(cache.used, 0)
 
     def test_index_and_slot(self):
         paths = sparse_shards(self.root)

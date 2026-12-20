@@ -166,7 +166,10 @@ class DSA(Block):
         return silu(np.minimum(gate, 10))*np.clip(up, -10, 10)
 
     def expert(self, expert_id, x):
-        if self.native:
+        cache = getattr(self.native, "expert_cache", None)
+        if cache is not None:
+            slot = cache.get(self.m, self.layer, expert_id)
+        elif self.native:
             blob = memoryview(self.m.expert(self.layer, expert_id))
             cursor = 0
 
@@ -174,6 +177,8 @@ class DSA(Block):
             nonlocal cursor
             key = f"blk.{self.layer}.ffn_{proj}_exps.weight"
             t = self.m.tensors[key]
+            if cache is not None:
+                return self.native.matmul(slot[proj], t.kind, inputs, expert_id % 2)
             cols, rows, _ = t.ne
             length = rows*t.row_bytes
             if not self.native:
