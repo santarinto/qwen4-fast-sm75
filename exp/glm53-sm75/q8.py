@@ -119,6 +119,7 @@ class DeviceExperts:
 
 class Q8(Rounded):
     expert_cache = None
+    device_expert = False
 
     def __init__(self, cuda=False, emulate=False):
         super().__init__(cuda, HERE if (HERE/"libggml-base.so").exists() else HERE/".ref/bin")
@@ -139,6 +140,7 @@ class Q8(Rounded):
         self.dot.argtypes = [ct.c_int]*6 + [u,u,f]
         self.gpu.q8dot_dense.argtypes = [ct.c_int]*6 + [ct.c_void_p,u,f]
         self.gpu.q8dot_gguf.argtypes = self.gpu.q8dot_dense.argtypes
+        self.gpu.q8_expert.argtypes = [ct.c_int]*3 + [ct.c_void_p]*3 + [u,f,ct.c_void_p]
         self.gpu.dense_alloc.argtypes = [ct.c_int, ct.c_size_t, ct.POINTER(ct.c_void_p)]
         self.gpu.dense_upload.argtypes = [ct.c_int, ct.c_void_p, ct.c_char_p, ct.c_size_t]
         self.gpu.dense_free.argtypes = [ct.c_int, ct.c_void_p]
@@ -146,11 +148,13 @@ class Q8(Rounded):
         self.count = [0, 0]
         self.native_mla = False
 
-    def load_dense(self, model, expert_cache_bytes=0, *, expert_vram_bytes=0):
+    def load_dense(self, model, expert_cache_bytes=0, *, expert_vram_bytes=0, device_expert=False):
         if not self.cuda or self.dense_model is not None:
             raise ValueError("dense residency needs an unbound CUDA backend")
         if min(expert_cache_bytes, expert_vram_bytes) < 0 or (expert_cache_bytes and expert_vram_bytes):
             raise ValueError("select one nonnegative expert cache budget")
+        if device_expert and not expert_vram_bytes:
+            raise ValueError("device expert requires a native GGUF VRAM cache")
         plan = list(dense_slices(model))
         sizes = [0, 0]
         for key, _, rows, rank in plan:
@@ -178,13 +182,39 @@ class Q8(Rounded):
             self.expert_cache = ExpertCache(model, expert_cache_bytes)
         self._dense = pointers
         self.dense_model = model
+        self.device_expert = device_expert
         return sizes
 
     def _free_dense(self, rank, base):
+        self.device_expert = False
         self.expert_cache = None
         self.dense_model = None
         self._dense = {}
         check(self.gpu.dense_free(rank, base))
+
+    def run_expert(self, model, layer, expert, x, *, capture=False):
+        """One routed expert. Only the regression requests device intermediates."""
+        if not self.device_expert or model is not self.dense_model:
+            raise ValueError("device expert is not enabled for this model")
+        if x.shape != (len(x),4096) or not 1 <= len(x) <= 8:
+            raise ValueError("expected 1..8 S24 rows")
+        cache = self.expert_cache
+        slot = cache.get(model, layer, expert)
+        rank = expert % 2
+        kind = cache.layers[layer]["down"].kind
+        buf = np.empty((len(x),16*292),np.uint8)
+        self.codecs["K"][0](np.ascontiguousarray(x),buf,x.size)
+        out = np.empty(x.shape,np.float32)
+        if capture:
+            mid = len(x)*2048*4
+            debug = np.empty(3*mid + len(x)*8*292,np.uint8)
+        check(self.gpu.q8_expert(rank,kind,len(x),slot["gate"].address,slot["up"].address,
+                                 slot["down"].address,buf,out,debug.ctypes.data if capture else None))
+        self.count[rank] += 3  # logical projections, as in the control
+        if capture:
+            gate, up, act = debug[:3*mid].view(np.float32).reshape(3,len(x),2048)
+            return gate, up, act, debug[3*mid:].reshape(len(x),8*292), out
+        return out
 
     def dense_matmul(self, model, key, start, rows, x, rank):
         if self.dense_model is not model:
@@ -262,6 +292,11 @@ class Stage(DSA):
     def __init__(self, model, native, layer=3, history=None):
         super().__init__(model,native,layer=layer)
         self.history = history
+
+    def expert(self, expert_id, x):
+        if self.native.device_expert:
+            return self.native.run_expert(self.m, self.layer, expert_id, x)
+        return super().expert(expert_id, x)
 
     def index(self, kv, iq, k, gate, weights):
         if self.history is None:
