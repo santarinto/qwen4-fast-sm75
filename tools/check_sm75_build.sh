@@ -11,15 +11,19 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 127
 fi
 mkdir -p "${OUTPUT_DIR}"
-"${NVCC_BIN}" -O3 -std=c++17 --use_fast_math -Icsrc "$@" -arch=sm_75 \
-  --cubin -Xptxas=-warn-spills tests/sm75_isa_probe.cu -o "${OUTPUT_DIR}/probe-sm75.cubin"
-"${NVCC_BIN}" -O3 -std=c++17 --use_fast_math -Icsrc "$@" -arch=sm_75 \
-  --ptx tests/sm75_isa_probe.cu -o "${OUTPUT_DIR}/probe-sm75.ptx"
+# Compile the probe source once: the object embeds both sm_75 SASS and
+# compute_75 PTX, so the ISA/resource checks and tile test reuse it instead of
+# compiling tests/sm75_isa_probe.cu three separate times.
+"${NVCC_BIN}" -O3 -std=c++17 --use_fast_math -Icsrc "$@" \
+  -gencode=arch=compute_75,code=sm_75 \
+  -gencode=arch=compute_75,code=compute_75 \
+  -Xptxas=-warn-spills -c tests/sm75_isa_probe.cu -o "${OUTPUT_DIR}/probe-sm75.o"
+"${CUOBJDUMP_BIN}" --dump-resource-usage "${OUTPUT_DIR}/probe-sm75.o" > "${OUTPUT_DIR}/probe-sm75.resources"
+"${CUOBJDUMP_BIN}" --dump-sass "${OUTPUT_DIR}/probe-sm75.o" > "${OUTPUT_DIR}/probe-sm75.sass"
+"${CUOBJDUMP_BIN}" --dump-ptx "${OUTPUT_DIR}/probe-sm75.o" > "${OUTPUT_DIR}/probe-sm75.ptx"
 # Compile and link the numerical test as part of the compile-only gate.
 "${NVCC_BIN}" -O3 -std=c++17 --use_fast_math -Icsrc "$@" -arch=sm_75 \
-  tests/sm75_isa_probe.cu tests/sm75_tile_probe_test.cu -o "${OUTPUT_DIR}/sm75-tile-test"
-"${CUOBJDUMP_BIN}" --dump-resource-usage "${OUTPUT_DIR}/probe-sm75.cubin" > "${OUTPUT_DIR}/probe-sm75.resources"
-"${CUOBJDUMP_BIN}" --dump-sass "${OUTPUT_DIR}/probe-sm75.cubin" > "${OUTPUT_DIR}/probe-sm75.sass"
+  tests/sm75_tile_probe_test.cu "${OUTPUT_DIR}/probe-sm75.o" -o "${OUTPUT_DIR}/sm75-tile-test"
 python3 - "${OUTPUT_DIR}" <<'PY'
 import re, sys
 from pathlib import Path
