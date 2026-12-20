@@ -37,6 +37,25 @@ public:
         uint64_t misses = 0;
         uint64_t io_bytes = 0;
     };
+    struct FileIdentity {
+        uint64_t dev = 0;
+        uint64_t ino = 0;
+    };
+
+    // Capture the validated GGUF file identity while the caller still holds
+    // the handle that parse_ple_gguf() read, then bind the direct reader to it.
+    static bool file_identity(FILE* file, FileIdentity& out) {
+#if defined(__linux__)
+        struct stat st {};
+        if (!file || ::fstat(fileno(file), &st) != 0) return false;
+        out.dev = static_cast<uint64_t>(st.st_dev);
+        out.ino = static_cast<uint64_t>(st.st_ino);
+        return true;
+#else
+        (void)file; (void)out;
+        return false;
+#endif
+    }
 
     PleDirectReader() = default;
     PleDirectReader(const PleDirectReader&) = delete;
@@ -53,20 +72,24 @@ public:
     }
 
     bool open(const std::string& path, const PleDesc& desc, size_t cache_mb,
-              unsigned workers, std::string& error, size_t test_slot_limit = 0) {
+              unsigned workers, std::string& error, size_t test_slot_limit = 0,
+              const FileIdentity* expected_identity = nullptr) {
 #if !defined(__linux__)
         (void)path; (void)desc; (void)cache_mb; (void)workers; (void)test_slot_limit;
+        (void)expected_identity;
         error = "PLE direct I/O is supported on Linux only";
         return false;
 #else
         close();
+        const bool check_identity = expected_identity != nullptr;
+        const uint64_t expected_dev = check_identity ? expected_identity->dev : 0;
+        const uint64_t expected_ino = check_identity ? expected_identity->ino : 0;
         uint64_t tensor_bytes = 0;
         if (desc.row_bytes == 0 || !ple_checked_mul_u64(desc.rows, desc.row_bytes, tensor_bytes) ||
             desc.bytes != tensor_bytes) {
             error = "invalid PLE descriptor passed to direct reader";
             return false;
         }
-        path_ = path;
         desc_ = desc;
         fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
         if (fd_ >= 0) {
@@ -85,6 +108,13 @@ public:
         struct stat st{};
         if (::fstat(fd_, &st) != 0) {
             error = "cannot stat PLE GGUF: " + std::string(std::strerror(errno));
+            close();
+            return false;
+        }
+        if (check_identity &&
+            (static_cast<uint64_t>(st.st_dev) != expected_dev ||
+             static_cast<uint64_t>(st.st_ino) != expected_ino)) {
+            error = "PLE GGUF identity changed between validation and direct open";
             close();
             return false;
         }
@@ -108,6 +138,7 @@ public:
         try {
             cache_.resize(slot_count);
             cache_bytes_.resize(slot_count * desc_.row_bytes);
+            slot_reserved_.assign(slot_count, 0);
         } catch (...) {
             error = "cannot allocate configured PLE row cache";
             close();
@@ -128,9 +159,10 @@ public:
         direct_ = false;
         cache_.clear();
         cache_bytes_.clear();
-        path_.clear();
+        slot_reserved_.clear();
         desc_ = PleDesc{};
         tick_ = 1;
+        batch_epoch_ = 0;
         stats_ = Stats{};
     }
 
@@ -155,11 +187,14 @@ public:
         std::unordered_map<int64_t, size_t> request_for_row;
         std::vector<size_t> record_request(count, SIZE_MAX);
         std::vector<uint8_t> resolved(count * desc_.row_bytes);
-        std::vector<size_t> reserved;
         requests.reserve(count);
         request_for_row.reserve(count);
         {
             std::lock_guard<std::mutex> lock(mu_);
+            if (++batch_epoch_ == 0) {
+                std::fill(slot_reserved_.begin(), slot_reserved_.end(), 0);
+                batch_epoch_ = 1;
+            }
             for (size_t i = 0; i < count; ++i) {
                 if (rows[i] < 0 || uint64_t(rows[i]) >= desc_.rows) {
                     error = "PLE row id outside validated table: " + std::to_string(rows[i]);
@@ -174,15 +209,14 @@ public:
                 if (hit != SIZE_MAX) {
                     cache_[hit].stamp = tick_++;
                     stats_.hits++;
-                    reserved.push_back(hit);
+                    slot_reserved_[hit] = batch_epoch_;
                     request_for_row.emplace(rows[i], requests.size());
                     requests.push_back({rows[i], hit, false});
                     record_request[i] = requests.size() - 1;
                     continue;
                 }
                 stats_.misses++;
-                size_t slot = choose_slot(rows[i], reserved);
-                if (slot != SIZE_MAX) reserved.push_back(slot);
+                const size_t slot = reserve_slot(rows[i]);
                 request_for_row.emplace(rows[i], requests.size());
                 requests.push_back({rows[i], slot, true});
                 record_request[i] = requests.size() - 1;
@@ -207,41 +241,46 @@ public:
         const unsigned nworkers = misses.empty() ? 0u :
             (misses.size() < workers_ ? static_cast<unsigned>(misses.size()) : workers_);
         std::vector<std::thread> pool;
-        pool.reserve(nworkers);
         const size_t scratch_size = desc_.row_bytes + 2 * io_alignment_;
-        for (unsigned w = 0; w < nworkers; ++w) {
-            pool.emplace_back([&]() {
-                void* scratch = nullptr;
+        auto worker_fn = [&]() {
+            void* scratch = nullptr;
 #if defined(__linux__)
-                const int alloc_rc = ::posix_memalign(&scratch, io_alignment_, scratch_size);
+            const int alloc_rc = ::posix_memalign(&scratch, io_alignment_, scratch_size);
 #else
-                scratch = std::malloc(scratch_size);
-                const int alloc_rc = scratch ? 0 : -1;
+            scratch = std::malloc(scratch_size);
+            const int alloc_rc = scratch ? 0 : -1;
 #endif
-                if (alloc_rc != 0) {
-                    for (;;) {
-                        const size_t m = cursor.fetch_add(1, std::memory_order_relaxed);
-                        if (m >= misses.size()) break;
-                        worker_errors[m] = "aligned PLE I/O buffer allocation failed";
-                    }
-                    return;
-                }
+            if (alloc_rc != 0) {
                 for (;;) {
                     const size_t m = cursor.fetch_add(1, std::memory_order_relaxed);
                     if (m >= misses.size()) break;
-                    const size_t ri = misses[m];
-                    uint8_t* row_data = resolved.data() + ri * desc_.row_bytes;
-                    if (!read_one(requests[ri].row, row_data, worker_errors[m], scratch, scratch_size)) continue;
-                    if (requests[ri].slot != SIZE_MAX) {
-                        std::lock_guard<std::mutex> lock(mu_);
-                        std::memcpy(cache_[requests[ri].slot].data, row_data, desc_.row_bytes);
-                        cache_[requests[ri].slot].row = requests[ri].row;
-                        cache_[requests[ri].slot].stamp = tick_++;
-                    }
+                    worker_errors[m] = "aligned PLE I/O buffer allocation failed";
                 }
-                std::free(scratch);
-            });
+                return;
+            }
+            for (;;) {
+                const size_t m = cursor.fetch_add(1, std::memory_order_relaxed);
+                if (m >= misses.size()) break;
+                const size_t ri = misses[m];
+                uint8_t* row_data = resolved.data() + ri * desc_.row_bytes;
+                if (!read_one(requests[ri].row, row_data, worker_errors[m], scratch, scratch_size)) continue;
+                if (requests[ri].slot != SIZE_MAX) {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    std::memcpy(cache_[requests[ri].slot].data, row_data, desc_.row_bytes);
+                    cache_[requests[ri].slot].row = requests[ri].row;
+                    cache_[requests[ri].slot].stamp = tick_++;
+                }
+            }
+            std::free(scratch);
+        };
+        try {
+            pool.reserve(nworkers);
+            for (unsigned w = 0; w < nworkers; ++w) pool.emplace_back(worker_fn);
+        } catch (...) {
+            // Thread creation failed after some workers started: those workers
+            // drain the shared queue before join. If none started, run inline.
         }
+        if (pool.empty() && nworkers > 0) worker_fn();
         for (auto& t : pool) t.join();
 #if defined(__linux__)
         const int fallback = fallback_fd_.exchange(-1, std::memory_order_relaxed);
@@ -269,10 +308,11 @@ private:
     bool direct_ = false;
     unsigned workers_ = 1;
     size_t io_alignment_ = 4096;
-    std::string path_;
     PleDesc desc_{};
     std::vector<Slot> cache_;
     std::vector<uint8_t> cache_bytes_;
+    std::vector<uint32_t> slot_reserved_;
+    uint32_t batch_epoch_ = 0;
     mutable std::mutex mu_;
     std::mutex batch_mu_;
     std::atomic<int> fallback_fd_{-1};
@@ -288,12 +328,13 @@ private:
         const size_t slot = slot_for(row);
         return cache_[slot].row == row ? slot : SIZE_MAX;
     }
-    size_t choose_slot(int64_t row, const std::vector<size_t>& reserved) const {
+    size_t reserve_slot(int64_t row) {
         const size_t slot = slot_for(row);
         // Avoid evicting another requested row in the same batch. That miss
         // is still read and staged, but not retained in the direct-mapped cache.
-        return std::find(reserved.begin(), reserved.end(), slot) == reserved.end()
-                   ? slot : SIZE_MAX;
+        if (slot_reserved_[slot] == batch_epoch_) return SIZE_MAX;
+        slot_reserved_[slot] = batch_epoch_;
+        return slot;
     }
 
     bool read_one(int64_t row, uint8_t* dst, std::string& error,
@@ -312,13 +353,16 @@ private:
         ssize_t got;
         do { got = ::pread(fd_, raw, io_len, static_cast<off_t>(aligned_off)); }
         while (got < 0 && errno == EINTR);
-        if (got < 0 && direct_ && errno == EINVAL) {
-            // Some filesystems accept O_DIRECT at open but reject a read.
-            // Workers share one temporary buffered fd until the batch joins;
-            // then the reader permanently switches its descriptor.
+        if (direct_ && (got < 0 || size_t(got) < need)) {
+            // Some filesystems accept O_DIRECT at open but reject or short-read
+            // it later. Reopen the already validated inode through the process
+            // fd table (not the path, which may have been replaced) as one
+            // temporary buffered descriptor shared until the batch joins; then
+            // the reader permanently switches its descriptor.
             int fallback = fallback_fd_.load(std::memory_order_relaxed);
             if (fallback < 0) {
-                const int opened = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+                const std::string self_fd = "/proc/self/fd/" + std::to_string(fd_);
+                const int opened = ::open(self_fd.c_str(), O_RDONLY | O_CLOEXEC);
                 if (opened >= 0) {
                     int expected = -1;
                     if (!fallback_fd_.compare_exchange_strong(expected, opened,

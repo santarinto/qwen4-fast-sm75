@@ -9,10 +9,10 @@ This fork optimizes the inference engine for **NVIDIA Turing (compute capability
 ### Supported now
 
 - **Qwen4-35B-A3B on sm_75 (1× Quadro RTX 6000)** — nospec + linear DFlash2 decoding. Hot-resident packs fit fully in VRAM (UD-IQ2_XS, GSQ-RCO-IQ3_XXS, UD-IQ4_XS; Cyber-Q4_K_M is a different fine-tune, also hot-resident). Heavy packs (UD-Q4_K_XL, UD-Q5_K_XL, UD-Q6_K) run with UVA RAM offload of cold experts. UD-IQ4_XS is the characterized 24 GiB candidate default; GSQ-RCO-IQ3_XXS remains the ≤16 GiB option.
+- **Qwen4-35B-A3B on sm_75 (2× Quadro RTX 6000, NVLink / TP2)** — TP2 nospec + linear DFlash2 decoding. `tools/serve.py` auto-detects 2× sm_75 GPUs and selects TP2 (explicit `--tp2` is also supported), with persistent `--tp2 --serve-stdin` serving, cooperative `SIGUSR1` cancellation, and `--allow-sampling` sampling support. First 2× TP2 results and 2× llama.cpp reference numbers are below and in [BENCHMARKS-SM75.md](docs/BENCHMARKS-SM75.md).
 
 ### Planned
 
-- **2× GPU / NVLink** — TP2 nospec + linear DFlash2 path is in `main`; first 2× TP2 results and 2× llama.cpp reference numbers are below and in [BENCHMARKS-SM75.md](docs/BENCHMARKS-SM75.md).
 - **GLM-5.3-Flash** and **HY4-Flash** — planned sm_75 targets; no sm_75 bring-up in this engine yet (reference numbers in [BENCHMARKS-SM75.md](docs/BENCHMARKS-SM75.md)). **DeepSeek-V4.1-Flash** (UD-IQ1_S/IQ1_M) is likewise reference-only for now: measured with llama.cpp on 2× RTX 6000 (see the benchmarks doc), no sm_75 bring-up yet.
 
 Apart from the explicitly linked Turing measurements below, benchmark figures in the inherited documentation and web dashboard are **upstream results** (Ampere or newer, or Apple Silicon/Metal) and must not be used as sm_75 claims. The original upstream README is preserved in [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md).
@@ -80,6 +80,16 @@ Prefill/Decode values are ratio-of-sums tok/s on this panel; the JSON stores, pe
 
 - Next single-card work follows the ranked internal experiment list, with the standalone probes in [benchmarks/sm75_arch_probe/](benchmarks/sm75_arch_probe/).
 - Preserve the project's speculative parity, accuracy, and memory verification requirements throughout implementation (see [AGENTS.md](AGENTS.md)).
+
+### Opt-in prefix cache (sm_75 serving)
+
+`tools/serve.py` leaves the IQ prefix cache **off by default** (effective `slots=0`; no implicit enable for TP2/DFlash2). To opt in explicitly, use the tested example:
+
+```bash
+python3 tools/serve.py --track ud_q6_k --tp2 --mode dflash2 --prefix-cache-slots 4
+```
+
+The cache reuses the prefilled prefix across requests in **one growing coding-agent session**, reducing time-to-first-token (TTFT) — not decode time. Requests that miss the cached prefix get no benefit. It does **not** snapshot or share QSA attention KV globally: interleaved independent sessions, divergent branches and cold prompts do not get general prefix-cache hits, and saving checkpoints may add latency on misses. Four slots use about 304 MiB of pinned host RAM for a TP2 pair (about 73 MiB per full-state slot). Delta-prompt IPC remains enabled by default and is independent of this flag. Enable `--prefix-cache-slots` explicitly in the home orchestrator profile later if desired; it is not enabled implicitly by the defaults.
 
 ## Documentation
 

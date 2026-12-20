@@ -42,6 +42,80 @@ void ggml_codes(const block_q6_K_wire& b, int out[256]) {
     }
 }
 
+bool golden_fixture() {
+    // A deliberately sparse, hand-checkable 16x256 raw matrix. The chosen
+    // values exercise all four qh fields, both ql nibbles, lane 0/1, and
+    // both K=16 halves without relying on the repacker's own accessors.
+    Aligned raw(16 * sizeof(block_q6_K_wire));
+    Aligned stile(16 * sizeof(block_q6_K_wire));
+    Aligned back(16 * sizeof(block_q6_K_wire));
+    std::memset(raw.p, 0, 16 * sizeof(block_q6_K_wire));
+    auto* rows = reinterpret_cast<block_q6_K_wire*>(raw.p);
+    const int row0_k0[4] = {0, 1, 32, 63};
+    const int row0_k16[4] = {16, 31, 48, 47};
+    const int row8_k0[4] = {63, 32, 1, 0};
+    const int row8_k16[4] = {0, 16, 32, 48};
+    const int row1_k0[4] = {4, 5, 6, 7};
+    for (int i = 0; i < 4; ++i) {
+        q6k_wire_set_code(rows[0], i, row0_k0[i]);
+        q6k_wire_set_code(rows[0], 16 + i, row0_k16[i]);
+        q6k_wire_set_code(rows[1], i, row1_k0[i]);
+        q6k_wire_set_code(rows[8], i, row8_k0[i]);
+        q6k_wire_set_code(rows[8], 16 + i, row8_k16[i]);
+    }
+    for (int i = 0; i < 16; ++i) rows[0].scales[i] = (int8_t)(i - 8);
+    rows[0].d = 0x3555;
+    rows[8].scales[0] = -7;
+    rows[8].scales[1] = 11;
+    rows[8].d = 0x3c00;
+
+    std::memcpy(stile.p, raw.p, 16 * sizeof(block_q6_K_wire));
+    require(repack_q6_K_matrix_to_stile_host(stile.p, 16, 256), "golden repack accepted");
+
+    const auto* st = reinterpret_cast<const s8tc_stile_q6_K*>(stile.p);
+    // Exact struct-region offsets: ql=0, qh=2048, scales=3072, d=3328.
+    require(reinterpret_cast<const uint8_t*>(&st->ql[0][0][0]) - stile.p == 0,
+            "golden ql region offset");
+    require(reinterpret_cast<const uint8_t*>(&st->qh[0][0]) - stile.p == 2048,
+            "golden qh region offset");
+    require(reinterpret_cast<const uint8_t*>(&st->sc[0][0]) - stile.p == 3072,
+            "golden scales region offset");
+    require(reinterpret_cast<const uint8_t*>(&st->d[0]) - stile.p == 3328,
+            "golden d region offset");
+
+    // For row 0, lane 0, bytes 0..3 carry K={0,1,2,3} low nibbles;
+    // the high nibbles of that same word carry K={16,17,18,19}.
+    require(st->ql[0][0][0] == 0xff00f100u, "golden row0 ql word");
+    require(st->ql[0][4][0] == 0x07060504u, "golden row1 maps to lane 4");
+    // Row 8 shares gid=0 but uses ql word 1; its two qh fields (1 and 3)
+    // coexist with row 0 fields (0 and 2) in the shared qh word.
+    require(st->ql[0][0][1] == 0x0001000fu, "golden row8 ql word");
+    require(st->qh[0][0] == 0x4918f2b6u, "golden combined qh four-field word");
+    require(st->sc[0][0] == -8 && st->sc[0][1] == -7 && st->sc[0][15] == 7,
+            "golden row0 signed scales");
+    require(st->sc[8][0] == -7 && st->sc[8][1] == 11, "golden row8 signed scales");
+    require(st->d[0] == 0x3555 && st->d[8] == 0x3c00, "golden d half bits");
+
+    // Independent canonical decoder and byte-exact inverse are the oracle;
+    // no conversion through q6k_stile_code is used for this comparison.
+    for (int r : {0, 8}) {
+        int expected[256];
+        ggml_codes(rows[r], expected);
+        for (int k = 0; k < 256; ++k) {
+            int field = 0, byte = 0;
+            const int lane = q6k_stile_lane_of(r, k & 31, field, byte);
+            const uint32_t word = st->ql[k >> 5][lane][field & 1];
+            const int lo = (word >> (8 * byte + ((field >> 1) ? 4 : 0))) & 15;
+            const int h2 = ((st->qh[k >> 5][lane] >> (8 * byte + 2 * field)) & 3) ^ 2;
+            require((lo | (h2 << 4)) == expected[k], "golden repacked code vs GGML oracle");
+        }
+    }
+    require(unpack_q6_K_stile_to_raw_host(stile.p, back.p, 16, 256), "golden inverse accepted");
+    require(std::memcmp(raw.p, back.p, 16 * sizeof(block_q6_K_wire)) == 0,
+            "golden raw fixture round trip byte-exact");
+    return failures == 0;
+}
+
 bool run_shape(int N, int K, bool edge) {
     const size_t rb = q6_K_stile_row_bytes(K);
     const size_t bytes = (size_t)N * rb;
@@ -106,6 +180,8 @@ bool run_shape(int N, int K, bool edge) {
 } // namespace
 
 int main() {
+    golden_fixture();
+
     // Real TP2 local shapes: G/U 256x2048, D 1024x512; plus small shapes.
     run_shape(16, 256, false);
     run_shape(32, 512, true);

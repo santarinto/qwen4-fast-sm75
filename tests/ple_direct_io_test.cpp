@@ -160,6 +160,49 @@ static void test_all_formats_byte_and_bf16_parity() {
     }
 }
 
+static void test_file_identity_binding() {
+    const std::string path = fixture_path();
+    const std::string replacement = fixture_path();
+    CHECK(!path.empty());
+    CHECK(!replacement.empty());
+    constexpr uint64_t data_off = 4097;
+    constexpr uint32_t row_bytes = 72;
+    constexpr uint64_t rows = 16;
+    std::vector<uint8_t> table(size_t(rows) * row_bytes, 0x5a);
+    auto write_fixture = [&](const std::string& target) {
+        int fd = ::open(target.c_str(), O_WRONLY | O_TRUNC);
+        CHECK(fd >= 0);
+        std::vector<uint8_t> prefix(size_t(data_off), 0xa5);
+        write_all(fd, prefix.data(), prefix.size(), 0);
+        write_all(fd, table.data(), table.size(), data_off);
+        ::close(fd);
+    };
+    write_fixture(path);
+    q4iq::PleDesc d{};
+    d.data_off = data_off;
+    d.row_bytes = row_bytes;
+    d.rows = rows;
+    d.bytes = uint64_t(row_bytes) * rows;
+    FILE* validated = std::fopen(path.c_str(), "rb");
+    CHECK(validated != nullptr);
+    q4iq::PleDirectReader::FileIdentity identity{};
+    CHECK(q4iq::PleDirectReader::file_identity(validated, identity));
+    std::fclose(validated);
+
+    q4iq::PleDirectReader reader;
+    std::string error;
+    CHECK(reader.open(path, d, 1, 2, error, 0, &identity));
+
+    // Replacing the pathname with a same-size file must not satisfy the
+    // identity check captured from the validated handle.
+    write_fixture(replacement);
+    CHECK(::rename(replacement.c_str(), path.c_str()) == 0);
+    q4iq::PleDirectReader replaced;
+    CHECK(!replaced.open(path, d, 1, 2, error, 0, &identity));
+    CHECK(error.find("identity") != std::string::npos);
+    ::unlink(path.c_str());
+}
+
 static void test_invalid_row_and_short_read() {
     const std::string path = fixture_path();
     CHECK(!path.empty());
@@ -196,6 +239,7 @@ int main() {
 #if defined(__linux__)
     test_unaligned_tail_cache_and_eviction();
     test_all_formats_byte_and_bf16_parity();
+    test_file_identity_binding();
     test_invalid_row_and_short_read();
 #else
     std::puts("ple_direct_io_test: skipped (Linux O_DIRECT test)");

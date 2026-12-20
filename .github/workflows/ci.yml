@@ -64,6 +64,16 @@ jobs:
           g++ -std=c++17 -O2 -Wall -Wextra -Werror -Icsrc tests/sm75_q6k_stile_repack_test.cpp -o "$RUNNER_TEMP/sm75-q6k-stile-repack-test"
           "$RUNNER_TEMP/sm75-q6k-stile-repack-test"
 
+      - name: Test exact-prefix cache policy and delta CRC on CPU
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror tests/prefix_cache_policy_test.cpp -o "$RUNNER_TEMP/prefix-cache-policy-test"
+          "$RUNNER_TEMP/prefix-cache-policy-test"
+
+      - name: Test TP2 Top-64 sampling math on CPU
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror tests/sm75_tp2_sampling_test.cpp -o "$RUNNER_TEMP/sm75-tp2-sampling-test"
+          "$RUNNER_TEMP/sm75-tp2-sampling-test"
+
       - name: Test the MoE intermediate Q8_1 buffer sizing on CPU
         run: |
           g++ -std=c++17 -O2 -Wall -Wextra -Werror -Icsrc tests/sm75_moe_inter_q8_pad_test.cpp -o "$RUNNER_TEMP/sm75-moe-inter-q8-pad-test"
