@@ -81,7 +81,7 @@ cmp baseline.tokens cached.tokens
 grep PFCACHE cached.log
 ```
 
-For DFlash2, run the same A/B pair with `--mode dflash2 --dflash <drafter.gguf>` and extract `ALL_DFLASH2_IDS:` records instead:
+For DFlash2, run the same A/B pair with `--mode dflash2 --dflash ./dflash2_q4.q4iq` and extract `ALL_DFLASH2_IDS:` records instead:
 
 ```bash
 set -euo pipefail
