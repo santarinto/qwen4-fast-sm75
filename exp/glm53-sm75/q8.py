@@ -3,8 +3,10 @@ import argparse
 import ctypes as ct
 import json
 import sys
+from collections import OrderedDict
 from contextlib import ExitStack
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 
@@ -35,6 +37,86 @@ def dense_slices(model):
                     yield key, rank*rows, rows, rank
 
 
+class DeviceRows(NamedTuple):
+    address: int
+    rows: int
+    pitch: int
+
+
+class DeviceExperts:
+    """Native GGUF triples in a fixed-size LRU arena per rank, owned by load_dense."""
+
+    def __init__(self, model, gpu, capacity, cleanup):
+        self.model = model
+        self.gpu = gpu
+        self.tables = [OrderedDict(), OrderedDict()]
+        self.layers = {}
+        for layer in range(3, 45):
+            self.layers[layer] = {p: model.tensors[f"blk.{layer}.ffn_{p}_exps.weight"]
+                                  for p in ("gate", "up", "down")}
+        self.stride = max(sum(t.row_bytes*t.ne[1] for t in parts.values())
+                          for parts in self.layers.values())
+        self.limit = capacity // self.stride
+        if not self.limit:
+            raise ValueError("VRAM budget cannot hold one expert per rank")
+        self.bases = []
+        for rank in range(2):
+            base = ct.c_void_p()
+            check(gpu.dense_alloc(rank, self.limit*self.stride, ct.byref(base)))
+            cleanup.callback(self._release, rank, base)
+            self.bases.append(base.value)
+        self.clear()
+
+    def _release(self, rank, base):
+        self.model = None
+        self.tables[rank].clear()
+        check(self.gpu.dense_free(rank, base))
+
+    def clear(self):
+        for table in self.tables:
+            table.clear()
+        self.hits = self.misses = self.evictions = self.uploaded = 0
+
+    def get(self, model, layer, expert):
+        if self.model is None or model is not self.model or layer not in self.layers or not 0 <= expert < 288:
+            raise ValueError("invalid model or trunk expert")
+        rank = expert % 2
+        table = self.tables[rank]
+        key = layer, expert
+        if key in table:
+            self.hits += 1
+            table.move_to_end(key)
+            return table[key]
+
+        # The previous expert's final D2H has completed before this slot can be reused.
+        self.misses += 1
+        if len(table) == self.limit:
+            _, victim = table.popitem(last=False)
+            ptr = victim["gate"].address
+            self.evictions += 1
+        else:
+            ptr = self.bases[rank] + len(table)*self.stride
+        slot = {}
+        try:
+            for part, t in self.layers[layer].items():
+                rows = t.ne[1]
+                size = rows*t.row_bytes
+                src = np.frombuffer(model.shards[t.shard].mm, np.uint8, size, t.offset + expert*size)
+                try:
+                    check(self.gpu.dense_upload(rank, ptr, ct.c_char_p(src.ctypes.data), size))
+                finally:
+                    del src
+                slot[part] = DeviceRows(ptr, rows, t.row_bytes)
+                self.uploaded += size
+                ptr += size
+        except BaseException:
+            # A failed replacement leaves a hole. Start filling this rank from its base.
+            table.clear()
+            raise
+        table[key] = slot
+        return slot
+
+
 class Q8(Rounded):
     expert_cache = None
 
@@ -56,6 +138,7 @@ class Q8(Rounded):
         self.dot = self.gpu.q8dot
         self.dot.argtypes = [ct.c_int]*6 + [u,u,f]
         self.gpu.q8dot_dense.argtypes = [ct.c_int]*6 + [ct.c_void_p,u,f]
+        self.gpu.q8dot_gguf.argtypes = self.gpu.q8dot_dense.argtypes
         self.gpu.dense_alloc.argtypes = [ct.c_int, ct.c_size_t, ct.POINTER(ct.c_void_p)]
         self.gpu.dense_upload.argtypes = [ct.c_int, ct.c_void_p, ct.c_char_p, ct.c_size_t]
         self.gpu.dense_free.argtypes = [ct.c_int, ct.c_void_p]
@@ -63,11 +146,11 @@ class Q8(Rounded):
         self.count = [0, 0]
         self.native_mla = False
 
-    def load_dense(self, model, expert_cache_bytes=0):
+    def load_dense(self, model, expert_cache_bytes=0, *, expert_vram_bytes=0):
         if not self.cuda or self.dense_model is not None:
             raise ValueError("dense residency needs an unbound CUDA backend")
-        if expert_cache_bytes < 0:
-            raise ValueError("negative expert cache size")
+        if min(expert_cache_bytes, expert_vram_bytes) < 0 or (expert_cache_bytes and expert_vram_bytes):
+            raise ValueError("select one nonnegative expert cache budget")
         plan = list(dense_slices(model))
         sizes = [0, 0]
         for key, _, rows, rank in plan:
@@ -88,6 +171,8 @@ class Q8(Rounded):
                 check(self.gpu.dense_upload(rank, ptr, data, len(data)))
                 pointers[key, start, rows, rank] = ptr
                 offsets[rank] += len(data)
+            if expert_vram_bytes:
+                self.expert_cache = DeviceExperts(model, self.gpu, expert_vram_bytes, cleanup)
             model.callback(cleanup.pop_all().close)
         if expert_cache_bytes:
             self.expert_cache = ExpertCache(model, expert_cache_bytes)
@@ -109,6 +194,8 @@ class Q8(Rounded):
         return self._matmul(ptr, t.kind, x, rank, rows, t.row_bytes, True)
 
     def matmul(self, raw, kind, x, rank):
+        if isinstance(raw, DeviceRows):
+            return self._matmul(raw.address, kind, x, rank, raw.rows, raw.pitch, True)
         return self._matmul(raw, kind, x, rank, *raw.shape, False)
 
     def _matmul(self, raw, kind, x, rank, rows, pitch, resident):
@@ -123,7 +210,8 @@ class Q8(Rounded):
         y = np.empty((len(x), rows), np.float32)
         self.count[rank] += 1
         if resident:
-            check(self.gpu.q8dot_dense(rank,kind,n,rows,len(x),pitch,raw,buf,y))
+            fn = self.gpu.q8dot_gguf if kind >= 16 else self.gpu.q8dot_dense
+            check(fn(rank,kind,n,rows,len(x),pitch,raw,buf,y))
             return y
         if self.cuda or self.emulate:
             check(self.dot(rank if self.cuda else -1,kind,n,rows,len(x),pitch,

@@ -17,7 +17,7 @@ HD int scale4(const Byte *s, int g) {
 HD int bias4(const Byte *s, int g) {
     return g<4 ? s[g+4]&63 : (s[g+4]>>4) | ((s[g]>>6)<<4);
 }
-template<int T> HD void dot(const Byte *w, const Byte *x, int row, int pitch, int blocks,
+template<int T, bool GGUF> HD void dot(const Byte *w, const Byte *x, int row, int pitch, int blocks,
                             int lane, float &acc, float &bias) {
     constexpr int size = T==8 ? 34 : T==12 ? 144 : T==14 ? 210 : T==16 ? 66 : T==18 ? 98 : 82;
     for (int b=0; b<blocks; ++b) {
@@ -42,7 +42,7 @@ template<int T> HD void dot(const Byte *w, const Byte *x, int row, int pitch, in
                         int hi = (p[128+32*(g/4)+j]>>(2*(g%4)))&3;
                         v = (lo+16*hi)*int8_t(p[192+2*g+lane/4]);
                     } else {
-                        v = iq_code<T>(w,pitch,row,256*b+32*g+j);
+                        v = iq_code<T,GGUF>(w,pitch,row,256*b+32*g+j);
                     }
                     sum += v*int8_t(q[4+32*g+j]);
                 }
@@ -57,7 +57,7 @@ template<int T> HD void dot(const Byte *w, const Byte *x, int row, int pitch, in
             } else if constexpr (T==14) {
                 for (int j=2*lane;j<2*lane+2;j++) sum -= 32*int8_t(p[192+j])*bs[j];
                 p += 208;
-            } else {
+            } else if constexpr (!GGUF) {
                 p = w+(row/16)*16*pitch+b*size*16+2*(row%16);
             }
             acc = fmaf(d*fp16(p),float(sum),acc);
@@ -68,12 +68,12 @@ template<int T> HD float finish(float acc, float bias) {
     return T==12 ? acc+bias : T==18 ? acc*0.25f : T>=16 ? acc*0.125f : acc;
 }
 
-template<int T> __global__ void kernel(const Byte *w,const Byte *x,float *y,int rows,int pitch,
+template<int T, bool GGUF> __global__ void kernel(const Byte *w,const Byte *x,float *y,int rows,int pitch,
                                       int blocks,int stride) {
     int row=blockIdx.x*4+threadIdx.x/8, lane=threadIdx.x%8;
     int t=blockIdx.y;
     float a=0, b=0;
-    if (row<rows) dot<T>(w,x+t*stride,row,pitch,blocks,lane,a,b);
+    if (row<rows) dot<T,GGUF>(w,x+t*stride,row,pitch,blocks,lane,a,b);
     for (int k=4;k;k/=2) {
         a += __shfl_down_sync(0xffffffff,a,k,8);
         if (k<4) b += __shfl_down_sync(0xffffffff,b,k,8);
@@ -137,13 +137,13 @@ extern "C" int dense_free(int dev, void *base) {
     return 0;
 }
 
-template<int T> int run(int dev,int n,int rows,int tokens,int pitch,const Byte *w,const Byte *x,float *y,
+template<int T, bool GGUF=false> int run(int dev,int n,int rows,int tokens,int pitch,const Byte *w,const Byte *x,float *y,
                         bool resident) {
     int blocks=n/(T==8 ? 32 : 256), stride=blocks*(T==8 ? 34 : 292);
     if (dev==-1) {
         for (int t=0;t<tokens;t++) for (int i=0;i<rows;i++) {
             float a[8]={}, b[8]={};
-            for (int j=0;j<8;j++) dot<T>(w,x+t*stride,i,pitch,blocks,j,a[j],b[j]);
+            for (int j=0;j<8;j++) dot<T,GGUF>(w,x+t*stride,i,pitch,blocks,j,a[j],b[j]);
             for (int k=4;k;k/=2) for (int j=0;j<k;j++) {
                 a[j]+=a[j+k];
                 if (k<4) b[j]+=b[j+k];
@@ -164,7 +164,7 @@ template<int T> int run(int dev,int n,int rows,int tokens,int pitch,const Byte *
         w = static_cast<const Byte*>(s.W.p);
     }
     TRY(cudaMemcpy(s.X.p,x,xb,cudaMemcpyHostToDevice));
-    kernel<T><<<dim3((rows+3)/4,tokens),32>>>(w,(Byte*)s.X.p,(float*)s.Y.p,rows,pitch,blocks,stride);
+    kernel<T,GGUF><<<dim3((rows+3)/4,tokens),32>>>(w,(Byte*)s.X.p,(float*)s.Y.p,rows,pitch,blocks,stride);
     TRY(cudaGetLastError());
     TRY(cudaMemcpy(y,s.Y.p,yb,cudaMemcpyDeviceToHost));
     return 0;
@@ -184,4 +184,12 @@ extern "C" int q8dot(int dev,int type,int n,int rows,int tokens,int pitch,const 
 extern "C" int q8dot_dense(int dev,int type,int n,int rows,int tokens,int pitch,const Byte *w,const Byte *x,float *y) {
     if (dev < 0 || !w || type >= 16) return -1;
     return dispatch(dev,type,n,rows,tokens,pitch,w,x,y,true);
+}
+// Resident native expert rows. dev=-1 exercises the same layout on the CPU.
+extern "C" int q8dot_gguf(int dev,int type,int n,int rows,int tokens,int pitch,const Byte *w,const Byte *x,float *y) {
+    if (!w || n<=0 || rows<=0 || tokens<=0 || n%256) return -1;
+    if (type==16 && pitch==n/256*66) return run<16,true>(dev,n,rows,tokens,pitch,w,x,y,true);
+    if (type==18 && pitch==n/256*98) return run<18,true>(dev,n,rows,tokens,pitch,w,x,y,true);
+    if (type==22 && pitch==n/256*82) return run<22,true>(dev,n,rows,tokens,pitch,w,x,y,true);
+    return -1;
 }

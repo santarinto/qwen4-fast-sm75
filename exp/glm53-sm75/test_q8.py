@@ -1,3 +1,4 @@
+import ctypes as ct
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
@@ -5,11 +6,56 @@ from unittest.mock import Mock
 
 import numpy as np
 
-from q8 import Q8, dense_slices, s24
+from q8 import DeviceExperts, Q8, dense_slices, s24
 from repack import tile
 
 
 class DenseTests(unittest.TestCase):
+    def test_device_expert_lru(self):
+        # Two slots per rank. Use host buffers to inspect uploads and slot reuse.
+        model = Mock()
+        model.shards = [Mock(mm=bytes(range(256))*16)]
+        model.tensors = {
+            f"blk.{i}.ffn_{part}_exps.weight": s24.Tensor(0, j*512, 288, 1, 16, (1,1,288))
+            for i in range(3,45) for j,part in enumerate(("gate","up","down"))}
+        buffers = [ct.create_string_buffer(6) for _ in range(2)]
+        gpu = Mock()
+        def alloc(rank, size, out):
+            self.assertEqual(size,6)
+            out._obj.value = ct.addressof(buffers[rank])
+            return 0
+        def upload(rank, dst, src, size):
+            ct.memmove(dst,src,size)
+            return 0
+        gpu.dense_alloc.side_effect = alloc
+        gpu.dense_upload.side_effect = upload
+        gpu.dense_free.return_value = 0
+        with ExitStack() as stack:
+            with self.assertRaises(ValueError):
+                DeviceExperts(model,gpu,2,stack)
+            cache = DeviceExperts(model,gpu,7,stack)
+            first = cache.get(model,3,2)
+            other = cache.get(model,3,3)
+            second = cache.get(model,3,4)
+            self.assertIs(cache.get(model,3,2),first)
+            replacement = cache.get(model,4,6)
+            self.assertEqual(replacement["gate"],second["gate"])
+            self.assertEqual(buffers[0].raw,bytes([2]*3+[6]*3))
+            self.assertEqual((cache.hits,cache.misses,cache.evictions,cache.uploaded),(1,4,1,12))
+            gpu.dense_upload.side_effect = [0,1]
+            with self.assertRaises(RuntimeError):
+                cache.get(model,4,8)
+            self.assertIs(cache.get(model,3,3),other)
+            gpu.dense_upload.side_effect = upload
+            cache.get(model,3,10)
+            cache.get(model,3,12)
+            self.assertEqual(buffers[0].raw,bytes([10]*3+[12]*3))
+            with self.assertRaises(ValueError):
+                cache.get(object(),3,12)
+        self.assertEqual(gpu.dense_free.call_count,2)
+        with self.assertRaises(ValueError):
+            cache.get(model,3,12)
+
     def test_s24_placement(self):
         model = ExitStack()
         model.tensors = {}
@@ -57,6 +103,25 @@ class DenseTests(unittest.TestCase):
 
 @unittest.skipUnless(all(Path(p).exists() for p in ("q8_dot.so","q8_ops.so")), "make q8 first")
 class DotTests(unittest.TestCase):
+    def test_native_gguf_expert(self):
+        backend = Q8(emulate=True)
+        rng = np.random.default_rng(88)
+        for kind, cols in ((16,4096), (18,2048), (22,2048)):
+            pitch = cols//256*s24.GGML_INFO[kind][2]
+            raw = rng.integers(0,256,(32,pitch),np.uint8)
+            blocks = raw.reshape(32,cols//256,-1)
+            blocks[:,:,:2] = rng.uniform(0,0.01,blocks.shape[:2]).astype("<f2").view(np.uint8).reshape(32,-1,2)
+            w = np.frombuffer(tile(raw,kind,32,cols),np.uint8).reshape(raw.shape)
+            for n in (1,5):
+                x = rng.standard_normal((n,cols),dtype=np.float32)
+                want = backend.matmul(w,kind,x,0)
+                encoded = np.empty((n,cols//256*292),np.uint8)
+                backend.codecs["K"][0](x,encoded,x.size)
+                actual = np.empty_like(want)
+                rc = backend.gpu.q8dot_gguf(-1,kind,cols,32,n,pitch,raw.ctypes.data,encoded,actual)
+                self.assertEqual(rc,0)
+                self.assertEqual(actual.tobytes(),want.tobytes())
+
     def test_parity(self):
         ref, ours = Q8(), Q8(emulate=True)
         rng = np.random.default_rng(82)

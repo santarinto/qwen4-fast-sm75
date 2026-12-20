@@ -61,15 +61,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--cuda", action="store_true")
     parser.add_argument("--resident-dense", action="store_true", help="preload dense projections on both CUDA ranks")
-    parser.add_argument("--expert-cache-mib", type=int, default=0, help="RAM for packed experts with --resident-dense")
+    cache = parser.add_mutually_exclusive_group()
+    cache.add_argument("--expert-cache-mib", type=int, default=0, help="RAM for packed experts with --resident-dense")
+    cache.add_argument("--expert-vram-mib", type=int, default=0, help="native GGUF expert cache per GPU in MiB")
     parser.add_argument("--prompt", choices=PROMPTS, required=True)
     parser.add_argument("files", nargs="+")
     args = parser.parse_args()
-    if args.expert_cache_mib < 0 or (args.expert_cache_mib and not args.resident_dense):
+    budget = args.expert_cache_mib or args.expert_vram_mib
+    if budget < 0 or (budget and not args.resident_dense):
         parser.error("expert cache requires --resident-dense and a nonnegative size")
     with s24.Model(args.files) as model:
         backend = Q8(args.cuda)
         if args.resident_dense:
-            backend.load_dense(model, args.expert_cache_mib << 20)
+            backend.load_dense(model, args.expert_cache_mib << 20, expert_vram_bytes=args.expert_vram_mib << 20)
         for row in check_prompt(model, backend, args.prompt):
             print(json.dumps(row, allow_nan=False), flush=True)
