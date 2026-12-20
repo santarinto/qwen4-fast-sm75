@@ -53,7 +53,7 @@ jobs:
         env:
           IMAGE: ghcr.io/santarinto/q4sm-ci-cuda135
         run: |
-          docker run --rm "$IMAGE:cu13.5.1" bash -lc '
+          docker run --rm "$IMAGE:cu13.5.1" bash -c '
             set -euo pipefail
             nvcc --version
             cuobjdump --version
