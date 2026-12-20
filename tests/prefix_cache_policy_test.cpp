@@ -46,6 +46,60 @@ int main() {
     assert(q4iq::find_common_prefix_checkpoint(slots, {at64}, prompt) == 64);
     assert(q4iq::find_common_prefix_checkpoint({at128}, {at64}, prompt) == 0);
 
+    // DFlash2 draft-KV coverage policy: only the actually saved inclusive range
+    // can authorize restore; prefix equality/length alone is not enough.
+    std::vector<int64_t> cov_prompt(300);
+    for (size_t i = 0; i < cov_prompt.size(); ++i)
+        cov_prompt[i] = static_cast<int64_t>(2000 + i * 11);
+    PrefixCheckpointMeta cov_complete, cov_incomplete, cov_unknown, cov_low, cov_early;
+    cov_complete.pos = 192;
+    cov_complete.stamp = 1;
+    cov_complete.prefix_ids.assign(cov_prompt.begin(), cov_prompt.begin() + 192);
+    // prompt=300, df_win=200 => required restored range is [100, 191].
+    cov_complete.df_valid_lo = 100;
+    cov_complete.df_valid_hi = 191;
+    assert(q4iq::prefix_dflash_restore_allowed(cov_complete, 300, 200));
+    assert(q4iq::find_best_prefix_checkpoint({cov_complete}, cov_prompt, SIZE_MAX, 300, 200, true) == 0);
+
+    cov_incomplete = cov_complete;
+    cov_incomplete.df_valid_lo = 150; // gap 100..149
+    assert(!q4iq::prefix_dflash_restore_allowed(cov_incomplete, 300, 200));
+    assert(q4iq::find_best_prefix_checkpoint({cov_incomplete}, cov_prompt, SIZE_MAX, 300, 200, true) == -1);
+    // Without DFlash2 (nospec) the existing recurrent-prefix policy is unchanged.
+    assert(q4iq::find_best_prefix_checkpoint({cov_incomplete}, cov_prompt, SIZE_MAX, 300, 200, false) == 0);
+
+    cov_unknown = cov_complete;
+    cov_unknown.df_valid_lo = 0;
+    cov_unknown.df_valid_hi = -1;
+    assert(!q4iq::prefix_dflash_restore_allowed(cov_unknown, 300, 200));
+    assert(q4iq::find_best_prefix_checkpoint({cov_unknown}, cov_prompt, SIZE_MAX, 300, 200, true) == -1);
+
+    // If suffix prefill starts at/before the required window start, it
+    // overwrites the entire window; no restored DFlash2 positions are needed.
+    cov_early.pos = 100;
+    cov_early.prefix_ids.assign(cov_prompt.begin(), cov_prompt.begin() + 100);
+    assert(q4iq::prefix_dflash_restore_allowed(cov_unknown, 300, 200) == false);
+    assert(q4iq::prefix_dflash_restore_allowed(cov_early, 300, 200));
+
+    // TP2 common selection must not partially restore a position that is
+    // incomplete/unproven on the rank holding draft KV.
+    std::vector<PrefixCheckpointMeta> rank_complete{cov_complete};
+    std::vector<PrefixCheckpointMeta> rank_incomplete{cov_incomplete};
+    assert(q4iq::find_common_prefix_checkpoint(rank_complete, rank_incomplete, cov_prompt,
+                                               SIZE_MAX, 300, 200, false, true) == 0);
+    assert(q4iq::find_common_prefix_checkpoint(rank_complete, rank_incomplete, cov_prompt,
+                                               SIZE_MAX, 300, 200, true, true) == 0);
+    assert(q4iq::find_common_prefix_checkpoint(rank_complete, rank_complete, cov_prompt,
+                                               SIZE_MAX, 300, 200, false, true) == 192);
+    // A lower common checkpoint with complete coverage is still selectable.
+    cov_low.pos = 128;
+    cov_low.stamp = 2;
+    cov_low.prefix_ids.assign(cov_prompt.begin(), cov_prompt.begin() + 128);
+    cov_low.df_valid_lo = 100;
+    cov_low.df_valid_hi = 127;
+    assert(q4iq::find_common_prefix_checkpoint({cov_low, cov_complete}, {cov_low, cov_incomplete},
+                                               cov_prompt, SIZE_MAX, 300, 200, false, true) == 128);
+
     assert(q4iq::choose_prefix_victim(slots, 64) == 0); // replace same depth
     assert(q4iq::choose_prefix_victim(slots, 96) == 2); // oldest stamp
     q4iq::invalidate_prefix_checkpoints_after(slots, 64);

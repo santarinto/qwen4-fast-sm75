@@ -1443,6 +1443,10 @@ struct Qwen4IQEngine {
 
     int cur_pos = 0;
     int df_ctx_len = 0;
+    // Actual contiguous absolute positions committed into the DFlash2 draft-KV
+    // ring. Empty/unproven coverage has df_valid_lo > df_valid_hi.
+    int df_valid_lo = 0;
+    int df_valid_hi = -1;
     int vram_experts = 0;
     int total_experts = NUM_LAYERS * NUM_EXPERTS;
 
@@ -4067,6 +4071,8 @@ struct Qwen4IQEngine {
         }
         cur_pos = 0;
         df_ctx_len = 0;
+        df_valid_lo = 0;
+        df_valid_hi = -1;
         int64_t eos2[2] = {PLE_EOS_ID, PLE_EOS_ID};
         CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, eos2, sizeof(eos2), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemsetAsync(d_ple_conv_state, 0, 9 * HC_DIM * sizeof(__nv_bfloat16), stream));
@@ -5556,6 +5562,22 @@ struct Qwen4IQEngine {
     // ========================================================================
     // DFlash2 Context Commit + Draft Block (165 MiB VRAM + 0-VRAM UVA codebooks!)
     // ========================================================================
+    void note_df_committed(int base_pos, int n_tok) {
+        if (n_tok <= 0) return;
+        const int lo = base_pos;
+        const int hi = base_pos + n_tok - 1;
+        if (df_valid_lo <= df_valid_hi &&
+            lo <= df_valid_hi + 1 && hi >= df_valid_lo - 1) {
+            df_valid_lo = std::min(df_valid_lo, lo);
+            df_valid_hi = std::max(df_valid_hi, hi);
+        } else {
+            df_valid_lo = lo;
+            df_valid_hi = hi;
+        }
+        if (df_valid_hi - df_valid_lo + 1 > DF_SLIDING_WIN)
+            df_valid_lo = df_valid_hi - DF_SLIDING_WIN + 1;
+    }
+
     void dflash2_commit_ctx(int n_tok, const int* pos_ptr, int base_pos_imm, cudaStream_t st_override = nullptr, int tap_offset = 0,
                             const __nv_bfloat16* taps_base = nullptr) {
         if (!has_dflash || n_tok <= 0) return;
@@ -5572,7 +5594,10 @@ struct Qwen4IQEngine {
             k_df_store_ctx_kv<<<dim3(n_tok, 2), 128, 0, st>>>(
                 d_df_ctx_kv, df_layers[l].k_norm, d_df_k_cache[l], d_df_v_cache[l], pos_ptr, base_pos_imm);
         }
-        if (pos_ptr == nullptr) df_ctx_len = base_pos_imm + n_tok;
+        if (pos_ptr == nullptr) {
+            df_ctx_len = base_pos_imm + n_tok;
+            note_df_committed(base_pos_imm, n_tok);
+        }
     }
 
     void dflash2_draft_body(const int* ctx_len_ptr, int ctx_len_imm) {
@@ -5929,18 +5954,44 @@ struct Qwen4IQEngine {
                     std::vector<uint16_t>* dump_host = nullptr, int dump_cap = 0) {
         prefix_cache_reused = 0;
         prefix_cache_prefilled = 0;
+        const int N = (int)ids.size();
         const size_t resident_prefix_limit = q4iq::exact_prefix_length(ids, prefix_cache_resident_ids);
-        int reuse_slot = forced_prefix_pos >= 0
-            ? (forced_prefix_pos > 0 && (size_t)forced_prefix_pos <= resident_prefix_limit
-                   ? prefix_cache.find_slot_at_pos(ids, forced_prefix_pos) : -1)
-            : prefix_cache.find_best_slot(ids, resident_prefix_limit);
+        int reuse_slot = -1;
+        if (forced_prefix_pos >= 0) {
+            if (forced_prefix_pos > 0 && (size_t)forced_prefix_pos <= resident_prefix_limit)
+                reuse_slot = prefix_cache.find_slot_at_pos(ids, forced_prefix_pos, N, has_dflash);
+        } else {
+            reuse_slot = prefix_cache.find_best_slot(ids, resident_prefix_limit, N, has_dflash);
+        }
+        // Guard before restore: a DFlash2 checkpoint must have actually saved
+        // all draft-KV positions that suffix prefill will not overwrite.
+        if (reuse_slot >= 0 && has_dflash &&
+            !prefix_cache.slot_dflash_covers_restore(reuse_slot, N)) {
+            int saved_lo = 0, saved_hi = -1;
+            const bool has_saved = prefix_cache.slot_dflash_range(reuse_slot, saved_lo, saved_hi);
+            std::fprintf(stderr,
+                "PFCACHE_REJECT rank=%d pos=%d prompt_len=%d required_lo=%d saved_df=[%d,%d] has_saved=%d\n",
+                tp2_mode ? tp2_rank : -1, prefix_cache.slot_position(reuse_slot), N,
+                std::max(0, N - DF_SLIDING_WIN),
+                saved_lo, saved_hi, (int)has_saved);
+            std::fflush(stderr);
+            reuse_slot = -1;
+        }
         int start_pos = 0;
         if (reuse_slot >= 0) {
+            int slot_df_lo = 0, slot_df_hi = -1;
+            const bool slot_has_df = prefix_cache.slot_dflash_range(reuse_slot, slot_df_lo, slot_df_hi);
             start_pos = prefix_cache.restore_checkpoint(
                 reuse_slot, d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
                 d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream);
-            if (start_pos <= 0 || (start_pos & 63) != 0 || start_pos >= (int)ids.size()) {
+            if (start_pos <= 0 || (start_pos & 63) != 0 || start_pos >= N) {
                 start_pos = 0;
+            } else if (has_dflash && slot_has_df) {
+                df_valid_lo = slot_df_lo;
+                df_valid_hi = slot_df_hi;
+            } else {
+                df_valid_lo = 0;
+                df_valid_hi = -1;
             }
         }
         if (start_pos == 0) {
@@ -5956,7 +6007,6 @@ struct Qwen4IQEngine {
         }
         merged_windows_run = 0;
         merged_slices_run = 0;
-        int N = (int)ids.size();
         if (N <= 0) {
             // No stale d_out_ids read for an empty prompt (prompts are
             // validated upstream; EOS is the documented start fallback).
@@ -5974,7 +6024,7 @@ struct Qwen4IQEngine {
             prefix_cache.save_checkpoint(pos, ids.data(), d_gdn_state, d_gdn_conv_state,
                 d_ple_conv_state, d_ple_prev, d_idx_tail,
                 has_dflash ? d_df_k_cache : nullptr, has_dflash ? d_df_v_cache : nullptr,
-                has_dflash, stream);
+                has_dflash, df_valid_lo, df_valid_hi, stream);
             prefix_cache_prefilled = (uint64_t)pos;
         };
         for (int p = start_pos, B; p < N; p += B) {
@@ -8894,7 +8944,8 @@ struct TP2Runner {
 
         auto choose_common_prefix = [&]() {
             const int common_pos = r0->prefix_cache.common_prefix_pos(r1->prefix_cache, prompt_ids,
-                r0->prefix_cache_resident_ids, r1->prefix_cache_resident_ids);
+                r0->prefix_cache_resident_ids, r1->prefix_cache_resident_ids,
+                (int)prompt_ids.size(), r0->has_dflash, r1->has_dflash);
             r0->forced_prefix_pos = common_pos;
             r1->forced_prefix_pos = common_pos;
         };
@@ -9480,7 +9531,8 @@ struct TP2Runner {
         Qwen4IQEngine* r0 = ranks[0];
         Qwen4IQEngine* r1 = ranks[1];
         const int common_pos = r0->prefix_cache.common_prefix_pos(r1->prefix_cache, prompt,
-            r0->prefix_cache_resident_ids, r1->prefix_cache_resident_ids);
+            r0->prefix_cache_resident_ids, r1->prefix_cache_resident_ids,
+            (int)prompt.size(), r0->has_dflash, r1->has_dflash);
         r0->forced_prefix_pos = common_pos;
         r1->forced_prefix_pos = common_pos;
         const q4_sample::SampleConfig sample_cfg = r0->sample_cfg;

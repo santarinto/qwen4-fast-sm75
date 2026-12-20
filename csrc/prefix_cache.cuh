@@ -128,38 +128,116 @@ struct HybridPrefixCache {
         return out;
     }
 
-    int find_best_slot(const std::vector<int64_t>& ids, size_t resident_prefix_limit = SIZE_MAX) const {
+    int find_best_slot(const std::vector<int64_t>& ids, size_t resident_prefix_limit = SIZE_MAX,
+                       int prompt_len = -1, bool require_dflash_coverage = false) const {
         if (!enabled) return -1;
         const auto m = metadata();
-        return find_best_prefix_checkpoint(m, ids, resident_prefix_limit);
+        return find_best_prefix_checkpoint(m, ids, resident_prefix_limit, prompt_len, DF_WIN,
+                                           require_dflash_coverage);
     }
 
-    int find_slot_at_pos(const std::vector<int64_t>& ids, int pos) const {
+    int find_slot_at_pos(const std::vector<int64_t>& ids, int pos,
+                         int prompt_len = -1, bool require_dflash_coverage = false) const {
         if (!enabled || pos <= 0 || static_cast<size_t>(pos) >= ids.size()) return -1;
         for (int i = 0; i < static_cast<int>(slots.size()); ++i) {
             const Slot& s = slots[static_cast<size_t>(i)];
-            if (s.pos == pos && prefix_checkpoint_matches(s, ids)) return i;
+            if (s.pos == pos && prefix_checkpoint_matches(s, ids) &&
+                (!require_dflash_coverage || prefix_dflash_restore_allowed(s, prompt_len, DF_WIN)))
+                return i;
         }
         return -1;
     }
 
     int common_prefix_pos(const HybridPrefixCache& other, const std::vector<int64_t>& ids,
                           const std::vector<int64_t>& resident_ids,
-                          const std::vector<int64_t>& other_resident_ids) const {
+                          const std::vector<int64_t>& other_resident_ids,
+                          int prompt_len = -1, bool require_dflash_self = false,
+                          bool require_dflash_other = false) const {
         if (!enabled || !other.enabled) return 0;
         const size_t resident_limit = exact_prefix_length(ids, resident_ids);
         const size_t other_limit = exact_prefix_length(ids, other_resident_ids);
-        return find_common_prefix_checkpoint(metadata(), other.metadata(), ids,
-                                             std::min(resident_limit, other_limit));
+        const size_t limit = std::min(resident_limit, other_limit);
+        const auto self_meta = metadata();
+        const auto other_meta = other.metadata();
+        const int chosen = find_common_prefix_checkpoint(
+            self_meta, other_meta, ids, limit, prompt_len, DF_WIN,
+            require_dflash_self, require_dflash_other);
+        if (chosen == 0 && prompt_len > 0 && (require_dflash_self || require_dflash_other)) {
+            const int raw = find_common_prefix_checkpoint(self_meta, other_meta, ids, limit);
+            if (raw > 0) {
+                int self_lo = 0, self_hi = -1, other_lo = 0, other_hi = -1;
+                bool self_found = false, other_found = false;
+                for (const auto& sl : self_meta) {
+                    if (sl.pos == raw) {
+                        self_lo = sl.df_valid_lo; self_hi = sl.df_valid_hi;
+                        self_found = true; break;
+                    }
+                }
+                for (const auto& sl : other_meta) {
+                    if (sl.pos == raw) {
+                        other_lo = sl.df_valid_lo; other_hi = sl.df_valid_hi;
+                        other_found = true; break;
+                    }
+                }
+                std::fprintf(stderr,
+                    "PFCACHE_REJECT raw_pos=%d chosen=0 prompt_len=%d required_lo=%d "
+                    "self_df=[%d,%d] other_df=[%d,%d] self_has=%d other_has=%d\n",
+                    raw, prompt_len, std::max(0, prompt_len - DF_WIN),
+                    self_found ? self_lo : 0, self_found ? self_hi : -1,
+                    other_found ? other_lo : 0, other_found ? other_hi : -1,
+                    (int)self_found, (int)other_found);
+                std::fflush(stderr);
+            }
+        }
+        return chosen;
+    }
+
+    int slot_position(int slot_idx) const {
+        if (slot_idx < 0 || slot_idx >= static_cast<int>(slots.size())) return 0;
+        return slots[static_cast<size_t>(slot_idx)].pos;
+    }
+
+    // True only when the slot's actually saved DFlash2 draft-KV interval covers
+    // every position the current suffix prefill will not overwrite. Missing or
+    // unproven coverage rejects the restore.
+    bool slot_dflash_covers_restore(int slot_idx, int prompt_len) const {
+        if (slot_idx < 0 || slot_idx >= static_cast<int>(slots.size()) ||
+            prompt_len <= 0) return false;
+        const Slot& s = slots[static_cast<size_t>(slot_idx)];
+        if (s.pos <= 0 || s.pos >= prompt_len) return false;
+        const int window_start = std::max(0, prompt_len - DF_WIN);
+        if (s.pos <= window_start) return true;
+        return s.has_df && prefix_dflash_range_covers(s, window_start, s.pos - 1);
+    }
+
+    bool slot_dflash_range(int slot_idx, int& lo, int& hi) const {
+        lo = 0;
+        hi = -1;
+        if (slot_idx < 0 || slot_idx >= static_cast<int>(slots.size())) return false;
+        const Slot& s = slots[static_cast<size_t>(slot_idx)];
+        if (!s.has_df || s.df_valid_lo > s.df_valid_hi) return false;
+        lo = s.df_valid_lo;
+        hi = s.df_valid_hi;
+        return true;
     }
 
     void invalidate_all() {
-        for (auto& s : slots) { s.pos = 0; s.prefix_ids.clear(); }
+        for (auto& s : slots) {
+            s.pos = 0;
+            s.prefix_ids.clear();
+            s.df_valid_lo = 0;
+            s.df_valid_hi = -1;
+        }
     }
 
     void invalidate_after(int valid_pos) {
         for (auto& s : slots) {
-            if (s.pos > valid_pos) { s.pos = 0; s.prefix_ids.clear(); }
+            if (s.pos > valid_pos) {
+                s.pos = 0;
+                s.prefix_ids.clear();
+                s.df_valid_lo = 0;
+                s.df_valid_hi = -1;
+            }
         }
     }
 
@@ -172,7 +250,8 @@ struct HybridPrefixCache {
                          const __nv_bfloat16* d_ple_conv_state, const int64_t* d_ple_prev,
                          __nv_bfloat16* const* d_idx_tail,
                          __nv_bfloat16* const* d_df_k_cache, __nv_bfloat16* const* d_df_v_cache,
-                         bool has_dflash, cudaStream_t stream) {
+                         bool has_dflash, int df_valid_lo, int df_valid_hi,
+                         cudaStream_t stream) {
         if (!enabled || pos <= 0 || (pos & 63) != 0) return;
         const int idx = choose_victim(pos);
         if (idx < 0) return;
@@ -180,6 +259,8 @@ struct HybridPrefixCache {
         s.pos = pos;
         s.stamp = ++clock_tick;
         s.prefix_ids.assign(ids, ids + pos);
+        s.df_valid_lo = 0;
+        s.df_valid_hi = -1;
         const size_t state_bytes = gdn_state_bytes();
         for (int i = 0; i < 30; ++i) {
             CUDA_CHECK(cudaMemcpyAsync(s.h_blob + s.off_gdn_state + (size_t)i * state_bytes,
@@ -197,13 +278,22 @@ struct HybridPrefixCache {
                                            d_idx_tail[q], IDX_TAIL_BYTES, cudaMemcpyDeviceToHost, stream));
         }
         if (has_dflash && s.has_df && d_df_k_cache && d_df_v_cache) {
+            bool df_copied = true;
             for (int l = 0; l < DF_LAYERS; ++l) {
                 if (d_df_k_cache[l])
                     CUDA_CHECK(cudaMemcpyAsync(s.h_blob + s.off_df_k + (size_t)l * DF_KV_BYTES,
                                                d_df_k_cache[l], DF_KV_BYTES, cudaMemcpyDeviceToHost, stream));
+                else
+                    df_copied = false;
                 if (d_df_v_cache[l])
                     CUDA_CHECK(cudaMemcpyAsync(s.h_blob + s.off_df_v + (size_t)l * DF_KV_BYTES,
                                                d_df_v_cache[l], DF_KV_BYTES, cudaMemcpyDeviceToHost, stream));
+                else
+                    df_copied = false;
+            }
+            if (df_copied && df_valid_lo <= df_valid_hi) {
+                s.df_valid_lo = df_valid_lo;
+                s.df_valid_hi = df_valid_hi;
             }
         }
     }

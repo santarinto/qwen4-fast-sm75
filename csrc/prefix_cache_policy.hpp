@@ -15,6 +15,11 @@ struct PrefixCheckpointMeta {
     int pos = 0;
     uint64_t stamp = 0;
     std::vector<int64_t> prefix_ids;
+    // Inclusive absolute positions actually committed into the DFlash2 draft-KV
+    // ring when this checkpoint was saved. An empty/unproven range has
+    // df_valid_lo > df_valid_hi.
+    int df_valid_lo = 0;
+    int df_valid_hi = -1;
 };
 
 inline size_t align_prefix_blob(size_t n) { return (n + 63u) & ~size_t(63u); }
@@ -78,9 +83,32 @@ inline size_t exact_prefix_length(const std::vector<int64_t>& a,
     return i;
 }
 
+inline bool prefix_dflash_range_covers(const PrefixCheckpointMeta& slot,
+                                       int required_lo, int required_hi) {
+    if (required_lo > required_hi) return true;
+    return slot.df_valid_lo <= required_lo && slot.df_valid_hi >= required_hi;
+}
+
+// A checkpoint restored for prompt_len (at slot.pos) must actually cover every
+// DFlash2 draft-KV position that the remaining suffix prefill will not
+// overwrite. Suffix prefill commits positions >= max(0, prompt_len - df_win).
+// If slot.pos <= that window start, suffix prefill fills the whole needed
+// window; otherwise the saved interval must cover [window_start, pos-1].
+inline bool prefix_dflash_restore_allowed(const PrefixCheckpointMeta& slot,
+                                          int prompt_len, int df_win) {
+    if (slot.pos <= 0 || prompt_len <= 0 || df_win <= 0) return false;
+    if (slot.pos >= prompt_len) return false;
+    const int window_start = std::max(0, prompt_len - df_win);
+    if (slot.pos <= window_start) return true;
+    return prefix_dflash_range_covers(slot, window_start, slot.pos - 1);
+}
+
 inline int find_best_prefix_checkpoint(const std::vector<PrefixCheckpointMeta>& slots,
                                        const std::vector<int64_t>& ids,
-                                       size_t resident_prefix_limit = SIZE_MAX) {
+                                       size_t resident_prefix_limit = SIZE_MAX,
+                                       int prompt_len = -1,
+                                       int df_win = 2048,
+                                       bool require_dflash_coverage = false) {
     int best = -1;
     int best_pos = 0;
     if (ids.size() <= 64) return best;
@@ -88,6 +116,8 @@ inline int find_best_prefix_checkpoint(const std::vector<PrefixCheckpointMeta>& 
         const auto& slot = slots[static_cast<size_t>(i)];
         if (static_cast<size_t>(slot.pos) <= resident_prefix_limit &&
             prefix_checkpoint_matches(slot, ids) && slot.pos > best_pos) {
+            if (require_dflash_coverage &&
+                !prefix_dflash_restore_allowed(slot, prompt_len, df_win)) continue;
             best = i;
             best_pos = slot.pos;
         }
@@ -98,16 +128,23 @@ inline int find_best_prefix_checkpoint(const std::vector<PrefixCheckpointMeta>& 
 inline int find_common_prefix_checkpoint(const std::vector<PrefixCheckpointMeta>& a,
                                          const std::vector<PrefixCheckpointMeta>& b,
                                          const std::vector<int64_t>& ids,
-                                         size_t resident_prefix_limit = SIZE_MAX) {
+                                         size_t resident_prefix_limit = SIZE_MAX,
+                                         int prompt_len = -1,
+                                         int df_win = 2048,
+                                         bool require_dflash_a = false,
+                                         bool require_dflash_b = false) {
     int best_pos = 0;
+    if (require_dflash_a && prompt_len <= 0) return 0;
+    if (require_dflash_b && prompt_len <= 0) return 0;
     for (const auto& sa : a) {
         if (static_cast<size_t>(sa.pos) > resident_prefix_limit ||
             !prefix_checkpoint_matches(sa, ids)) continue;
+        if (require_dflash_a && !prefix_dflash_restore_allowed(sa, prompt_len, df_win)) continue;
         for (const auto& sb : b) {
-            if (sb.pos == sa.pos && prefix_checkpoint_matches(sb, ids)) {
-                best_pos = std::max(best_pos, sa.pos);
-                break;
-            }
+            if (sb.pos != sa.pos || !prefix_checkpoint_matches(sb, ids)) continue;
+            if (require_dflash_b && !prefix_dflash_restore_allowed(sb, prompt_len, df_win)) continue;
+            best_pos = std::max(best_pos, sa.pos);
+            break;
         }
     }
     return best_pos;
@@ -129,6 +166,8 @@ inline void invalidate_prefix_checkpoints(std::vector<PrefixCheckpointMeta>& slo
     for (auto& slot : slots) {
         slot.pos = 0;
         slot.prefix_ids.clear();
+        slot.df_valid_lo = 0;
+        slot.df_valid_hi = -1;
     }
 }
 
@@ -138,6 +177,8 @@ inline void invalidate_prefix_checkpoints_after(std::vector<PrefixCheckpointMeta
         if (slot.pos > valid_pos) {
             slot.pos = 0;
             slot.prefix_ids.clear();
+            slot.df_valid_lo = 0;
+            slot.df_valid_hi = -1;
         }
     }
 }
