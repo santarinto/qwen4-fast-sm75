@@ -92,17 +92,18 @@ if __name__ == "__main__":
     cache.add_argument("--expert-cache-mib", type=int, default=0, help="RAM for packed experts with --resident-dense")
     cache.add_argument("--expert-vram-mib", type=int, default=0, help="native GGUF expert cache per GPU in MiB")
     p.add_argument("--device-expert", action="store_true", help="keep routed SwiGLU and Q8_K on the expert GPU")
+    p.add_argument("--group-experts", action="store_true", help="collect device expert results once per active rank")
     p.add_argument("--probe",type=Path,default=Path("six"))
     p.add_argument("files",nargs="+")
     args = p.parse_args()
     budget = args.expert_cache_mib or args.expert_vram_mib
-    if args.device_expert and not args.expert_vram_mib:
-        p.error("--device-expert requires --expert-vram-mib")
+    if (args.device_expert or args.group_experts) and not args.expert_vram_mib:
+        p.error("device experts require --expert-vram-mib")
     if budget < 0 or (budget and not args.resident_dense):
         p.error("expert cache requires --resident-dense and a nonnegative size")
     with s24.Model(args.files) as model:
         backend = Q8(args.cuda)
         if args.resident_dense:
             backend.load_dense(model, args.expert_cache_mib << 20, expert_vram_bytes=args.expert_vram_mib << 20,
-                               device_expert=args.device_expert)
+                               device_expert=args.device_expert, group_experts=args.group_experts)
         print(json.dumps(parity(model,backend,args.probe),indent=2))

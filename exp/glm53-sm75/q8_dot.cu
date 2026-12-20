@@ -258,24 +258,11 @@ __global__ void expert_activation(const float *gate, const float *up, Activation
 }
 }
 
-// One S24 expert, same resident GGUF kernels as q8dot_gguf. The default
-// stream orders reuse of X for the down input after both GEMVs finish.
-extern "C" int q8_expert(int dev, int type, int tokens, const Byte *wg, const Byte *wu,
-                         const Byte *wd, const Byte *x, float *y, Byte *debug) {
-    if (dev < 0 || dev > 1 || (type != 18 && type != 22) || tokens < 1 || tokens > 8 ||
-        !wg || !wu || !wd || !x || !y) return -1;
-    TRY(cudaSetDevice(dev));
-    Scratch& s = scratch(dev);
-    const size_t mid = tokens*2048*sizeof(float);
-    const size_t xb = tokens*16*sizeof(ActivationBlock);
-    TRY(s.X.reserve(xb));
-    TRY(s.W.reserve((debug ? 3 : 2)*mid));
-    TRY(s.Y.reserve(2*mid));
-    auto *qx = static_cast<Byte *>(s.X.p);
-    auto *gate = static_cast<float *>(s.W.p);
+// The default stream orders reuse of X for down after both input GEMVs,
+// and reuse of gate/up scratch between consecutive experts on this rank.
+static int enqueue_expert(int type, int tokens, const Byte *wg, const Byte *wu,
+                          const Byte *wd, Byte *qx, float *gate, float *out, bool debug) {
     auto *up = gate + tokens*2048;
-    auto *out = static_cast<float *>(s.Y.p);
-    TRY(cudaMemcpy(qx, x, xb, cudaMemcpyHostToDevice));
     const dim3 grid(2048/4, tokens);
     kernel<16,true><<<grid,32>>>(wg,qx,gate,2048,16*66,16,16*292);
     TRY(cudaGetLastError());
@@ -290,10 +277,96 @@ extern "C" int q8_expert(int dev, int type, int tokens, const Byte *wg, const By
     else
         kernel<22,true><<<down,32>>>(wd,qx,out,4096,8*82,8,8*292);
     TRY(cudaGetLastError());
+    return 0;
+}
+
+extern "C" int q8_expert(int dev, int type, int tokens, const Byte *wg, const Byte *wu,
+                         const Byte *wd, const Byte *x, float *y, Byte *debug) {
+    if (dev < 0 || dev > 1 || (type != 18 && type != 22) || tokens < 1 || tokens > 8 ||
+        !wg || !wu || !wd || !x || !y) return -1;
+    TRY(cudaSetDevice(dev));
+    Scratch& s = scratch(dev);
+    const size_t mid = tokens*2048*sizeof(float);
+    const size_t xb = tokens*16*sizeof(ActivationBlock);
+    TRY(s.X.reserve(xb));
+    TRY(s.W.reserve((debug ? 3 : 2)*mid));
+    TRY(s.Y.reserve(2*mid));
+    auto *qx = static_cast<Byte *>(s.X.p);
+    auto *gate = static_cast<float *>(s.W.p);
+    auto *out = static_cast<float *>(s.Y.p);
+    TRY(cudaMemcpy(qx, x, xb, cudaMemcpyHostToDevice));
+    int rc = enqueue_expert(type,tokens,wg,wu,wd,qx,gate,out,debug != nullptr);
+    if (rc) return rc;
     TRY(cudaMemcpy(y, out, 2*mid, cudaMemcpyDeviceToHost));
     if (debug) { // single-expert regression only
         TRY(cudaMemcpy(debug, gate, 3*mid, cudaMemcpyDeviceToHost));
         TRY(cudaMemcpy(debug+3*mid, qx, xb/2, cudaMemcpyDeviceToHost));
+    }
+    return 0;
+}
+
+struct ExpertJob {
+    const Byte *gate, *up, *down;
+    int rows;
+};
+
+// On an early return drain any submitted work before the caller can recycle
+// model slots. Normally each blocking result copy is the only host wait.
+struct PendingExperts {
+    bool pending[2] = {};
+    ~PendingExperts() {
+        for (int d=0; d<2; ++d)
+            if (pending[d] && cudaSetDevice(d)==cudaSuccess) cudaStreamSynchronize(nullptr);
+    }
+};
+
+extern "C" int q8_expert_groups(int type, int n0, int n1, int tokens,
+                                const ExpertJob *jobs, const Byte *x, float *y) {
+    if ((type!=18 && type!=22) || tokens<1 || tokens>8 || !jobs || !x || !y ||
+        n0<0 || n1<0 || n0>64 || n1>64 || n0+n1>tokens*8) return -1;
+    constexpr int xb = 16*sizeof(ActivationBlock), width = 4096;
+    const int split[] = {0,n0,n0+n1};
+    int rows[2] = {}, largest[2] = {};
+    for (int d=0; d<2; ++d) {
+        for (int i=split[d]; i<split[d+1]; ++i) {
+            const auto &j = jobs[i];
+            if (!j.gate || !j.up || !j.down || j.rows<1 || j.rows>tokens) return -1;
+            rows[d] += j.rows;
+            if (j.rows>largest[d]) largest[d] = j.rows;
+        }
+    }
+    if (rows[0]+rows[1]!=tokens*8) return -1;
+    // Allocate before enqueueing. Output ranges stay disjoint until collection.
+    for (int d=0; d<2; ++d) if (rows[d]) {
+        TRY(cudaSetDevice(d));
+        Scratch &s = scratch(d);
+        TRY(s.X.reserve(rows[d]*xb));
+        TRY(s.W.reserve(largest[d]*width*sizeof(float)));
+        TRY(s.Y.reserve(rows[d]*width*sizeof(float)));
+    }
+    PendingExperts guard;
+    for (int d=0; d<2; ++d) if (rows[d]) {
+        TRY(cudaSetDevice(d));
+        Scratch &s = scratch(d);
+        auto *qx = static_cast<Byte *>(s.X.p);
+        auto *out = static_cast<float *>(s.Y.p);
+        guard.pending[d] = true;
+        TRY(cudaMemcpy(qx,x,rows[d]*xb,cudaMemcpyHostToDevice));
+        x += rows[d]*xb;
+        for (int i=split[d]; i<split[d+1]; ++i) {
+            const auto &j = jobs[i];
+            int rc = enqueue_expert(type,j.rows,j.gate,j.up,j.down,qx,
+                                    static_cast<float *>(s.W.p),out,false);
+            if (rc) return rc;
+            qx += j.rows*xb;
+            out += j.rows*width;
+        }
+    }
+    for (int d=0; d<2; ++d) if (rows[d]) {
+        TRY(cudaSetDevice(d));
+        TRY(cudaMemcpy(y,scratch(d).Y.p,rows[d]*width*sizeof(float),cudaMemcpyDeviceToHost));
+        guard.pending[d] = false;
+        y += rows[d]*width;
     }
     return 0;
 }

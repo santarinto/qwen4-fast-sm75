@@ -6,6 +6,7 @@ import sys
 from collections import OrderedDict
 from contextlib import ExitStack
 from pathlib import Path
+from threading import RLock
 from typing import NamedTuple
 
 import numpy as np
@@ -43,12 +44,18 @@ class DeviceRows(NamedTuple):
     pitch: int
 
 
+class ExpertJob(ct.Structure):
+    _fields_ = [("gate", ct.c_void_p), ("up", ct.c_void_p), ("down", ct.c_void_p),
+                ("rows", ct.c_int)]
+
+
 class DeviceExperts:
     """Native GGUF triples in a fixed-size LRU arena per rank, owned by load_dense."""
 
     def __init__(self, model, gpu, capacity, cleanup):
         self.model = model
         self.gpu = gpu
+        self.lock = RLock()
         self.tables = [OrderedDict(), OrderedDict()]
         self.layers = {}
         for layer in range(3, 45):
@@ -68,16 +75,22 @@ class DeviceExperts:
         self.clear()
 
     def _release(self, rank, base):
-        self.model = None
-        self.tables[rank].clear()
-        check(self.gpu.dense_free(rank, base))
+        with self.lock:
+            self.model = None
+            self.tables[rank].clear()
+            check(self.gpu.dense_free(rank, base))
 
     def clear(self):
-        for table in self.tables:
-            table.clear()
-        self.hits = self.misses = self.evictions = self.uploaded = 0
+        with self.lock:
+            for table in self.tables:
+                table.clear()
+            self.hits = self.misses = self.evictions = self.uploaded = 0
 
     def get(self, model, layer, expert):
+        with self.lock:
+            return self._get(model,layer,expert)
+
+    def _get(self, model, layer, expert):
         if self.model is None or model is not self.model or layer not in self.layers or not 0 <= expert < 288:
             raise ValueError("invalid model or trunk expert")
         rank = expert % 2
@@ -88,7 +101,7 @@ class DeviceExperts:
             table.move_to_end(key)
             return table[key]
 
-        # The previous expert's final D2H has completed before this slot can be reused.
+        # A group holds the lock until both ranks have completed collection.
         self.misses += 1
         if len(table) == self.limit:
             _, victim = table.popitem(last=False)
@@ -120,6 +133,7 @@ class DeviceExperts:
 class Q8(Rounded):
     expert_cache = None
     device_expert = False
+    group_experts = False
 
     def __init__(self, cuda=False, emulate=False):
         super().__init__(cuda, HERE if (HERE/"libggml-base.so").exists() else HERE/".ref/bin")
@@ -141,6 +155,7 @@ class Q8(Rounded):
         self.gpu.q8dot_dense.argtypes = [ct.c_int]*6 + [ct.c_void_p,u,f]
         self.gpu.q8dot_gguf.argtypes = self.gpu.q8dot_dense.argtypes
         self.gpu.q8_expert.argtypes = [ct.c_int]*3 + [ct.c_void_p]*3 + [u,f,ct.c_void_p]
+        self.gpu.q8_expert_groups.argtypes = [ct.c_int]*4 + [ct.POINTER(ExpertJob),u,f]
         self.gpu.dense_alloc.argtypes = [ct.c_int, ct.c_size_t, ct.POINTER(ct.c_void_p)]
         self.gpu.dense_upload.argtypes = [ct.c_int, ct.c_void_p, ct.c_char_p, ct.c_size_t]
         self.gpu.dense_free.argtypes = [ct.c_int, ct.c_void_p]
@@ -148,12 +163,13 @@ class Q8(Rounded):
         self.count = [0, 0]
         self.native_mla = False
 
-    def load_dense(self, model, expert_cache_bytes=0, *, expert_vram_bytes=0, device_expert=False):
+    def load_dense(self, model, expert_cache_bytes=0, *, expert_vram_bytes=0, device_expert=False,
+                   group_experts=False):
         if not self.cuda or self.dense_model is not None:
             raise ValueError("dense residency needs an unbound CUDA backend")
         if min(expert_cache_bytes, expert_vram_bytes) < 0 or (expert_cache_bytes and expert_vram_bytes):
             raise ValueError("select one nonnegative expert cache budget")
-        if device_expert and not expert_vram_bytes:
+        if (device_expert or group_experts) and not expert_vram_bytes:
             raise ValueError("device expert requires a native GGUF VRAM cache")
         plan = list(dense_slices(model))
         sizes = [0, 0]
@@ -182,10 +198,12 @@ class Q8(Rounded):
             self.expert_cache = ExpertCache(model, expert_cache_bytes)
         self._dense = pointers
         self.dense_model = model
-        self.device_expert = device_expert
+        self.device_expert = device_expert or group_experts
+        self.group_experts = group_experts
         return sizes
 
     def _free_dense(self, rank, base):
+        self.group_experts = False
         self.device_expert = False
         self.expert_cache = None
         self.dense_model = None
@@ -215,6 +233,41 @@ class Q8(Rounded):
             gate, up, act = debug[:3*mid].view(np.float32).reshape(3,len(x),2048)
             return gate, up, act, debug[3*mid:].reshape(len(x),8*292), out
         return out
+
+    def grouped_slots(self, model, layer, x, ids):
+        """Return expert rows in original token/top-k order, or None for the E fallback."""
+        if x.shape != (len(x),4096) or not 1 <= len(x) <= 8 or ids.shape != (len(x),8):
+            raise ValueError("invalid S24 top-8 batch")
+        cache = self.expert_cache
+        # Keep the same ascending expert order as np.unique within each rank.
+        positions = {}
+        for i, expert in enumerate(ids.ravel().tolist()):
+            positions.setdefault(expert, []).append(i)
+        experts = sorted(positions, key=lambda e: (e % 2,e))
+        n0 = sum(e % 2 == 0 for e in experts)
+        n1 = len(experts) - n0
+        # All distinct keys touched by this group stay MRU until the native call
+        # returns. Decide fallback before touching the LRU or doing any uploads.
+        if max(n0,n1) > cache.limit:
+            return None
+        order = np.array([i for e in experts for i in positions[e]], dtype=np.intp)
+        encoded = np.empty((len(x),16*292),np.uint8)
+        self.codecs["K"][0](np.ascontiguousarray(x),encoded,x.size)
+        packed = encoded[order//8]
+        out = np.empty((ids.size,4096),np.float32)
+        jobs = (ExpertJob*len(experts))()
+        with cache.lock:
+            for i,e in enumerate(experts):
+                slot = cache.get(model,layer,e)
+                jobs[i] = ExpertJob(slot["gate"].address,slot["up"].address,
+                                    slot["down"].address,len(positions[e]))
+            kind = cache.layers[layer]["down"].kind
+            check(self.gpu.q8_expert_groups(kind,n0,n1,len(x),jobs,packed,out))
+        self.count[0] += 3*n0
+        self.count[1] += 3*n1
+        slots = np.empty_like(out)
+        slots[order] = out
+        return slots.reshape(len(x),8,4096)
 
     def dense_matmul(self, model, key, start, rows, x, rank):
         if self.dense_model is not model:
@@ -297,6 +350,13 @@ class Stage(DSA):
         if self.native.device_expert:
             return self.native.run_expert(self.m, self.layer, expert_id, x)
         return super().expert(expert_id, x)
+
+    def expert_slots(self, x, ids):
+        if self.native.group_experts:
+            slots = self.native.grouped_slots(self.m,self.layer,x,ids)
+            if slots is not None:
+                return slots
+        return super().expert_slots(x,ids)
 
     def index(self, kv, iq, k, gate, weights):
         if self.history is None:

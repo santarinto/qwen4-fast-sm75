@@ -197,12 +197,16 @@ class DSA(Block):
         ids, weights = route(logits, self.f32("exp_probs_b.bias"))
         return logits, ids, weights
 
-    def moe(self, x):
-        logits, ids, weights = self.router(x)
+    def expert_slots(self, x, ids):
         slots = np.empty((*ids.shape, x.shape[1]), dtype=self.dtype)
         for expert in np.unique(ids):
             rows, pos = np.where(ids == expert)
             slots[rows, pos] = self.expert(int(expert), x[rows])
+        return slots
+
+    def moe(self, x):
+        logits, ids, weights = self.router(x)
+        slots = self.expert_slots(x, ids)
         routed = sum(slots[:, i]*weights[:, i, None] for i in range(8))
         g = self.rows("ffn_gate_shexp", x)
         u = self.rows("ffn_up_shexp", x)
