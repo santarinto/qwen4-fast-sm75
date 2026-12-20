@@ -2009,6 +2009,64 @@ __device__ __forceinline__ int64_t ple_row_iq(
     return rem + offsets[h];
 }
 
+// Direct-I/O path: materialize just the row indices selected by the normal
+// device-side hash (including TreeSpec's PLE context), then gather a compact
+// host-staged batch after the asynchronous O_DIRECT prefetch completes.
+__global__ void k_ple_hash_rows(
+    int B, const int64_t* __restrict__ token_ids,
+    const int64_t* __restrict__ prev_toks,
+    const int64_t* __restrict__ multipliers,
+    const int64_t* __restrict__ offsets,
+    const int64_t* __restrict__ vocab_sizes,
+    int64_t* __restrict__ rows,
+    const TreeSpecIQ* __restrict__ tree_spec) {
+    const int b = blockIdx.x;
+    const int h = blockIdx.y;
+    if (b < B && h < PLE_NUM_HEADS)
+        rows[(size_t)b * PLE_NUM_HEADS + h] = ple_row_iq(
+            b, h, token_ids, prev_toks, multipliers, offsets, vocab_sizes, tree_spec);
+}
+
+__device__ __forceinline__ uint16_t ple_load_u16_le(const uint8_t* p) {
+    return uint16_t(p[0]) | (uint16_t(p[1]) << 8);
+}
+
+// Raw-byte decoder equivalent to the resident typed PLE kernels. Records are
+// packed as [B, 16, row_bytes], so O_DIRECT alignment is confined to I/O and
+// does not leak into row addressing or change any table values.
+__global__ void k_ple_compact_lookup(
+    uint32_t ggml_type, uint32_t row_bytes,
+    const uint8_t* __restrict__ packed_rows,
+    __nv_bfloat16* __restrict__ ple_emb_out, size_t n_values) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_values) return;
+    const size_t rec = i / PLE_HEAD_DIM;
+    const unsigned d = unsigned(i % PLE_HEAD_DIM);
+    const uint8_t* row = packed_rows + rec * row_bytes;
+    float value = 0.0f;
+    if (ggml_type == GGML_TYPE_IQ4_NL) {
+        const unsigned blk = d >> 5, inb = d & 31;
+        const uint8_t* block = row + blk * 18;
+        const float scale = __half2float(__ushort_as_half(ple_load_u16_le(block)));
+        const uint8_t q = block[2 + (inb & 15)];
+        const unsigned nib = (inb < 16) ? (q & 15u) : (q >> 4);
+        value = scale * float(kvalues_iq4nl[nib]);
+    } else if (ggml_type == GGML_TYPE_Q8_0) {
+        const unsigned blk = d >> 5, inb = d & 31;
+        const uint8_t* block = row + blk * 34;
+        const float scale = __half2float(__ushort_as_half(ple_load_u16_le(block)));
+        const int q = int(static_cast<int8_t>(block[2 + inb]));
+        value = scale * float(q);
+    } else if (ggml_type == GGML_TYPE_BF16) {
+        const uint16_t bits = ple_load_u16_le(row + 2 * d);
+        reinterpret_cast<uint16_t*>(ple_emb_out)[i] = bits;
+        return;
+    } else if (ggml_type == GGML_TYPE_F16) {
+        value = __half2float(__ushort_as_half(ple_load_u16_le(row + 2 * d)));
+    }
+    ple_emb_out[i] = __float2bfloat16_rn(value);
+}
+
 // Q8_0 Variant A: lane l emits the 4 BF16 values at 4*l. A row is 34 u32
 // words (4 blocks of 34 B); aligned 32-bit loads only (the row start cycles
 // through word offsets 0/2/4/6 within a 32 B sector), scales/codes are

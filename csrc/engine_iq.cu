@@ -135,6 +135,7 @@ struct WinMmapUVA {
 
 #include "model_format_iq.hpp"
 #include "ple_gguf.hpp"
+#include "ple_direct_io.hpp"
 #include "input_validation.hpp"
 #include "kernels_iq_sm86.cuh"
 #include "kernels_tp2.cuh"
@@ -1018,6 +1019,15 @@ __global__ void __launch_bounds__(256) k_out_hc_silu_256(
     __nv_bfloat16* __restrict__ out_bf
 );
 
+struct Tp2PleGate {
+    std::mutex mu;
+    std::condition_variable cv;
+    uint64_t ready_seq = 0;
+    uint64_t rank1_failed_ack = 0;
+    bool failed = false;
+    std::string error;
+};
+
 struct Qwen4IQEngine {
     cudaStream_t stream      = nullptr;
     cudaStream_t stream_aux  = nullptr;
@@ -1192,6 +1202,18 @@ struct Qwen4IQEngine {
     uint8_t* h_ple_uva      = nullptr;
     const uint8_t* d_ple_base = nullptr;      // device base for every type
     PleDesc ple_desc{};                       // validated before the allocation
+    bool ple_direct_mode = false;
+    size_t ple_cache_mb = 256;
+    unsigned ple_prefetch_threads = 4;
+    PleDirectReader ple_direct_reader;
+    int64_t* d_ple_rows = nullptr;
+    int64_t* h_ple_rows = nullptr;
+    size_t ple_rows_capacity = 0;
+    uint8_t* h_ple_stage = nullptr;
+    const uint8_t* d_ple_stage = nullptr;
+    size_t ple_stage_capacity = 0;
+    Tp2PleGate* tp2_ple_gate = nullptr;
+    uint64_t tp2_ple_seq = 0;
     int64_t h_ple_mult[3]{};
     int64_t h_ple_offs[PLE_NUM_HEADS]{};
     int64_t h_ple_vsz[PLE_NUM_HEADS]{};
@@ -1742,6 +1764,132 @@ struct Qwen4IQEngine {
     // ========================================================================
     // Init: Load Dense + Auto-Budget KV + Hot/Cold Expert Placement!
     // ========================================================================
+    void ensure_ple_direct_capacity(size_t rows_needed, cudaStream_t stream) {
+        const bool grow_rows = rows_needed > ple_rows_capacity;
+        const bool grow_stage = rows_needed * ple_desc.row_bytes > ple_stage_capacity;
+        if ((grow_rows && (d_ple_rows || h_ple_rows)) ||
+            (grow_stage && h_ple_stage))
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (grow_rows) {
+            if (d_ple_rows) CUDA_CHECK(cudaFree(d_ple_rows));
+            if (h_ple_rows) CUDA_CHECK(cudaFreeHost(h_ple_rows));
+            CUDA_CHECK(cudaMalloc(&d_ple_rows, rows_needed * sizeof(int64_t)));
+            CUDA_CHECK(cudaHostAlloc(&h_ple_rows, rows_needed * sizeof(int64_t), cudaHostAllocDefault));
+            ple_rows_capacity = rows_needed;
+        }
+        const size_t needed = rows_needed * ple_desc.row_bytes;
+        if (grow_stage) {
+            if (h_ple_stage) CUDA_CHECK(cudaFreeHost(h_ple_stage));
+            h_ple_stage = nullptr;
+            d_ple_stage = nullptr;
+            CUDA_CHECK(cudaHostAlloc(&h_ple_stage, needed, cudaHostAllocMapped));
+            void* mapped = nullptr;
+            CUDA_CHECK(cudaHostGetDevicePointer(&mapped, h_ple_stage, 0));
+            d_ple_stage = reinterpret_cast<const uint8_t*>(mapped);
+            ple_stage_capacity = needed;
+        }
+    }
+
+    void tp2_ple_gate_publish_ready(uint64_t seq) {
+        if (!tp2_ple_gate) return;
+        {
+            std::lock_guard<std::mutex> lock(tp2_ple_gate->mu);
+            if (seq > tp2_ple_gate->ready_seq) tp2_ple_gate->ready_seq = seq;
+        }
+        tp2_ple_gate->cv.notify_all();
+    }
+
+    void tp2_ple_gate_fail(const std::string& message) {
+        if (!tp2_ple_gate) {
+            std::fprintf(stderr, "ERROR: direct PLE row fetch failed: %s\n", message.c_str());
+            std::fflush(stderr);
+            std::exit(1);
+        }
+        std::fprintf(stderr, "ERROR: [TP2] rank%d direct PLE row fetch failed: %s\n",
+                     tp2_rank, message.c_str());
+        std::fflush(stderr);
+        std::unique_lock<std::mutex> lock(tp2_ple_gate->mu);
+        if (!tp2_ple_gate->failed) {
+            tp2_ple_gate->failed = true;
+            tp2_ple_gate->error = message;
+        }
+        tp2_ple_gate->cv.notify_all();
+        if (tp2_rank == 0) {
+            const uint64_t wait_seq = tp2_ple_seq;
+            tp2_ple_gate->cv.wait_for(lock, std::chrono::seconds(5), [&]() {
+                return tp2_ple_gate->rank1_failed_ack >= wait_seq;
+            });
+        } else {
+            tp2_ple_gate->rank1_failed_ack = std::max(tp2_ple_gate->rank1_failed_ack, tp2_ple_seq);
+            tp2_ple_gate->cv.notify_all();
+        }
+        std::exit(1);
+    }
+
+    void tp2_ple_gate_wait_ready(uint64_t seq) {
+        if (!tp2_ple_gate) return;
+        std::unique_lock<std::mutex> lock(tp2_ple_gate->mu);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(15);
+        while (tp2_ple_gate->ready_seq < seq && !tp2_ple_gate->failed) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                tp2_ple_gate->failed = true;
+                tp2_ple_gate->error = "timed out waiting for rank0 direct PLE fetch";
+                break;
+            }
+            if (g_q4_cancel_req) {
+                tp2_ple_gate->failed = true;
+                tp2_ple_gate->error = "cancelled while waiting for rank0 direct PLE fetch";
+                break;
+            }
+            tp2_ple_gate->cv.wait_for(lock, std::chrono::milliseconds(100));
+        }
+        if (tp2_ple_gate->failed) {
+            const std::string err = tp2_ple_gate->error;
+            tp2_ple_gate->rank1_failed_ack = std::max(tp2_ple_gate->rank1_failed_ack, seq);
+            lock.unlock();
+            tp2_ple_gate->cv.notify_all();
+            tp2_ple_gate_fail(err);
+        }
+    }
+
+    void lookup_ple_direct(int B, const int64_t* token_ids, const int64_t* prev_toks,
+                           const TreeSpecIQ* tree_spec, __nv_bfloat16* output,
+                           cudaStream_t stream) {
+        const size_t nrows = size_t(B) * PLE_NUM_HEADS;
+        ensure_ple_direct_capacity(nrows, stream);
+        k_ple_hash_rows<<<dim3(B, PLE_NUM_HEADS), 1, 0, stream>>>(
+            B, token_ids, prev_toks, d_ple_mult, d_ple_offs, d_ple_vsz, d_ple_rows, tree_spec);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaMemcpyAsync(h_ple_rows, d_ple_rows, nrows * sizeof(int64_t),
+                                   cudaMemcpyDeviceToHost, stream));
+        // The host needs the selected indices before issuing reads. This single
+        // synchronization is required for fully general tree speculation; the
+        // data rows themselves are prefetched concurrently in the bounded cache.
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::string error;
+        if (!ple_direct_reader.read_rows(h_ple_rows, nrows, h_ple_stage, error)) {
+            if (tp2_mode && tp2_ple_gate) {
+                tp2_ple_gate_fail("direct PLE row fetch failed: " + error);
+            }
+            std::fprintf(stderr, "ERROR: direct PLE row fetch failed: %s\n", error.c_str());
+            std::exit(1);
+        }
+        if (tp2_mode && tp2_ple_gate) tp2_ple_gate_publish_ready(tp2_ple_seq);
+        k_ple_compact_lookup<<<(size_t(B) * PLE_IN_DIM + 255) / 256, 256, 0, stream>>>(
+            static_cast<uint32_t>(ple_desc.type), ple_desc.row_bytes, d_ple_stage,
+            output, size_t(B) * PLE_IN_DIM);
+    }
+
+    void lookup_ple(int B, const int64_t* token_ids, const int64_t* prev_toks,
+                    const TreeSpecIQ* tree_spec, __nv_bfloat16* output, cudaStream_t stream) {
+        if (ple_direct_mode) {
+            lookup_ple_direct(B, token_ids, prev_toks, tree_spec, output, stream);
+        } else {
+            launch_ple_lookup(B, token_ids, prev_toks, d_ple_mult, d_ple_offs, d_ple_vsz,
+                              ple_desc.type, d_ple_base, output, tree_spec, stream);
+        }
+    }
+
     void init(
         const std::string& model_path,
         const std::string& ple_gguf_path,
@@ -2837,6 +2985,29 @@ struct Qwen4IQEngine {
                 case GGML_TYPE_F16: ple_tname = "F16"; break;
                 default: break;
             }
+            if (ple_direct_mode) {
+                PleDirectReader::FileIdentity ple_file_identity{};
+                const PleDirectReader::FileIdentity* ple_identity = nullptr;
+#if defined(__linux__)
+                if (!PleDirectReader::file_identity(pf, ple_file_identity)) {
+                    std::fprintf(stderr, "ERROR: cannot stat validated PLE GGUF handle\n");
+                    std::fclose(pf);
+                    std::exit(1);
+                }
+                ple_identity = &ple_file_identity;
+#endif
+                if (!ple_direct_reader.open(ple_gguf_path, desc, ple_cache_mb,
+                                            ple_prefetch_threads, ple_err, 0, ple_identity)) {
+                    std::fprintf(stderr, "ERROR: cannot enable direct PLE I/O: %s\n", ple_err.c_str());
+                    std::fclose(pf);
+                    std::exit(1);
+                }
+                std::fclose(pf);
+                std::printf("PLE %s direct-I/O enabled (%.2f GiB table, cache_budget=%zu MiB/data=%zu MiB, %u prefetch workers%s)\n",
+                            ple_tname, ple_bytes / 1073741824.0, ple_cache_mb,
+                            ple_direct_reader.cache_bytes() / (1024 * 1024), ple_prefetch_threads,
+                            ple_direct_reader.is_direct() ? ", O_DIRECT" : ", buffered fallback");
+            } else {
 #ifdef _WIN32
             const void* dev_mapped = nullptr;
             if (win_ple_mmap.open_and_pin(ple_gguf_path, desc.data_off, ple_bytes, &dev_mapped) &&
@@ -2893,6 +3064,7 @@ struct Qwen4IQEngine {
 #ifdef _WIN32
             }
 #endif
+            }
         }
 
         // 5. Auto-select highest-precision KV mode & allocate states + KV + scratch!
@@ -4220,9 +4392,12 @@ struct Qwen4IQEngine {
 
             // Layer 1 PLE: lookup on rank0 only, then GPU0 -> GPU1 4096*B byte direct push.
             if (l == 1) {
+                const bool ple_gate = ple_direct_mode && tp2_ple_gate != nullptr;
+                const uint64_t ple_gate_seq = ple_gate ? ++tp2_ple_seq : 0;
                 if (tp2_rank == 0) {
-                    launch_ple_lookup(B, d_tok_ids, d_ple_prev, d_ple_mult, d_ple_offs, d_ple_vsz,
-                                      ple_desc.type, d_ple_base, d_ple_emb, ts, stream);
+                    lookup_ple(B, d_tok_ids, d_ple_prev, ts, d_ple_emb, stream);
+                } else if (ple_gate) {
+                    tp2_ple_gate_wait_ready(ple_gate_seq);
                 }
                 do_xfer(d_ple_emb, (tp2_rank == 0) ? B : 0, 4096,
                         4096, 0, 4096, 0, tp2_peer_ple_emb);
@@ -4744,8 +4919,7 @@ struct Qwen4IQEngine {
             auto run_pre = [&]() {
             // Layer 1 PLE (BEFORE layer 1's attn_hyper_connection!)
             if (l == 1) {
-                launch_ple_lookup(B, tok_src, d_ple_prev, d_ple_mult, d_ple_offs, d_ple_vsz,
-                                  ple_desc.type, d_ple_base, d_ple_emb, ts, stream);
+                lookup_ple(B, tok_src, d_ple_prev, ts, d_ple_emb, stream);
                 matmul_iq(w_ple_key, d_ple_emb, nullptr, d_ple_k, B, false, false, exact_path);
                 matmul_iq(w_ple_val, d_ple_emb, nullptr, d_ple_v, B, false, false, exact_path);
                 k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(d_ple_k, w_ple_nk, d_ple_kn, nullptr);
@@ -5528,6 +5702,10 @@ struct Qwen4IQEngine {
         printf("Dumped measured expert profile (%s, total routing hits=%llu)\n", path.c_str(), (unsigned long long)tot);
     }
     void profile_step_latency() {
+        if (ple_direct_mode) {
+            printf("  [PROFILE] skipped: PLE direct-I/O uses eager forwards (no CUDA graphs)\n");
+            return;
+        }
         PoolGuard _pg(cpu_pool, hybrid_offload);
         auto bench = [&](const char* name, auto fn, int iters) {
             for (int i = 0; i < 3; ++i) fn();
@@ -5698,6 +5876,19 @@ struct Qwen4IQEngine {
         }
     }
 
+    void dflash2_mega_verify_body(bool sparse, bool tree_mega) {
+        dflash2_draft_body(d_df_ctx_len, 0);
+        CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
+        if (tree_mega) {
+            // Overlap 256 B D2H (block + TreeSpecIQ) on stream_aux behind Layer 0 verify!
+            CUDA_CHECK(cudaEventRecord(ev_fork, stream));
+            CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
+            CUDA_CHECK(cudaMemcpyAsync(h_df_block_pin, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream_aux));
+            CUDA_CHECK(cudaMemcpyAsync(h_tree_pin, d_tree_spec, sizeof(TreeSpecIQ), cudaMemcpyDeviceToHost, stream_aux));
+        }
+        forward_target_body(8, true, sparse, d_pos, 0, true, tree_mega);
+    }
+
     // ========================================================================
     // Capture CUDA Graphs for Zero-Overhead T=1/8/16/32/64 and DFlash2!
     // ========================================================================
@@ -5727,6 +5918,16 @@ struct Qwen4IQEngine {
         clr(graph_df_draft);
         clr(graph_df_verify_dense);  clr(graph_df_verify_sparse);
         for (int i = 0; i < 8; ++i) { clr(graph_commit[i]); clr(graph_commit_tree[i]); }
+        graph_df_draft_leaf_ok = false;
+
+        if (ple_direct_mode) {
+            // Direct PLE lookup needs a host-visible row-id result and a host
+            // read before the compact gather, which CUDA forbids inside graph
+            // capture. Every forward caller uses its eager fallback instead.
+            graphs_captured = false;
+            if (debug_log) printf("PLE direct-I/O: CUDA graphs skipped; using eager forwards\n");
+            return;
+        }
 
         auto cap = [&](auto fn) -> cudaGraphExec_t {
             cudaGraph_t g = nullptr;
@@ -5891,29 +6092,8 @@ struct Qwen4IQEngine {
                 graph_t8_tree_dense  = cap([&]() { forward_target_body(8, true, false, d_pos, 0, true, true); });
                 graph_t8_tree_sparse = cap([&]() { forward_target_body(8, true, true,  d_pos, 0, true, true); });
             }
-            graph_df_verify_dense = cap([&]() {
-                dflash2_draft_body(d_df_ctx_len, 0);
-                CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
-                if (tree_mega) {
-                    // Overlap 256 B D2H (block + TreeSpecIQ) on stream_aux behind Layer 0 verify!
-                    CUDA_CHECK(cudaEventRecord(ev_fork, stream));
-                    CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
-                    CUDA_CHECK(cudaMemcpyAsync(h_df_block_pin, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream_aux));
-                    CUDA_CHECK(cudaMemcpyAsync(h_tree_pin, d_tree_spec, sizeof(TreeSpecIQ), cudaMemcpyDeviceToHost, stream_aux));
-                }
-                forward_target_body(8, true, false, d_pos, 0, true, tree_mega);
-            });
-            graph_df_verify_sparse = cap([&]() {
-                dflash2_draft_body(d_df_ctx_len, 0);
-                CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
-                if (tree_mega) {
-                    CUDA_CHECK(cudaEventRecord(ev_fork, stream));
-                    CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
-                    CUDA_CHECK(cudaMemcpyAsync(h_df_block_pin, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream_aux));
-                    CUDA_CHECK(cudaMemcpyAsync(h_tree_pin, d_tree_spec, sizeof(TreeSpecIQ), cudaMemcpyDeviceToHost, stream_aux));
-                }
-                forward_target_body(8, true, true, d_pos, 0, true, tree_mega);
-            });
+            graph_df_verify_dense = cap([&]() { dflash2_mega_verify_body(false, tree_mega); });
+            graph_df_verify_sparse = cap([&]() { dflash2_mega_verify_body(true, tree_mega); });
         }
         for (int n_acc = 1; n_acc <= 8; ++n_acc) {
             graph_commit[n_acc - 1] = cap([&, n_acc]() { commit_verify_state_body(n_acc, d_pos, 0, false); });
@@ -6216,10 +6396,15 @@ struct Qwen4IQEngine {
 #endif
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, &tok, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
-            cudaGraphExec_t g = (tp2_mode && use_sampling)
-                ? ((cur_pos + 1 > 2051) ? graph_t1_sparse_s : graph_t1_dense_s)
-                : ((cur_pos + 1 > 2051) ? graph_t1_sparse : graph_t1_dense);
-            CUDA_CHECK(cudaGraphLaunch(g, stream));
+            const bool sparse_step = (cur_pos + 1 > 2051);
+            const bool sample_t1 = tp2_mode && use_sampling;
+            cudaGraphExec_t g = sample_t1
+                ? (sparse_step ? graph_t1_sparse_s : graph_t1_dense_s)
+                : (sparse_step ? graph_t1_sparse : graph_t1_dense);
+            if (ple_direct_mode || g == nullptr)
+                forward_target_body(1, false, sparse_step, d_pos, 0, true, false, false, nullptr, 0, sample_t1);
+            else
+                CUDA_CHECK(cudaGraphLaunch(g, stream));
             if (use_sampling) {
                 if (tp2_mode) CUDA_CHECK(cudaMemcpyAsync(h_tp2_err_pin, d_tp2_err, 2 * sizeof(unsigned long long),
                                                          cudaMemcpyDeviceToHost, stream));
@@ -6619,7 +6804,10 @@ struct Qwen4IQEngine {
                     else if (T == 32)  g = sparse ? graph_t32_sparse  : graph_t32_dense;
                     else if (T == 16)  g = sparse ? graph_t16_sparse  : graph_t16_dense;
                     else               g = sparse ? graph_t8_sparse   : graph_t8_dense;
-                    CUDA_CHECK(cudaGraphLaunch(g, stream));
+                    if (ple_direct_mode || g == nullptr)
+                        forward_target_body(T, true, sparse, d_pos, 0, true);
+                    else
+                        CUDA_CHECK(cudaGraphLaunch(g, stream));
                 }
             } else if (has_dflash) {
                 CUDA_CHECK(cudaMemcpyAsync(d_df_anchor, &anchor, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
@@ -6728,7 +6916,10 @@ struct Qwen4IQEngine {
                         CUDA_CHECK(cudaMemcpyAsync(draft_blk, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                     }
                 } else if (df_conf_thresh > 0.0f) {
-                    CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream));
+                    if (ple_direct_mode || graph_df_draft == nullptr)
+                        dflash2_draft_body(d_df_ctx_len, 0);
+                    else
+                        CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream));
                     CUDA_CHECK(cudaMemcpyAsync(draft_blk, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                     CUDA_CHECK(cudaMemcpyAsync(h_df_verify_len_pin, d_df_verify_len, sizeof(int), cudaMemcpyDeviceToHost, stream));
                     CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -6745,12 +6936,18 @@ struct Qwen4IQEngine {
                     else if (T == 5) gd = sp_df ? graph_t5_sparse : graph_t5_dense;
                     else if (T == 6) gd = sp_df ? graph_t6_sparse : graph_t6_dense;
                     else           { T = 8; gd = sp_df ? graph_t8_sparse : graph_t8_dense; }
-                    CUDA_CHECK(cudaGraphLaunch(gd, stream));
+                    if (ple_direct_mode || gd == nullptr)
+                        forward_target_body(T, true, sp_df, d_pos, 0, true);
+                    else
+                        CUDA_CHECK(cudaGraphLaunch(gd, stream));
                 } else if (tree_adapt) {
                     if (d_suf_hint != nullptr) {
                         CUDA_CHECK(cudaMemcpyAsync(d_suf_hint, &suf_hint, sizeof(SuffixHintIQ), cudaMemcpyHostToDevice, stream));
                     }
-                    CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream));
+                    if (ple_direct_mode || graph_df_draft == nullptr)
+                        dflash2_draft_body(d_df_ctx_len, 0);
+                    else
+                        CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream));
                     CUDA_CHECK(cudaMemcpyAsync(h_df_block_pin, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                     CUDA_CHECK(cudaMemcpyAsync(h_tree_pin, d_tree_spec, sizeof(TreeSpecIQ), cudaMemcpyDeviceToHost, stream));
                     CUDA_CHECK(cudaMemcpyAsync(h_df_verify_len_pin, d_df_verify_len, sizeof(int), cudaMemcpyDeviceToHost, stream));
@@ -6765,7 +6962,10 @@ struct Qwen4IQEngine {
                     if      (T == 4) gt = sp_df ? graph_t4_tree_sparse : graph_t4_tree_dense;
                     else if (T == 6) gt = sp_df ? graph_t6_tree_sparse : graph_t6_tree_dense;
                     else           { T = 8; gt = sp_df ? graph_t8_tree_sparse : graph_t8_tree_dense; }
-                    CUDA_CHECK(cudaGraphLaunch(gt, stream));
+                    if (ple_direct_mode || gt == nullptr)
+                        forward_target_body(T, true, sp_df, d_pos, 0, true, true);
+                    else
+                        CUDA_CHECK(cudaGraphLaunch(gt, stream));
                 } else {
                     if (adapt_dma_pending) {
                         CUDA_CHECK(cudaStreamWaitEvent(stream, ev_adapt_dma, 0));
@@ -6775,7 +6975,11 @@ struct Qwen4IQEngine {
                     if (tree_active && d_suf_hint != nullptr) {
                         CUDA_CHECK(cudaMemcpyAsync(d_suf_hint, &suf_hint, sizeof(SuffixHintIQ), cudaMemcpyHostToDevice, stream));
                     }
-                    CUDA_CHECK(cudaGraphLaunch(sparse ? graph_df_verify_sparse : graph_df_verify_dense, stream));
+                    cudaGraphExec_t mega = sparse ? graph_df_verify_sparse : graph_df_verify_dense;
+                    if (ple_direct_mode || mega == nullptr)
+                        dflash2_mega_verify_body(sparse, tree_active);
+                    else
+                        CUDA_CHECK(cudaGraphLaunch(mega, stream));
                     if (!tree_active) {
                         CUDA_CHECK(cudaMemcpyAsync(draft_blk, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                     }
@@ -7259,9 +7463,14 @@ struct PP2Runner {
                          pf_chunk, max_seq);
             std::exit(1);
         }
-        if (!s0->graphs_captured || !s1->graphs_captured ||
+        if (s0->ple_direct_mode != s1->ple_direct_mode) {
+            std::fprintf(stderr, "ERROR: [PP2] stage0/stage1 PLE direct-I/O mode mismatch\n");
+            std::exit(1);
+        }
+        const bool direct_io = s0->ple_direct_mode;
+        if (!direct_io && (!s0->graphs_captured || !s1->graphs_captured ||
             s0->graph_t1_dense == nullptr || s0->graph_t1_sparse == nullptr ||
-            s1->graph_t1_dense == nullptr || s1->graph_t1_sparse == nullptr) {
+            s1->graph_t1_dense == nullptr || s1->graph_t1_sparse == nullptr)) {
             std::fprintf(stderr, "ERROR: [PP2] stage T1 dense/sparse graphs are not captured\n");
             std::exit(1);
         }
@@ -7310,7 +7519,7 @@ struct PP2Runner {
                              s0->df_vocab_limit, s1->df_vocab_limit);
                 std::exit(1);
             }
-            if (!s0->sm75_eager_verify) {
+            if (!s0->sm75_eager_verify && !direct_io) {
                 if (s0->graph_t2_dense == nullptr || s1->graph_t2_dense == nullptr ||
                     s0->graph_t4_dense == nullptr || s1->graph_t4_dense == nullptr ||
                     s0->graph_t6_dense == nullptr || s1->graph_t6_dense == nullptr ||
@@ -8158,22 +8367,17 @@ struct PP2Runner {
                                        cudaMemcpyHostToDevice, s0->stream));
             CUDA_CHECK(cudaMemcpyAsync(s0->d_pos, &cur_pos, sizeof(int),
                                        cudaMemcpyHostToDevice, s0->stream));
-            cudaGraphExec_t g0 = (cur_pos + 1 > 2051) ? s0->graph_t1_sparse : s0->graph_t1_dense;
-            if (g0 == nullptr) {
-                std::fprintf(stderr, "ERROR: [PP2] stage0 T1 graph missing\n");
-                std::exit(1);
-            }
-            CUDA_CHECK(cudaGraphLaunch(g0, s0->stream));
+            const bool sparse_step = (cur_pos + 1 > 2051);
+            cudaGraphExec_t g0 = sparse_step ? s0->graph_t1_sparse : s0->graph_t1_dense;
+            if (g0 != nullptr) CUDA_CHECK(cudaGraphLaunch(g0, s0->stream));
+            else s0->forward_target_body(1, false, sparse_step, s0->d_pos, 0, true);
             transfer_hyper(1);
             select_stage(1);
             CUDA_CHECK(cudaMemcpyAsync(s1->d_pos, &cur_pos, sizeof(int),
                                        cudaMemcpyHostToDevice, s1->stream));
-            cudaGraphExec_t g1 = (cur_pos + 1 > 2051) ? s1->graph_t1_sparse : s1->graph_t1_dense;
-            if (g1 == nullptr) {
-                std::fprintf(stderr, "ERROR: [PP2] stage1 T1 graph missing\n");
-                std::exit(1);
-            }
-            CUDA_CHECK(cudaGraphLaunch(g1, s1->stream));
+            cudaGraphExec_t g1 = sparse_step ? s1->graph_t1_sparse : s1->graph_t1_dense;
+            if (g1 != nullptr) CUDA_CHECK(cudaGraphLaunch(g1, s1->stream));
+            else s1->forward_target_body(1, false, sparse_step, s1->d_pos, 0, true);
             CUDA_CHECK(cudaMemcpyAsync(&tok, s1->d_out_ids, sizeof(int64_t),
                                        cudaMemcpyDeviceToHost, s1->stream));
             CUDA_CHECK(cudaStreamSynchronize(s1->stream));
@@ -8252,6 +8456,7 @@ struct TP2Runner {
         bool quit = false;
     };
     PairSync sync;
+    Tp2PleGate ple_gate;
     std::thread thr[2];
     bool workers_started = false;
     const std::vector<int64_t>* active_prompt = nullptr;
@@ -8596,6 +8801,15 @@ struct TP2Runner {
             std::fprintf(stderr, "ERROR: [TP2] unsupported rank configuration\n");
             std::exit(1);
         }
+        if (r0->ple_direct_mode != r1->ple_direct_mode) {
+            std::fprintf(stderr, "ERROR: [TP2] rank0/rank1 PLE direct-I/O mode mismatch\n");
+            std::exit(1);
+        }
+        const bool direct_io = r0->ple_direct_mode;
+        if (direct_io) {
+            ranks[0]->tp2_ple_gate = &ple_gate;
+            ranks[1]->tp2_ple_gate = &ple_gate;
+        }
         nodes[0] = gpu_numa_node_for_device(0);
         nodes[1] = gpu_numa_node_for_device(1);
         if (nodes[0] < 0 || nodes[1] < 0) {
@@ -8814,12 +9028,12 @@ struct TP2Runner {
             ranks[r]->tp2_capture_no_warmup = true;
             ranks[r]->capture_graphs();
         }
-        if (!ranks[0]->graph_t1_dense || !ranks[0]->graph_t1_sparse ||
-            !ranks[1]->graph_t1_dense || !ranks[1]->graph_t1_sparse) {
+        if (!direct_io && (!ranks[0]->graph_t1_dense || !ranks[0]->graph_t1_sparse ||
+            !ranks[1]->graph_t1_dense || !ranks[1]->graph_t1_sparse)) {
             std::fprintf(stderr, "ERROR: [TP2] per-rank T1 graphs missing after capture\n");
             std::exit(1);
         }
-        if (r0->enable_sampling) {
+        if (r0->enable_sampling && !direct_io) {
             if (!ranks[0]->graph_t1_dense_s || !ranks[0]->graph_t1_sparse_s ||
                 !ranks[1]->graph_t1_dense_s || !ranks[1]->graph_t1_sparse_s) {
                 std::fprintf(stderr, "ERROR: [TP2] per-rank T1 sampling graphs missing after capture\n");
@@ -8832,7 +9046,7 @@ struct TP2Runner {
             // CMD_COMMIT_DRAFT fall back to eager bodies on both ranks. Only the
             // T1 ns graphs (checked above) and the rank1 draft graph are
             // mandatory then. Rank policies are enforced equal above.
-            if (!ranks[0]->sm75_eager_verify) {
+            if (!ranks[0]->sm75_eager_verify && !direct_io) {
                 for (int r = 0; r < 2; ++r) {
                     Qwen4IQEngine* e = ranks[r];
                     if (!e->graph_t1v_dense || !e->graph_t1v_sparse ||
@@ -8862,7 +9076,7 @@ struct TP2Runner {
                     }
                 }
             }
-            if (!ranks[1]->graph_df_draft) {
+            if (!direct_io && !ranks[1]->graph_df_draft) {
                 std::fprintf(stderr, "ERROR: [TP2] rank1 DFlash2 draft graph missing after capture\n");
                 std::exit(1);
             }
@@ -9728,6 +9942,18 @@ int main(int argc, char** argv) {
     std::string ids_list_str = "";
     std::string ids_file     = "";
     std::string stop_str     = "248046,248044";
+    const char* ple_io_env = std::getenv("Q4SM_PLE_IO");
+    std::string ple_io = ple_io_env ? ple_io_env : "resident";
+    size_t ple_cache_mb = 256;
+    unsigned ple_prefetch_threads = 4;
+    if (const char* v = std::getenv("Q4SM_PLE_CACHE_MB")) {
+        const long n = std::strtol(v, nullptr, 10);
+        if (n > 0 && n <= 65536) ple_cache_mb = size_t(n);
+    }
+    if (const char* v = std::getenv("Q4SM_PLE_PREFETCH_THREADS")) {
+        const long n = std::strtol(v, nullptr, 10);
+        if (n > 0 && n <= 32) ple_prefetch_threads = unsigned(n);
+    }
 #ifdef _WIN32
     int max_seq = 65536, max_new = 128, kv_mode = -1, vram_res = 768, force_vram = 0, df_vocab = 98304;
 #else
@@ -9763,6 +9989,9 @@ int main(int argc, char** argv) {
         };
         if      (a == "--model")           model_path   = next();
         else if (a == "--ple-gguf")        ple_path     = next();
+        else if (a == "--ple-io")          ple_io       = next();
+        else if (a == "--ple-cache-mb")    ple_cache_mb = size_t(cli_int("--ple-cache-mb"));
+        else if (a == "--ple-prefetch-threads") ple_prefetch_threads = unsigned(cli_int("--ple-prefetch-threads"));
         else if (a == "--dflash")          dflash_path  = next();
         else if (a == "--df-vocab")        df_vocab     = cli_int("--df-vocab");
         else if (a == "--df-conf")         df_conf      = std::stof(next());
@@ -9810,6 +10039,18 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (ple_io != "resident" && ple_io != "direct") {
+        std::fprintf(stderr, "ERROR: --ple-io must be resident or direct\n");
+        return 1;
+    }
+    if (ple_cache_mb < 1 || ple_cache_mb > 65536) {
+        std::fprintf(stderr, "ERROR: --ple-cache-mb must be in [1, 65536]\n");
+        return 1;
+    }
+    if (ple_prefetch_threads < 1 || ple_prefetch_threads > 32) {
+        std::fprintf(stderr, "ERROR: --ple-prefetch-threads must be in [1, 32]\n");
+        return 1;
+    }
     if (prefix_cache_slots < 0 || prefix_cache_slots > 32) {
         std::fprintf(stderr, "ERROR: --prefix-cache-slots must be between 0 and 32\n");
         return 1;
@@ -9906,6 +10147,9 @@ int main(int argc, char** argv) {
             e->force_embed_uva = embed_uva;
             e->enable_sampling = false;
             e->sample_cfg = sample_cfg;
+            e->ple_direct_mode = (ple_io == "direct");
+            e->ple_cache_mb = ple_cache_mb;
+            e->ple_prefetch_threads = ple_prefetch_threads;
             e->pp2_stage_mode = true;
             e->pp2_stage = stage;
             e->pp2_verify_only = (stage == 0 && pp2_dflash);
@@ -10091,6 +10335,9 @@ int main(int argc, char** argv) {
             e->force_embed_uva = embed_uva;
             e->enable_sampling = allow_sampling;
             e->sample_cfg = sample_cfg;
+            e->ple_direct_mode = (ple_io == "direct");
+            e->ple_cache_mb = ple_cache_mb;
+            e->ple_prefetch_threads = ple_prefetch_threads;
             e->tp2_mode = true;
             e->tp2_rank = rank;
             e->tp2_verify_only = (rank == 0 && tp2_dflash);
@@ -10445,6 +10692,9 @@ int main(int argc, char** argv) {
     eng.force_embed_uva = embed_uva;
     eng.enable_sampling = allow_sampling;
     eng.sample_cfg = sample_cfg;
+    eng.ple_direct_mode = (ple_io == "direct");
+    eng.ple_cache_mb = ple_cache_mb;
+    eng.ple_prefetch_threads = ple_prefetch_threads;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);
     if (!dump_prof.empty()) eng.enable_expert_profiler();
     if (profile_step) eng.profile_step_latency();
