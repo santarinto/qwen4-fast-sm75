@@ -74,6 +74,11 @@ jobs:
           g++ -std=c++17 -O2 -Wall -Wextra -Werror tests/ple_gguf_test.cpp -o "$RUNNER_TEMP/ple-gguf-test"
           "$RUNNER_TEMP/ple-gguf-test"
 
+      - name: Test PLE direct-I/O alignment, parity, cache and failures on CPU
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread tests/ple_direct_io_test.cpp -o "$RUNNER_TEMP/ple-direct-io-test"
+          "$RUNNER_TEMP/ple-direct-io-test"
+
       - name: Test evaluator reporting on synthetic CPU fixtures
         run: |
           python3 -m pip install numpy

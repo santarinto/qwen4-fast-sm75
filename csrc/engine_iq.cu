@@ -134,6 +134,7 @@ struct WinMmapUVA {
 
 #include "model_format_iq.hpp"
 #include "ple_gguf.hpp"
+#include "ple_direct_io.hpp"
 #include "input_validation.hpp"
 #include "kernels_iq_sm86.cuh"
 #include "kernels_tp2.cuh"
@@ -1188,6 +1189,16 @@ struct Qwen4IQEngine {
     uint8_t* h_ple_uva      = nullptr;
     const uint8_t* d_ple_base = nullptr;      // device base for every type
     PleDesc ple_desc{};                       // validated before the allocation
+    bool ple_direct_mode = false;
+    size_t ple_cache_mb = 256;
+    unsigned ple_prefetch_threads = 4;
+    PleDirectReader ple_direct_reader;
+    int64_t* d_ple_rows = nullptr;
+    int64_t* h_ple_rows = nullptr;
+    size_t ple_rows_capacity = 0;
+    uint8_t* h_ple_stage = nullptr;
+    const uint8_t* d_ple_stage = nullptr;
+    size_t ple_stage_capacity = 0;
     int64_t h_ple_mult[3]{};
     int64_t h_ple_offs[PLE_NUM_HEADS]{};
     int64_t h_ple_vsz[PLE_NUM_HEADS]{};
@@ -1710,6 +1721,66 @@ struct Qwen4IQEngine {
     // ========================================================================
     // Init: Load Dense + Auto-Budget KV + Hot/Cold Expert Placement!
     // ========================================================================
+    void ensure_ple_direct_capacity(size_t rows_needed, cudaStream_t stream) {
+        const bool grow_rows = rows_needed > ple_rows_capacity;
+        const bool grow_stage = rows_needed * ple_desc.row_bytes > ple_stage_capacity;
+        if ((grow_rows && (d_ple_rows || h_ple_rows)) ||
+            (grow_stage && h_ple_stage))
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (grow_rows) {
+            if (d_ple_rows) CUDA_CHECK(cudaFree(d_ple_rows));
+            if (h_ple_rows) CUDA_CHECK(cudaFreeHost(h_ple_rows));
+            CUDA_CHECK(cudaMalloc(&d_ple_rows, rows_needed * sizeof(int64_t)));
+            CUDA_CHECK(cudaHostAlloc(&h_ple_rows, rows_needed * sizeof(int64_t), cudaHostAllocDefault));
+            ple_rows_capacity = rows_needed;
+        }
+        const size_t needed = rows_needed * ple_desc.row_bytes;
+        if (grow_stage) {
+            if (h_ple_stage) CUDA_CHECK(cudaFreeHost(h_ple_stage));
+            h_ple_stage = nullptr;
+            d_ple_stage = nullptr;
+            CUDA_CHECK(cudaHostAlloc(&h_ple_stage, needed, cudaHostAllocMapped));
+            void* mapped = nullptr;
+            CUDA_CHECK(cudaHostGetDevicePointer(&mapped, h_ple_stage, 0));
+            d_ple_stage = reinterpret_cast<const uint8_t*>(mapped);
+            ple_stage_capacity = needed;
+        }
+    }
+
+    void lookup_ple_direct(int B, const int64_t* token_ids, const int64_t* prev_toks,
+                           const TreeSpecIQ* tree_spec, __nv_bfloat16* output,
+                           cudaStream_t stream) {
+        const size_t nrows = size_t(B) * PLE_NUM_HEADS;
+        ensure_ple_direct_capacity(nrows, stream);
+        k_ple_hash_rows<<<dim3(B, PLE_NUM_HEADS), 1, 0, stream>>>(
+            B, token_ids, prev_toks, d_ple_mult, d_ple_offs, d_ple_vsz, d_ple_rows, tree_spec);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaMemcpyAsync(h_ple_rows, d_ple_rows, nrows * sizeof(int64_t),
+                                   cudaMemcpyDeviceToHost, stream));
+        // The host needs the selected indices before issuing reads. This single
+        // synchronization is required for fully general tree speculation; the
+        // data rows themselves are prefetched concurrently in the bounded cache.
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::string error;
+        if (!ple_direct_reader.read_rows(h_ple_rows, nrows, h_ple_stage, error)) {
+            std::fprintf(stderr, "ERROR: direct PLE row fetch failed: %s\n", error.c_str());
+            std::exit(1);
+        }
+        k_ple_compact_lookup<<<(size_t(B) * PLE_IN_DIM + 255) / 256, 256, 0, stream>>>(
+            static_cast<uint32_t>(ple_desc.type), ple_desc.row_bytes, d_ple_stage,
+            output, size_t(B) * PLE_IN_DIM);
+    }
+
+    void lookup_ple(int B, const int64_t* token_ids, const int64_t* prev_toks,
+                    const TreeSpecIQ* tree_spec, __nv_bfloat16* output, cudaStream_t stream) {
+        if (ple_direct_mode) {
+            lookup_ple_direct(B, token_ids, prev_toks, tree_spec, output, stream);
+        } else {
+            launch_ple_lookup(B, token_ids, prev_toks, d_ple_mult, d_ple_offs, d_ple_vsz,
+                              ple_desc.type, d_ple_base, output, tree_spec, stream);
+        }
+    }
+
     void init(
         const std::string& model_path,
         const std::string& ple_gguf_path,
@@ -2805,6 +2876,19 @@ struct Qwen4IQEngine {
                 case GGML_TYPE_F16: ple_tname = "F16"; break;
                 default: break;
             }
+            if (ple_direct_mode) {
+                if (!ple_direct_reader.open(ple_gguf_path, desc, ple_cache_mb,
+                                            ple_prefetch_threads, ple_err)) {
+                    std::fprintf(stderr, "ERROR: cannot enable direct PLE I/O: %s\n", ple_err.c_str());
+                    std::fclose(pf);
+                    std::exit(1);
+                }
+                std::fclose(pf);
+                std::printf("PLE %s direct-I/O enabled (%.2f GiB table, cache_budget=%zu MiB/data=%zu MiB, %u prefetch workers%s)\n",
+                            ple_tname, ple_bytes / 1073741824.0, ple_cache_mb,
+                            ple_direct_reader.cache_bytes() / (1024 * 1024), ple_prefetch_threads,
+                            ple_direct_reader.is_direct() ? ", O_DIRECT" : ", buffered fallback");
+            } else {
 #ifdef _WIN32
             const void* dev_mapped = nullptr;
             if (win_ple_mmap.open_and_pin(ple_gguf_path, desc.data_off, ple_bytes, &dev_mapped) &&
@@ -2861,6 +2945,7 @@ struct Qwen4IQEngine {
 #ifdef _WIN32
             }
 #endif
+            }
         }
 
         // 5. Auto-select highest-precision KV mode & allocate states + KV + scratch!
@@ -4169,8 +4254,7 @@ struct Qwen4IQEngine {
             // Layer 1 PLE: lookup on rank0 only, then GPU0 -> GPU1 4096*B byte direct push.
             if (l == 1) {
                 if (tp2_rank == 0) {
-                    launch_ple_lookup(B, d_tok_ids, d_ple_prev, d_ple_mult, d_ple_offs, d_ple_vsz,
-                                      ple_desc.type, d_ple_base, d_ple_emb, ts, stream);
+                    lookup_ple(B, d_tok_ids, d_ple_prev, ts, d_ple_emb, stream);
                 }
                 do_xfer(d_ple_emb, (tp2_rank == 0) ? B : 0, 4096,
                         4096, 0, 4096, 0, tp2_peer_ple_emb);
@@ -4669,8 +4753,7 @@ struct Qwen4IQEngine {
             auto run_pre = [&]() {
             // Layer 1 PLE (BEFORE layer 1's attn_hyper_connection!)
             if (l == 1) {
-                launch_ple_lookup(B, tok_src, d_ple_prev, d_ple_mult, d_ple_offs, d_ple_vsz,
-                                  ple_desc.type, d_ple_base, d_ple_emb, ts, stream);
+                lookup_ple(B, tok_src, d_ple_prev, ts, d_ple_emb, stream);
                 matmul_iq(w_ple_key, d_ple_emb, nullptr, d_ple_k, B, false, false, exact_path);
                 matmul_iq(w_ple_val, d_ple_emb, nullptr, d_ple_v, B, false, false, exact_path);
                 k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(d_ple_k, w_ple_nk, d_ple_kn, nullptr);
@@ -9189,6 +9272,18 @@ int main(int argc, char** argv) {
     std::string ids_list_str = "";
     std::string ids_file     = "";
     std::string stop_str     = "248046,248044";
+    const char* ple_io_env = std::getenv("Q4SM_PLE_IO");
+    std::string ple_io = ple_io_env ? ple_io_env : "resident";
+    size_t ple_cache_mb = 256;
+    unsigned ple_prefetch_threads = 4;
+    if (const char* v = std::getenv("Q4SM_PLE_CACHE_MB")) {
+        const long n = std::strtol(v, nullptr, 10);
+        if (n > 0 && n <= 65536) ple_cache_mb = size_t(n);
+    }
+    if (const char* v = std::getenv("Q4SM_PLE_PREFETCH_THREADS")) {
+        const long n = std::strtol(v, nullptr, 10);
+        if (n > 0 && n <= 32) ple_prefetch_threads = unsigned(n);
+    }
 #ifdef _WIN32
     int max_seq = 65536, max_new = 128, kv_mode = -1, vram_res = 768, force_vram = 0, df_vocab = 98304;
 #else
@@ -9223,6 +9318,9 @@ int main(int argc, char** argv) {
         };
         if      (a == "--model")           model_path   = next();
         else if (a == "--ple-gguf")        ple_path     = next();
+        else if (a == "--ple-io")          ple_io       = next();
+        else if (a == "--ple-cache-mb")    ple_cache_mb = size_t(cli_int("--ple-cache-mb"));
+        else if (a == "--ple-prefetch-threads") ple_prefetch_threads = unsigned(cli_int("--ple-prefetch-threads"));
         else if (a == "--dflash")          dflash_path  = next();
         else if (a == "--df-vocab")        df_vocab     = cli_int("--df-vocab");
         else if (a == "--df-conf")         df_conf      = std::stof(next());
@@ -9267,6 +9365,19 @@ int main(int argc, char** argv) {
             else if (km == "int4") kv_mode = 2;
             else                   kv_mode = -1;
         }
+    }
+
+    if (ple_io != "resident" && ple_io != "direct") {
+        std::fprintf(stderr, "ERROR: --ple-io must be resident or direct\n");
+        return 1;
+    }
+    if (ple_cache_mb < 1 || ple_cache_mb > 65536) {
+        std::fprintf(stderr, "ERROR: --ple-cache-mb must be in [1, 65536]\n");
+        return 1;
+    }
+    if (ple_prefetch_threads < 1 || ple_prefetch_threads > 32) {
+        std::fprintf(stderr, "ERROR: --ple-prefetch-threads must be in [1, 32]\n");
+        return 1;
     }
 
     if (pp2_overlap && !pp2) {
@@ -9361,6 +9472,9 @@ int main(int argc, char** argv) {
             e->force_embed_uva = embed_uva;
             e->enable_sampling = false;
             e->sample_cfg = sample_cfg;
+            e->ple_direct_mode = (ple_io == "direct");
+            e->ple_cache_mb = ple_cache_mb;
+            e->ple_prefetch_threads = ple_prefetch_threads;
             e->pp2_stage_mode = true;
             e->pp2_stage = stage;
             e->pp2_verify_only = (stage == 0 && pp2_dflash);
@@ -9544,6 +9658,9 @@ int main(int argc, char** argv) {
             e->force_embed_uva = embed_uva;
             e->enable_sampling = false;
             e->sample_cfg = sample_cfg;
+            e->ple_direct_mode = (ple_io == "direct");
+            e->ple_cache_mb = ple_cache_mb;
+            e->ple_prefetch_threads = ple_prefetch_threads;
             e->tp2_mode = true;
             e->tp2_rank = rank;
             e->tp2_verify_only = (rank == 0 && tp2_dflash);
@@ -9702,6 +9819,9 @@ int main(int argc, char** argv) {
     eng.force_embed_uva = embed_uva;
     eng.enable_sampling = allow_sampling;
     eng.sample_cfg = sample_cfg;
+    eng.ple_direct_mode = (ple_io == "direct");
+    eng.ple_cache_mb = ple_cache_mb;
+    eng.ple_prefetch_threads = ple_prefetch_threads;
     eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale);
     if (!dump_prof.empty()) eng.enable_expert_profiler();
     if (profile_step) eng.profile_step_latency();
