@@ -16,11 +16,19 @@ q8_ops.cpp: `ggml_swiglu_clamp`, `ggml_argsort_top_k`, `ggml_scale_bias`,
 `ggml_dsv4_hc_comb`, `ggml_dsv4_hc_pre`, `ggml_dsv4_hc_post` and
 `ggml_gated_delta_net_ext`.
 
-Select it before building with `LLAMA_CPP=/path/to/llama.cpp bash build-ref.sh`
-(an older or unrelated checkout will not compile). The script checks for the
-required operators and exits with an explicit error if they are missing.
-`build-ref.sh` writes `.ref/bin`, and `make q8` links `q8_ops.so` against those
-libraries.
+Select it before building (an older or unrelated checkout will not compile;
+`build-ref.sh` checks for the required operators and exits with an explicit
+error if they are missing):
+
+```bash
+export LLAMA_CPP=/path/to/llama.cpp
+bash build-ref.sh
+make q8
+```
+
+Exporting `LLAMA_CPP` keeps the same checkout for both commands. `build-ref.sh`
+writes `.ref/bin`, and `make q8` uses the same `LLAMA_CPP` headers and links
+`q8_ops.so` against those libraries.
 
 ## Short request
 
