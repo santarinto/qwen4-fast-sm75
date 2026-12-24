@@ -26,7 +26,7 @@ Topology, decoding and PLE loading are **independent settings**:
 
 ### Experimental
 
-- **GLM-5.3-Flash** — [two-GPU prototype](exp/glm53-sm75/README.md). In the separate [P1 benchmark of standalone `strata-poly`](exp/glm53-sm75/README.md#p1-expert-placement-on-standalone-strata-poly), Profiled Freeze improved decode by **20–22%** over vanilla Freeze at equal GPU slot counts with identical forced continuations. Dynamic was faster on warm repeats. Each Freeze mode reproduced its own predictions, but the two modes disagreed.
+- **GLM-5.3-Flash Maya-S24** — [experimental native two-rank build and qualification](docs/GLM_S24.md) for two Quadro RTX 6000 SM75 cards. Use `--glm-s24-pp2` with that build. The Qwen topology switches above are independent. [Earlier prototype and reference comparisons](exp/glm53-sm75/README.md#existing-prototype).
 
 ### Decoding modes
 
@@ -76,7 +76,7 @@ Prefix cache is off by default (`--prefix-cache-slots 0`) and is opt-in for repe
 
 - **Matched TP2 PLE result (tested SHA `899d2a6`):** 2× Quadro RTX 6000 (24 GiB, `sm_75`), Qwen4 Q8_0 base pack + BF16 PLE GGUF (`38.15 GiB`, 160,003,584 rows), TP2, greedy `--mode nospec`, INT8 KV, `--max-seq 65536`, `max_new=32`, `--embed-uva`; direct defaults `256 MiB` cache / `4` workers; fresh process per run, prefix cache off. **Peak process RSS:** 42,042 MiB resident vs ~3,637 MiB direct (**~37.5 GiB lower process RSS**, not total system memory). **4K first-token latency:** `3.13 s` resident vs `119 s` O_DIRECT; buffered `pread` was `3.22 s` with warm OS page cache vs `115 s` with cold PLE page cache (per-file eviction, no system-wide cache drop). Resident uses CUDA Graphs; direct runs eager, so the gap is not solely storage. These are hardware/workload/cache-state-specific measurements, not universal throughput claims; see [docs/SM75_PLE_DIRECT_IO.md](docs/SM75_PLE_DIRECT_IO.md).
 - **Broader sm_75 benchmarks:** single-GPU quant sweeps, 2× TP2 panel runs, llama.cpp baselines, quality suites and saved JSON records are in [docs/BENCHMARKS-SM75.md](docs/BENCHMARKS-SM75.md) and [benchmarks/sm75/README.md](benchmarks/sm75/README.md). Figures inherited from upstream docs/web are not sm_75 measurements.
-- **Status:** Qwen4-35B-A3B on `sm_75` (single GPU and 2× TP2) is the supported target. GLM-5.3-Flash has an isolated prototype under [exp/glm53-sm75](exp/glm53-sm75/README.md) (not part of the main engine); HY4-Flash and DeepSeek-V4.1-Flash are reference/planned only on `sm_75` and have no sm_75 engine bring-up here.
+- **Status:** Qwen4-35B-A3B on `sm_75` (single GPU and 2× TP2) is the supported target. GLM-5.3-Flash has an [opt-in native S24 backend](docs/GLM_S24.md). HY4-Flash and DeepSeek-V4.1-Flash are reference/planned only on `sm_75` and have no sm_75 engine bring-up here.
 
 ## Documentation
 
