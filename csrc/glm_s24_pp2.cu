@@ -1,5 +1,6 @@
 // Short native S24 pipeline. Host duties: checked GGUF I/O, expert staging,
 // scheduling, and transporting IDs. All inference arithmetic runs on device.
+#include <algorithm>
 #include "glm_s24_gpu_experts.cuh"
 #include "glm_s24_warp_q8k.cuh"
 #include "glm_s24_greedy.cuh"
@@ -7,6 +8,8 @@
 #include "glm_s24_q4k.cuh"
 #include "glm_s24_input.hpp"
 #include "glm_s24_pp2_input.hpp"
+#include "cpu_lane140.h"
+#include "host_bank140.hpp"
 #include <unordered_map>
 #include <memory>
 #include <chrono>
@@ -113,6 +116,7 @@ struct Work {
     // Largest routed slice is IQ3_XXS down (98 bytes per 256 weights).
     Byte expert[4096 * (2048 / 256) * 98];
     float reference[4096];
+    float shared_buf[8192];
     unsigned completed, rms_replays;
 };
 struct State {
@@ -121,6 +125,7 @@ struct State {
     Byte* peer_pool{};
     Byte* pool{};
     float *history{}, *scan{}, *conv{}, *cache{};
+    std::array<uint8_t,120> valid{};
 };
 
 using Clock = std::chrono::steady_clock;
@@ -217,28 +222,132 @@ struct StateDump {
 // matrix concurrently, including when LFU moves a slot to the peer.
 // Construct before Rank so both copy streams drain before unpinning.
 class HostBank {
-    struct Unpin {
-        void operator()(Byte* p) const noexcept { (void)cudaFreeHost(p); }
+    struct Block {
+        Byte* ptr{};        // visible expert matrix start
+        size_t bytes{};     // 288 * stride
+        void* map_base{};   // split mmap base including guard pages
+        size_t map_bytes{};
+        bool split{};
     };
-    std::unordered_map<const ExpertMatrix*,std::unique_ptr<Byte,Unpin>> data;
+    std::unordered_map<const ExpertMatrix*, Block> data;
+    size_t split_matrices_ = 0;
+    long long proof_n0_ = 0, proof_n1_ = 0, proof_other_ = 0;
+    static void pread_all(int fd, uint64_t start, void* dst, size_t len) {
+        size_t done = 0;
+        while (done < len) {
+            const ssize_t got = ::pread(fd, static_cast<Byte*>(dst)+done, len-done,
+                                        static_cast<off_t>(start+done));
+            if (got < 0) {
+                if (errno == EINTR) continue;
+                throw std::runtime_error("incomplete expert half slice");
+            }
+            if (got == 0) throw std::runtime_error("incomplete expert half slice");
+            done += static_cast<size_t>(got);
+        }
+    }
+    static void load_split_half(const ExpertMatrix& m, Byte* ptr, int cpu, int second) {
+        if (!q4sm140::pin_current_thread(cpu))
+            throw std::runtime_error("cannot pin host-bank loader thread");
+        const int fd = fileno(m.file);
+        if (fd < 0) throw std::runtime_error("invalid expert shard file");
+        const size_t half = m.stride / 2;
+        const uint64_t max_off = uint64_t(std::numeric_limits<off_t>::max());
+        for (int id=0; id<288; ++id) {
+            detail::validate_expert_read(m.file,m.stride,id);
+            const uint64_t start = m.offset + uint64_t(id)*m.stride + (second ? half : 0);
+            const size_t len = second ? m.stride-half : half;
+            if (start > max_off || len > max_off - start)
+                throw std::runtime_error("invalid expert half slice offset");
+            pread_all(fd,start,ptr+size_t(id)*m.stride+(second?half:0),len);
+        }
+    }
 public:
-    size_t load(const ExpertMatrix& m) {
+    ~HostBank() {
+        for (auto& kv : data) {
+            Block& b = kv.second;
+            if (b.split) {
+                if (b.ptr) (void)cudaHostUnregister(b.ptr);
+                if (b.map_base && b.map_bytes) (void)munmap(b.map_base,b.map_bytes);
+            } else if (b.ptr) {
+                (void)cudaFreeHost(b.ptr);
+            }
+        }
+    }
+    size_t load(const ExpertMatrix& m, bool split=false, int cpu0=0, int cpu1=14) {
         detail::validate_expert_read(m.file,m.stride,287);
         if (m.stride > sizeof(Work::expert))
             throw std::runtime_error("oversized expert");
         const size_t bytes = 288*m.stride;
-        Byte* ptr = nullptr;
-        check(cudaHostAlloc(&ptr,bytes,cudaHostAllocPortable));
-        std::unique_ptr<Byte,Unpin> block(ptr);
-        for (int id=0; id<288; ++id)
-            m.pread_into(id,ptr+id*m.stride,m.stride);
-        data.emplace(&m,std::move(block));
+        if (!split) {
+            Byte* ptr = nullptr;
+            check(cudaHostAlloc(&ptr,bytes,cudaHostAllocPortable));
+            try {
+                for (int id=0; id<288; ++id)
+                    m.pread_into(id,ptr+id*m.stride,m.stride);
+            } catch (...) {
+                cudaFreeHost(ptr);
+                throw;
+            }
+            data.emplace(&m,Block{ptr,bytes,nullptr,0,false});
+            return bytes;
+        }
+        const long page = sysconf(_SC_PAGESIZE);
+        if (page != 4096 || m.stride % 8192 != 0)
+            throw std::runtime_error("host-bank split requires 4 KiB pages and page-aligned halves");
+        const size_t guard = size_t(page);
+        void* raw = mmap(nullptr,bytes+2*guard,PROT_READ|PROT_WRITE,
+                         MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+        if (raw == MAP_FAILED) throw std::runtime_error("host-bank mmap failed");
+        Byte* ptr = static_cast<Byte*>(raw)+guard;
+        if (mprotect(raw,guard,PROT_NONE)!=0 ||
+            mprotect(static_cast<Byte*>(raw)+guard+bytes,guard,PROT_NONE)!=0 ||
+            madvise(ptr,bytes,MADV_NOHUGEPAGE)!=0) {
+            munmap(raw,bytes+2*guard);
+            throw std::runtime_error("host-bank guard/madvise failed");
+        }
+        std::exception_ptr err0, err1;
+        std::thread a([&]{ try { load_split_half(m,ptr,cpu0,0); } catch(...) { err0=std::current_exception(); } });
+        std::thread b([&]{ try { load_split_half(m,ptr,cpu1,1); } catch(...) { err1=std::current_exception(); } });
+        a.join(); b.join();
+        if (err0 || err1) {
+            munmap(raw,bytes+2*guard);
+            if (err0) std::rethrow_exception(err0);
+            std::rethrow_exception(err1);
+        }
+        q4sm140::PlacementCount pc;
+        std::string perr;
+        if (!q4sm140::verify_split_placement(ptr,bytes,m.stride,288,page,pc,perr)) {
+            munmap(raw,bytes+2*guard);
+            throw std::runtime_error("host-bank pre-register placement: "+perr);
+        }
+        check(cudaHostRegister(ptr,bytes,cudaHostRegisterPortable));
+        const long long n0=pc.node0_pages, n1=pc.node1_pages, other=pc.other_pages;
+        if (!q4sm140::verify_split_placement(ptr,bytes,m.stride,288,page,pc,perr)) {
+            (void)cudaHostUnregister(ptr);
+            munmap(raw,bytes+2*guard);
+            throw std::runtime_error("host-bank post-register placement: "+perr);
+        }
+        if (pc.node0_pages!=n0 || pc.node1_pages!=n1 || pc.other_pages!=other) {
+            (void)cudaHostUnregister(ptr);
+            munmap(raw,bytes+2*guard);
+            throw std::runtime_error("host-bank placement changed across registration");
+        }
+        proof_n0_ += pc.node0_pages;
+        proof_n1_ += pc.node1_pages;
+        proof_other_ += pc.other_pages;
+        ++split_matrices_;
+        data.emplace(&m,Block{ptr,bytes,raw,bytes+2*guard,true});
         return bytes;
     }
     const Byte* slice(const ExpertMatrix& m, int id) const {
         detail::validate_expert_read(m.file,m.stride,id);
-        return data.at(&m).get()+id*m.stride;
+        return data.at(&m).ptr+id*m.stride;
     }
+    bool split_enabled() const { return split_matrices_ != 0; }
+    size_t split_matrices() const { return split_matrices_; }
+    long long proof_node0_pages() const { return proof_n0_; }
+    long long proof_node1_pages() const { return proof_n1_; }
+    long long proof_other_pages() const { return proof_other_; }
 };
 
 struct Rank {
@@ -259,6 +368,7 @@ struct Rank {
     Rank* peer{};
     float* ordered{};
     bool decoding = false;
+    int request_id = 0;
     int assisted = 0, returned = 0;
     std::vector<std::array<int,10>> pending_routes;
     void emit_routes() {
@@ -285,6 +395,27 @@ struct Rank {
     CopyLane lane;
     Byte* transfer[2]{};
     float* shared_result{};
+    // Q4SM-140 CPU cold-expert lane state (inactive when cpu_lane is false).
+    CpuPool140* cpu_pool = nullptr;
+    bool cpu_lane = false;
+    bool cpu_group = false;
+    size_t cpu_groups = 0;
+    float* cpu_norm_host{};
+    struct CpuStage { float* data{}; cudaEvent_t done{}; bool used{}; };
+    static constexpr int cpu_stage_count = 32;
+    std::array<CpuStage,cpu_stage_count> cpu_stage{};
+    int cpu_stage_next = 0;
+    size_t cpu_calls = 0, cache_misses = 0, promotions = 0;
+    size_t cpu_norm_bytes = 0, cpu_activation_bytes = 0;
+    Clock::duration cpu_compute{};
+    void init_cpu_lane() {
+        check(cudaMallocHost(&cpu_norm_host,sizeof(float)*4096));
+        for (auto& st : cpu_stage) {
+            check(cudaMallocHost(&st.data,sizeof(float)*4096));
+            check(cudaEventCreateWithFlags(&st.done,cudaEventDisableTiming));
+            st.used = false;
+        }
+    }
     void init_lane() {
         lane.init();
         for (int i=0; i<2; ++i) {
@@ -316,6 +447,12 @@ struct Rank {
             }
             for (auto event : trace.marks) cudaEventDestroy(event);
             for (void* p : allocations) cudaFree(p);
+        }
+        if (cpu_norm_host) { (void)cudaFreeHost(cpu_norm_host); cpu_norm_host = nullptr; }
+        for (auto& st : cpu_stage) {
+            if (st.done) (void)cudaEventDestroy(st.done);
+            if (st.data) (void)cudaFreeHost(st.data);
+            st.done = nullptr; st.data = nullptr;
         }
     }
     void* allocate(size_t bytes, const void* from = nullptr) {
@@ -349,6 +486,9 @@ struct Rank {
         checked_groups = checked_experts = checked_qkv = 0;
         if (verify_qkv) check(cudaMemset(qkv_mismatch,0,sizeof(unsigned)));
         hits = misses = staged_bytes = 0;
+        cpu_calls = cache_misses = promotions = cpu_groups = 0;
+        cpu_norm_bytes = cpu_activation_bytes = 0;
+        cpu_compute = Clock::duration{};
     }
     void load(const std::vector<WeightTarget>& targets, size_t first, size_t end) {
         for (size_t i = first; i < end; ++i) {
@@ -654,6 +794,179 @@ struct Rank {
             check(cudaStreamSynchronize(nullptr));
         }
     }
+    template<int type>
+    void admit_matrix(const ExpertMatrix& bank, int id, Byte* dst) {
+        const int i = next_host;
+        next_host ^= 1;
+        Byte* raw = transfer[i];
+        pinned_expert(bank,id,raw,i,nullptr);
+        check(pack_stile<type>(raw,dst));
+        lane.release(i);
+    }
+    // Q4SM-140 exact CPU cold-expert execution inside the PP2 engine.
+    // Cache table state/frequencies stay identical to the accepted engine.
+    // A cold selection is computed on the shared 28-core CPU pool and only its
+    // 4096-float activation is copied to the owning GPU. An invalid slot that
+    // is hit again is promoted (uploaded + STile-packed) on the owner GPU for
+    // future GPU hits. GPU valid hits and the additively independent shared
+    // expert are queued before CPU work so they overlap dependency-safe work.
+    void experts_cpu(int l, int pos, State& s, const RouterWeights& r,
+                     const MoeWeights& m, const int* ids) {
+        (void)r;
+        if (!cpu_pool || !resident || !peer)
+            throw std::runtime_error("CPU lane requires pool, host bank and PP2 peer");
+        const size_t stride = m.gate.stride + m.up.stride + m.down.stride;
+        struct HitJob { int order, id; Byte* ptr; };
+        struct CpuJob { int order, id, slot; bool promote; };
+        HitJob gpu_jobs[8];
+        CpuJob cpu_jobs[8];
+        int ngpu = 0, ncpu = 0;
+        int promoted_slots[8]{};
+        int npromoted = 0;
+        for (int i=0; i<8; ++i) {
+            const int id = ids[i];
+            auto [slot,hit] = s.slots.access(id);
+            if (slot < 0 || slot >= int(s.valid.size()))
+                throw std::runtime_error("invalid CPU lane slot");
+            bool gpu_ready = hit && s.valid[slot];
+            for (int k=0; k<npromoted; ++k)
+                if (promoted_slots[k] == slot) gpu_ready = false;
+            if (gpu_ready) {
+                const int remote = s.placement.locate(slot,true,false);
+                Byte* ptr = remote>=0 ? s.peer_pool+size_t(remote)*stride
+                                      : s.pool+size_t(slot)*stride;
+                gpu_jobs[ngpu++] = {i,id,ptr};
+            } else {
+                bool promote = false;
+                if (!hit) {
+                    ++cache_misses;
+                    s.valid[slot] = 0;
+                } else if (!s.valid[slot]) {
+                    // Entry survived in the LFU table and is selected again:
+                    // promote it to a home resident slot for subsequent hits.
+                    s.valid[slot] = 1;
+                    promote = true;
+                    ++promotions;
+                    promoted_slots[npromoted++] = slot;
+                }
+                // CPU-served slots are never left on the peer pool.
+                (void)s.placement.locate(slot,false,false);
+                cpu_jobs[ncpu++] = {i,id,slot,promote};
+            }
+        }
+        if (ncpu > 0) {
+            check(cudaMemcpy(cpu_norm_host,w->normalized,sizeof(float)*4096,
+                             cudaMemcpyDeviceToHost));
+            cpu_norm_bytes += sizeof(float)*4096;
+        }
+        float* shared_buf = w->shared_buf;
+        shared_expert(m,shared_buf,shared_buf+2048,shared_buf+4096);
+        if (ngpu > 0) {
+            ExpertBatch batch{};
+            for (int j=0; j<ngpu; ++j) {
+                batch.gate[j] = gpu_jobs[j].ptr;
+                batch.up[j] = batch.gate[j]+m.gate.stride;
+                batch.down[j] = batch.up[j]+m.up.stride;
+            }
+            grouped_projections<false,true>(batch,m.down_type,ngpu);
+            for (int j=0; j<ngpu; ++j)
+                check(cudaMemcpyAsync(ordered+size_t(4096)*gpu_jobs[j].order,
+                                      w->down+size_t(4096)*j,sizeof(float)*4096,
+                                      cudaMemcpyDeviceToDevice,nullptr));
+        }
+        for (int j=0; j<ncpu; ++j) {
+            if (!cpu_jobs[j].promote) continue;
+            Byte* slot = s.pool + size_t(cpu_jobs[j].slot)*stride;
+            Byte* up = slot + m.gate.stride;
+            Byte* down = up + m.up.stride;
+            admit_matrix<16>(m.gate,cpu_jobs[j].id,slot);
+            admit_matrix<16>(m.up,cpu_jobs[j].id,up);
+            if (m.down_type==ExpertDown::iq2_s)
+                admit_matrix<22>(m.down,cpu_jobs[j].id,down);
+            else
+                admit_matrix<18>(m.down,cpu_jobs[j].id,down);
+        }
+        const int down_type = m.down_type==ExpertDown::iq2_s ? 22 : 18;
+        auto take_stage = [&](int& idx) -> CpuStage& {
+            idx = cpu_stage_next;
+            cpu_stage_next = (cpu_stage_next+1)%cpu_stage_count;
+            CpuStage& stg = cpu_stage[idx];
+            if (stg.used) { check(cudaEventSynchronize(stg.done)); stg.used = false; }
+            return stg;
+        };
+        if (cpu_group && ncpu > 0) {
+            if (ncpu > 8) throw std::runtime_error("CPU_GROUP supports at most 8 experts");
+            CpuGroupExpert gex[8];
+            float* down_ptrs[8];
+            int stage_idx[8];
+            for (int j=0; j<ncpu; ++j) {
+                const CpuJob& job = cpu_jobs[j];
+                gex[j] = {resident->slice(m.gate,job.id), resident->slice(m.up,job.id),
+                          resident->slice(m.down,job.id)};
+                down_ptrs[j] = take_stage(stage_idx[j]).data;
+            }
+            cpu140_set_context(cpu_pool,dev,l,cpu_jobs[0].order,ncpu,pos,request_id);
+            const auto t0 = Clock::now();
+            cpu140_compute_group(cpu_pool,ncpu,gex,down_type,cpu_norm_host,down_ptrs);
+            cpu_compute += Clock::now()-t0;
+            ++cpu_groups;
+            for (int j=0; j<ncpu; ++j) {
+                const CpuJob& job = cpu_jobs[j];
+                CpuStage& stg = cpu_stage[stage_idx[j]];
+                check(cudaMemcpyAsync(ordered+size_t(4096)*job.order,stg.data,
+                                      sizeof(float)*4096,cudaMemcpyHostToDevice,nullptr));
+                check(cudaEventRecord(stg.done,nullptr));
+                stg.used = true;
+                ++cpu_calls;
+                cpu_activation_bytes += sizeof(float)*4096;
+            }
+        } else {
+            for (int j=0; j<ncpu; ++j) {
+                const CpuJob& job = cpu_jobs[j];
+                int stage_idx = 0;
+                CpuStage& stg = take_stage(stage_idx);
+                const Byte* gate = resident->slice(m.gate,job.id);
+                const Byte* up = resident->slice(m.up,job.id);
+                const Byte* down = resident->slice(m.down,job.id);
+                cpu140_set_context(cpu_pool, dev, l, job.order, ncpu, pos, request_id);
+                const auto t0 = Clock::now();
+                cpu140_compute_expert(cpu_pool,gate,up,down,down_type,cpu_norm_host,stg.data);
+                cpu_compute += Clock::now()-t0;
+                ++cpu_calls;
+                check(cudaMemcpyAsync(ordered+size_t(4096)*job.order,stg.data,
+                                      sizeof(float)*4096,cudaMemcpyHostToDevice,nullptr));
+                check(cudaEventRecord(stg.done,nullptr));
+                stg.used = true;
+                cpu_activation_bytes += sizeof(float)*4096;
+            }
+        }
+        hits += size_t(ngpu);
+        misses += size_t(ncpu);
+        grouped_sum<<<16,256>>>(w->sum,ordered,w->weights,8);
+        check(cudaGetLastError());
+        if (verify_groups) {
+            check(cudaMemset(w->reference,0,sizeof(w->reference)));
+            for (int i=0; i<8; ++i) {
+                project<16>(reference_matrix(m.gate,ids[i],nullptr),w->normalized,w->gate,4096,2048);
+                project<16>(reference_matrix(m.up,ids[i],nullptr),w->normalized,w->up,4096,2048);
+                swiglu<<<8,256>>>(w->gate,w->up);
+                const Byte* down = reference_matrix(m.down,ids[i],nullptr);
+                if (m.down_type==ExpertDown::iq2_s) project<22>(down,w->gate,w->down,2048,4096);
+                else project<18>(down,w->gate,w->down,2048,4096);
+                accumulate<<<16,256>>>(w->reference,w->down,w->weights,i);
+            }
+            float expected[4096], actual[4096];
+            check(cudaMemcpy(expected,w->reference,sizeof(expected),cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(actual,w->sum,sizeof(actual),cudaMemcpyDeviceToHost));
+            if (std::memcmp(expected,actual,sizeof(actual)))
+                throw std::runtime_error("CPU lane ordered expert sum differs from raw oracle");
+            ++checked_groups;
+            checked_experts += 8;
+        }
+        trace.end_phase(DecodeTrace::routed);
+        accumulate<<<16,256>>>(w->sum,shared_buf+4096,nullptr,0);
+        check(cudaGetLastError());
+    }
     void parallel_experts(State& s, const MoeWeights& m, const int* ids) {
         RouteList lists[2]{};
         const size_t stride = m.gate.stride+m.up.stride+m.down.stride;
@@ -717,6 +1030,10 @@ struct Rank {
         if (log_routes)
             pending_routes.push_back({pos,l,ids[0],ids[1],ids[2],ids[3],ids[4],ids[5],ids[6],ids[7]});
         check(cudaMemset(w->sum,0,sizeof(w->sum)));
+        if (cpu_lane) {
+            experts_cpu(l,pos,s,r,m,ids);
+            return;
+        }
         if (peer && decoding) {
             parallel_experts(s,m,ids);
             return;
@@ -902,6 +1219,63 @@ void generate(const std::array<const char*,3>& paths, std::vector<int64_t> ids, 
         throw std::invalid_argument("Q4SM_S24_WARP_Q8K must be 0 or 1");
     const bool warp_q8k_mode = warp_q8k_env && !std::strcmp(warp_q8k_env,"1");
     if (warp_q8k_mode) std::fprintf(stderr,"s24 warp_q8k=1\n");
+    const char* cpu_env = std::getenv("Q4SM_S24_CPU_LANE");
+    if (cpu_env && std::strcmp(cpu_env,"0") && std::strcmp(cpu_env,"1"))
+        throw std::invalid_argument("Q4SM_S24_CPU_LANE must be 0 or 1");
+    const bool cpu_lane = cpu_env && !std::strcmp(cpu_env,"1");
+    if (cpu_lane && !(parallel && copy_lane && resident && stile && pinned && packed_iq &&
+                      capacity==96 && lfu))
+        throw std::invalid_argument("CPU lane requires accepted LFU96 STile pinned COPY_LANE GROUPED_DP4A EXPERT_PARALLEL HOST_BANK");
+    int cpu_threads = 28;
+    if (const char* value = std::getenv("Q4SM_S24_CPU_THREADS")) {
+        if (std::strcmp(value, "28") && std::strcmp(value, "48") && std::strcmp(value, "56"))
+            throw std::invalid_argument("Q4SM_S24_CPU_THREADS must be 28, 48 or 56");
+        cpu_threads = std::atoi(value);
+    }
+    std::string cpu_cpus = cpu_threads == 48 ? "0-11,28-39,14-25,42-53" :
+                           (cpu_threads == 56 ? "0-13,28-41,14-27,42-55" : "0-13,14-27");
+    if (const char* value = std::getenv("Q4SM_S24_CPU_CPUS")) {
+        if (!*value) throw std::invalid_argument("Q4SM_S24_CPU_CPUS must not be empty");
+        cpu_cpus = value;
+    }
+    int loader_cpu0 = 0, loader_cpu1 = cpu_threads / 2;
+    {
+        std::vector<int> listed;
+        const char* p = cpu_cpus.c_str();
+        while (true) {
+            while (*p == ' ') ++p;
+            char* end = nullptr;
+            const long a = std::strtol(p, &end, 10);
+            if (end == p || a < 0 || a > 4096) throw std::invalid_argument("invalid CPU list");
+            int b = int(a);
+            p = end;
+            if (*p == '-') {
+                ++p;
+                const long v = std::strtol(p, &end, 10);
+                if (end == p || v < a || v > 4096) throw std::invalid_argument("invalid CPU list");
+                b = int(v); p = end;
+            }
+            for (int c = int(a); c <= b; ++c) listed.push_back(c);
+            if (*p == ',') { ++p; continue; }
+            if (*p == '\0') break;
+            throw std::invalid_argument("invalid CPU list");
+        }
+        if (int(listed.size()) != cpu_threads)
+            throw std::invalid_argument("CPU list length does not match Q4SM_S24_CPU_THREADS");
+        std::vector<int> sorted = listed;
+        std::sort(sorted.begin(), sorted.end());
+        if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end())
+            throw std::invalid_argument("CPU list contains duplicate logical CPUs");
+        loader_cpu0 = listed.front();
+        loader_cpu1 = listed[listed.size() / 2];
+    }
+    const char* group_env = std::getenv("Q4SM_S24_CPU_GROUP");
+    if (group_env && std::strcmp(group_env,"0") && std::strcmp(group_env,"1"))
+        throw std::invalid_argument("Q4SM_S24_CPU_GROUP must be 0 or 1");
+    const bool cpu_group = group_env && !std::strcmp(group_env,"1");
+    if (cpu_group && !cpu_lane)
+        throw std::invalid_argument("CPU_GROUP requires CPU_LANE=1");
+    if (cpu_group) std::fprintf(stderr,"s24 cpu_group=1\n");
     constexpr int split = 24;
     std::array<DenseLayer,3> dense;
     std::array<SparseLayer,45> sparse;
@@ -945,6 +1319,9 @@ void generate(const std::array<const char*,3>& paths, std::vector<int64_t> ids, 
         if (dump.file) r.dump = overlap && !r.dev ? &pending_state : &dump;
         if (pinned) r.init_pinned();
         if (copy_lane) r.init_lane();
+        r.cpu_lane = cpu_lane;
+        r.cpu_group = cpu_group;
+        if (cpu_lane) r.init_cpu_lane();
         const char* verify = std::getenv("Q4SM_S24_VERIFY_GROUPS");
         r.stile = stile;
         r.packed_iq = packed_iq;
@@ -991,11 +1368,40 @@ void generate(const std::array<const char*,3>& paths, std::vector<int64_t> ids, 
         for (int l=3; l<45; ++l) {
             const auto& m = sparse[l].experts;
             for (const auto* matrix : {&m.gate,&m.up,&m.down})
-                bytes += host_bank.load(*matrix);
+                bytes += host_bank.load(*matrix,cpu_lane,loader_cpu0,loader_cpu1);
+        }
+        if (cpu_lane) {
+            const long long want_each = 10501632; // 21,003,264 pages total / 2 nodes
+            if (host_bank.split_matrices() != 126 ||
+                host_bank.proof_node0_pages() != want_each ||
+                host_bank.proof_node1_pages() != want_each ||
+                host_bank.proof_other_pages() != 0)
+                throw std::runtime_error("host bank split placement verification failed");
+            std::fprintf(stderr,"s24 host_bank_placement=split matrices=%zu node0_pages=%lld node1_pages=%lld other_pages=%lld verified=1\n",
+                         host_bank.split_matrices(),host_bank.proof_node0_pages(),
+                         host_bank.proof_node1_pages(),host_bank.proof_other_pages());
         }
         for (auto& r : ranks) r.resident = &host_bank;
         const double ms = std::chrono::duration<double,std::milli>(Clock::now()-preload).count();
         std::fprintf(stderr,"s24 host_bank=1 bytes=%zu preload_ms=%.3f\n",bytes,ms);
+    }
+    CpuPool140* cpu_pool_ptr = nullptr;
+    std::unique_ptr<CpuPool140,void(*)(CpuPool140*)> cpu_pool_owner(nullptr,cpu140_pool_destroy);
+    if (cpu_lane) {
+        const auto create = Clock::now();
+        cpu_pool_ptr = cpu140_pool_create(cpu_cpus.c_str(),0);
+        if (!cpu_pool_ptr) throw std::runtime_error("cpu140 pool create failed");
+        cpu_pool_owner.reset(cpu_pool_ptr);
+        if (cpu140_pool_threads(cpu_pool_ptr) != cpu_threads ||
+            cpu140_pool_half_threads(cpu_pool_ptr) != cpu_threads / 2)
+            throw std::runtime_error("CPU lane worker count/half does not match Q4SM_S24_CPU_THREADS");
+        if (cpu140_pool_verify(cpu_pool_ptr) != 0)
+            throw std::runtime_error("CPU pool pin/flag verification failed");
+        for (auto& r : ranks) r.cpu_pool = cpu_pool_ptr;
+        const double ms = std::chrono::duration<double,std::milli>(Clock::now()-create).count();
+        std::fprintf(stderr,"s24 cpu_lane=1 threads=%d half=%d cpus=%s create_ms=%.3f verify=0\n",
+                     cpu140_pool_threads(cpu_pool_ptr),cpu140_pool_half_threads(cpu_pool_ptr),
+                     cpu_cpus.c_str(),ms);
     }
     const bool serving = count==0;
     bool first_request = true;
@@ -1010,7 +1416,10 @@ void generate(const std::array<const char*,3>& paths, std::vector<int64_t> ids, 
             }
             first_request = false;
         }
+        static int request_seq = 0;
+        ++request_seq;
         for (auto& r : ranks) {
+            r.request_id = request_seq;
             check(cudaSetDevice(r.dev));
             check(cudaDeviceSynchronize());
         }
@@ -1020,6 +1429,7 @@ void generate(const std::array<const char*,3>& paths, std::vector<int64_t> ids, 
         double sync_ms = 0, peer_ms = 0;
         int prompt = int(ids.size());
         Clock::duration rank_time[2]{}, concurrent{};
+        std::vector<double> prefill_steps, decode_steps;
         auto second = [&](int pos) {
             check(cudaSetDevice(1));
             if (profile && pos==prompt) ranks[1].trace.begin();
@@ -1027,6 +1437,7 @@ void generate(const std::array<const char*,3>& paths, std::vector<int64_t> ids, 
             if (ranks[1].log_routes) ranks[1].emit_routes();
         };
         for (int pos=0; pos<prompt+count-1; ++pos) {
+            const auto step_begin = Clock::now();
             if (parallel) for (auto& rank : ranks) rank.decoding = pos>=prompt;
             check(cudaSetDevice(0));
             // Read the embedding before either rank seeks an expert shard.
@@ -1070,7 +1481,10 @@ void generate(const std::array<const char*,3>& paths, std::vector<int64_t> ids, 
             if (tracing) peer_ms = ms(Clock::now()-boundary);
             // Drain the final prompt position before sampling. Decode has
             // a token dependency and always follows the serial path.
-            if (overlap && pos<prompt-1) continue;
+            if (overlap && pos<prompt-1) {
+                (pos<prompt ? prefill_steps : decode_steps).push_back(ms(Clock::now()-step_begin));
+                continue;
+            }
             if (measure) {
                 consume(pos);
                 rank_time[1] += end1-begin1;
@@ -1086,6 +1500,7 @@ void generate(const std::array<const char*,3>& paths, std::vector<int64_t> ids, 
                 pre_hits = ranks[0].hits+ranks[1].hits;
                 pre_bytes = ranks[0].staged_bytes+ranks[1].staged_bytes;
             }
+            (pos<prompt ? prefill_steps : decode_steps).push_back(ms(Clock::now()-step_begin));
         }
         if (router_dump.file && std::fflush(router_dump.file.get()))
             throw std::runtime_error("PP2 router flush");
@@ -1106,11 +1521,21 @@ void generate(const std::array<const char*,3>& paths, std::vector<int64_t> ids, 
             if (parallel && log_io)
                 std::fprintf(stderr,"s24 parallel rank=%d assisted=%d returned=%d activation_bytes=%zu output_bytes=%zu\n",
                              r.dev,r.assisted,r.returned,r.assisted*sizeof(r.w->normalized),r.returned*sizeof(r.w->sum));
-            if (pinned && r.uploads != 3*r.misses)
+            if (pinned && (r.cpu_lane ? r.uploads != 3*r.promotions : r.uploads != 3*r.misses))
                 throw std::runtime_error("incomplete pinned uploads");
             if (pinned && log_io)
                 std::fprintf(stderr,"s24 pinned rank=%d uploads=%zu reuse_wait_ms=%.3f verified=%zu\n",
                              r.dev,r.uploads,ms(r.reuse_wait),r.verify_groups ? r.uploads : size_t(0));
+            if (r.cpu_lane) {
+                if (cpu140_pool_verify(r.cpu_pool) != 0)
+                    throw std::runtime_error("CPU pool verification failed after request");
+                const double cms = ms(r.cpu_compute);
+                std::fprintf(stderr,"s24 cpu_lane rank=%d threads=%d half=%d calls=%zu cache_misses=%zu promotions=%zu gpu_hits=%zu cpu_ms=%.3f cpu_ms_per_call=%.3f activation_bytes=%zu norm_d2h_bytes=%zu weight_bytes=%zu uploads=%zu groups=%zu\n",
+                             r.dev,cpu140_pool_threads(r.cpu_pool),cpu140_pool_half_threads(r.cpu_pool),
+                             r.cpu_calls,r.cache_misses,r.promotions,r.hits,cms,
+                             r.cpu_calls ? cms/double(r.cpu_calls) : 0.0,
+                             r.cpu_activation_bytes,r.cpu_norm_bytes,r.staged_bytes,r.uploads,r.cpu_groups);
+            }
             if (log_io)
                 std::fprintf(stderr,"s24 io rank=%d misses=%zu expert_bytes=%zu read_ms=%.3f h2d_call_ms=%.3f\n",
                              r.dev,r.misses,r.staged_bytes,ms(r.reads),ms(r.copies));
@@ -1156,6 +1581,18 @@ void generate(const std::array<const char*,3>& paths, std::vector<int64_t> ids, 
                      prompt,count-1,ms(ready-start),ms(first_token-ready),count>1 ? ms(end-first_token) : 0.,
                      ranks[0].staged_bytes+ranks[1].staged_bytes,ms(ranks[0].reads+ranks[1].reads),
                      ms(ranks[0].copies+ranks[1].copies));
+        auto pct = [](std::vector<double> v, double p) {
+            if (v.empty()) return 0.0;
+            std::sort(v.begin(),v.end());
+            size_t idx = size_t(std::ceil(p*double(v.size())));
+            if (idx < 1) idx = 1;
+            if (idx > v.size()) idx = v.size();
+            return v[idx-1];
+        };
+        std::fprintf(stderr,"s24 steps prompt=%d decoded=%d prefill_p50_ms=%.3f prefill_p95_ms=%.3f "
+                     "decode_p50_ms=%.3f decode_p95_ms=%.3f\n",
+                     prompt,count-1,pct(prefill_steps,0.50),pct(prefill_steps,0.95),
+                     pct(decode_steps,0.50),pct(decode_steps,0.95));
         for (int i=0; i<count; ++i) std::printf("%d%c",int(ids[prompt+i]),i+1==count?'\n':' ');
         std::fflush(stdout);
     } while (serving);
