@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "glm_s24_input.hpp"
 #include "expert137.hpp"
 #include "cpu_lane140.h"
@@ -35,6 +36,12 @@ int main(int argc, char** argv) {
   int id=ids[4];
   std::vector<uint8_t> rg(gate.stride),ru(up.stride),rd(down.stride);
   gate.pread_into(id,rg.data(),rg.size()); up.pread_into(id,ru.data(),ru.size()); down.pread_into(id,rd.data(),rd.size());
+  for (const auto* bytes : {&rg, &ru, &rd}) {
+    if (std::all_of(bytes->begin(), bytes->end(), [](uint8_t b){ return b==0; })) {
+      std::fprintf(stderr, "empty expert slice, check sparse shard coverage\n");
+      return 2;
+    }
+  }
   std::vector<float> g1(2048),u1(2048),h1(2048),d1(4096),g2(2048),u2(2048),h2(2048),d2(4096);
   std::vector<uint8_t> xc1(16*292),hc1(8*292),xc2(16*292),hc2(8*292);
   Q8KBlock xq[16],hq[8];

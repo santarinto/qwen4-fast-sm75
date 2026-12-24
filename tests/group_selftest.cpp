@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "glm_s24_input.hpp"
 #include "cpu_lane140.h"
 #include "q8k.hpp"
@@ -54,6 +55,7 @@ int main(int argc, char** argv) {
         if(!pool){ puts("pool fail"); return 2; }
         int bad=0;
         for(const auto& c:cases){
+            const int prior_bad = bad;
             int dt=c.down_type;
             int stride_g=gates[c.layer].stride, stride_u=ups[c.layer].stride, stride_d=downs[c.layer].stride;
             std::vector<std::vector<uint8_t>> rg(8),ru(8),rd(8);
@@ -62,6 +64,14 @@ int main(int argc, char** argv) {
                 gates[c.layer].pread_into(c.ids[i],rg[i].data(),rg[i].size());
                 ups[c.layer].pread_into(c.ids[i],ru[i].data(),ru[i].size());
                 downs[c.layer].pread_into(c.ids[i],rd[i].data(),rd[i].size());
+                for (const auto* bytes : {&rg[i], &ru[i], &rd[i]}) {
+                    if (std::all_of(bytes->begin(), bytes->end(), [](uint8_t b){ return b==0; })) {
+                        cpu140_pool_destroy(pool);
+                        std::fprintf(stderr, "empty expert slice at layer %d position %d, check sparse shard coverage\n",
+                                     c.layer, c.pos);
+                        return 2;
+                    }
+                }
             }
             // sequential reference stage bytes for each eligible expert
             std::vector<std::vector<float>> sg(8,std::vector<float>(2048)), su(8,std::vector<float>(2048)),
@@ -92,7 +102,7 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            printf("CASE_GROUP_EXACT layer=%d pos=%d type=%d n1..8=exact\n",c.layer,c.pos,dt);
+            if (prior_bad == bad) printf("CASE_GROUP_EXACT layer=%d pos=%d type=%d n1..8=exact\n",c.layer,c.pos,dt);
         }
         cpu140_pool_destroy(pool);
         printf("GROUP_SELFTEST bad=%d\n",bad);
