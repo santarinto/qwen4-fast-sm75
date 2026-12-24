@@ -6,7 +6,9 @@
 
 using T = ggml_tensor;
 struct Graph {
-    ggml_context *c = ggml_init({32u<<20, nullptr, false});
+    ggml_context *c;
+    explicit Graph(int tokens=1)
+        : c(ggml_init({(tokens > 16 ? 256u : 32u)<<20, nullptr, false})) {}
     ~Graph() { ggml_free(c); }
     T *input(const float *data, int a, int b=1, int d=1, int e=1) {
         T *t = ggml_new_tensor_4d(c, GGML_TYPE_F32, a,b,d,e);
@@ -37,9 +39,11 @@ static T *prefill_mat(ggml_context *c, T *w, T *x) {
                                     m->nb[1],m->nb[2],m->nb[3],0));
 }
 
-extern "C" int mix(int n, const float *x, const float *fn, const float *base,
-                   const float *scale, const float *weight, float *out, float *post, float *comb) {
-    Graph h;
+// Test-only trace of the two intermediates normally consumed inside the graph.
+extern "C" int mix_trace(int n, const float *x, const float *fn, const float *base,
+                         const float *scale, const float *weight, float *out, float *post, float *comb,
+                         float *pre_out, float *read_out) {
+    Graph h(n);
     auto c = h.c;
     T *s = h.input(x,4096,4,n);
     T *f = ggml_rms_norm(c,ggml_reshape_2d(c,s,16384,n),1e-5f);
@@ -51,18 +55,36 @@ extern "C" int mix(int n, const float *x, const float *fn, const float *base,
     T *pre = ggml_scale_bias(c,gate(0),1,1e-6f);
     if (int rc = h.run(ggml_scale(c,gate(1),2),post)) return rc;
     if (int rc = h.run(ggml_dsv4_hc_comb(c,m,h.input(scale,3),h.input(base,24),1e-6f,20),comb)) return rc;
-    return h.run(h.norm(ggml_dsv4_hc_pre(c,s,pre),weight),out);
+    T *read = ggml_dsv4_hc_pre(c,s,pre);
+    if (int rc = h.run(h.norm(read,weight),out)) return rc;
+    if (pre_out) memcpy(pre_out,pre->data,ggml_nbytes(pre));
+    if (read_out) memcpy(read_out,read->data,ggml_nbytes(read));
+    return 0;
+}
+extern "C" int mix(int n, const float *x, const float *fn, const float *base,
+                   const float *scale, const float *weight, float *out, float *post, float *comb) {
+    return mix_trace(n,x,fn,base,scale,weight,out,post,comb,nullptr,nullptr);
 }
 extern "C" int merge_hc(int n, const float *x, const float *res, const float *post,
                         const float *comb, float *out) {
-    Graph h;
+    Graph h(n);
     return h.run(ggml_dsv4_hc_post(h.c,h.input(x,4096,n),h.input(res,4096,4,n),
                                    h.input(post,4,n),h.input(comb,4,4,n)),out);
 }
+// Test-only single stream, including activation and Q/K head normalization.
+extern "C" int filter_trace(int n, int normalize, const float *padded, const float *taps, float *out) {
+    Graph h(n);
+    auto c = h.c;
+    auto v = ggml_ssm_conv(c, h.input(padded,n+3,8192), h.input(taps,4,8192));
+    auto z = ggml_reshape_3d(c,ggml_silu(c,v),128,64,n);
+    if (normalize) z = ggml_scale(c,ggml_rms_norm(c,z,1e-6f/128),1/sqrtf(128));
+    return h.run(z,out);
+}
+
 extern "C" int recurrence(int n, const float *qkv, const float *conv, const float *f,
                           const float *bias, const float *a, const float *beta,
                           const float *g, const float *weight, float *out, float *state) {
-    Graph h;
+    Graph h(n);
     auto c = h.c;
     T *z[3];
     for (int i=0; i<3; ++i) {
@@ -84,11 +106,11 @@ extern "C" int recurrence(int n, const float *qkv, const float *conv, const floa
     return rc;
 }
 extern "C" int norm(int n,int d,const float *x,const float *w,float *out) {
-    Graph h;
+    Graph h(n);
     return h.run(h.norm(h.input(x,d,n),w),out);
 }
 extern "C" int swiglu(int n,int d,const float *x,const float *u,float *out) {
-    Graph h;
+    Graph h(n);
     return h.run(ggml_swiglu_clamp(h.c,h.input(x,d,n),h.input(u,d,n),10),out);
 }
 extern "C" int dots(int type,int n,int rows,int tokens,const void *w,const void *x,float *y) {
@@ -102,7 +124,7 @@ extern "C" int dots(int type,int n,int rows,int tokens,const void *w,const void 
 
 // The llama.cpp dump uses a padded, masked FP32 cache (256 slots).
 extern "C" int absorb(int n, const float *q, const float *kv, const float *mask, float *y) {
-    Graph h;
+    Graph h(n);
     auto c = h.c;
     auto k = h.input(kv,512,256);
     auto scores = prefill_mat(c,k,h.input(q,512,n,32));
@@ -112,7 +134,7 @@ extern "C" int absorb(int n, const float *q, const float *kv, const float *mask,
 
 extern "C" int routing(int n,const float *x,const float *w,const float *bias,
                        float *logits,int *ids,float *weights) {
-    Graph h;
+    Graph h(n);
     auto c = h.c;
     auto l = prefill_mat(c,h.input(w,4096,288),h.input(x,4096,n));
     auto probs = ggml_sigmoid(c,l);

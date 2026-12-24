@@ -132,7 +132,7 @@ inline uint64_t scalar_bytes(uint32_t vt) {
     }
 }
 
-inline bool skip_value(Reader& r, uint32_t vt, int depth) {
+inline bool skip_value(Reader& r, uint32_t vt, int depth, uint64_t header_limit = kMaxHeaderBytes) {
     if (vt == 8) {  // STRING
         std::string s;
         return r.str(s);
@@ -151,8 +151,8 @@ inline bool skip_value(Reader& r, uint32_t vt, int depth) {
             return r.skip(bytes);
         }
         for (uint64_t i = 0; i < n; ++i) {
-            if (!skip_value(r, et, depth + 1)) return false;  // STRING elements
-            if (r.pos > kMaxHeaderBytes) return r.fail("GGUF header exceeds budget");
+            if (!skip_value(r, et, depth + 1, header_limit)) return false;  // STRING elements
+            if (r.pos > header_limit) return r.fail("GGUF header exceeds budget");
         }
         return true;
     }
