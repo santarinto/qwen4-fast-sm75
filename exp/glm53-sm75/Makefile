@@ -27,3 +27,50 @@ q8_dot.so: q8_dot.cu $(SRC)/glm_s24_dot.cuh $(SRC)/glm_s24_iq.cuh $(SRC)/ggml_iq
 
 .PHONY: q8
 q8: all q8_dot.so q8_ops.so
+
+# Native Linux SM75 build. Keep fast math out of the strict PP2 and CPU units.
+CPU_DIR := ../cpu-140
+TEST_DIR := ../../tests
+BUILD := .build
+S24_HEADERS := $(wildcard $(SRC)/*.hpp $(SRC)/*.cuh $(SRC)/*.h $(CPU_DIR)/*.h $(CPU_DIR)/*.hpp)
+S24_DEPS := Makefile $(S24_HEADERS)
+S24_INC := -I$(SRC) -I$(CPU_DIR)
+S24_GPU := -O3 -std=c++17 -arch=sm_75 $(S24_INC)
+S24_STRICT := $(S24_GPU) --fmad=false --ftz=false
+S24_CPU := -std=c++17 -O3 -mavx2 -mfma -ffp-contract=off -fno-fast-math -fno-associative-math -fno-tree-vectorize -pthread $(S24_INC)
+S24_LINK := -arch=sm_75 -Xcompiler -pthread
+
+.PHONY: pp2 pp2-long pp2-fixtures check-pp2
+pp2: $(BUILD)/pp2
+pp2-long: $(BUILD)/pp2-long
+pp2-fixtures: $(BUILD)/cpu_pool_selftest $(BUILD)/group_selftest $(BUILD)/parity144_grouped $(BUILD)/group_bench144
+
+$(BUILD):
+	mkdir -p $@
+
+$(BUILD)/engine.o: $(SRC)/engine_iq.cu $(S24_DEPS) | $(BUILD)
+	$(NVCC) $(S24_GPU) --use_fast_math -DQ4IQ_S24_PP2 -c $< -o $@
+
+$(BUILD)/cpu_lane.o: $(CPU_DIR)/cpu_lane140.cpp $(S24_DEPS) | $(BUILD)
+	$(CXX) $(S24_CPU) -c $< -o $@
+
+$(BUILD)/pp2-long.o: S24_LIMIT := -DQ4IQ_S24_LONG
+$(BUILD)/pp2.o $(BUILD)/pp2-long.o: $(SRC)/glm_s24_pp2.cu $(S24_DEPS) | $(BUILD)
+	$(NVCC) $(S24_STRICT) -DQ4SM_S24_NVTX $(S24_LIMIT) -c $< -o $@
+
+$(BUILD)/pp2 $(BUILD)/pp2-long: %: %.o $(BUILD)/engine.o $(BUILD)/cpu_lane.o
+	$(NVCC) $(S24_LINK) $(BUILD)/engine.o $< $(BUILD)/cpu_lane.o -lcublas -o $@
+
+$(BUILD)/cpu_pool_selftest $(BUILD)/group_selftest $(BUILD)/group_bench144: $(BUILD)/%: $(TEST_DIR)/%.cpp $(BUILD)/cpu_lane.o
+	$(CXX) $(S24_CPU) $^ -o $@
+
+$(BUILD)/parity144_grouped: $(TEST_DIR)/parity144_grouped.cu $(BUILD)/cpu_lane.o
+	$(NVCC) $(S24_STRICT) -Xcompiler -pthread $^ -o $@
+
+S24_CHECKS := $(addprefix $(BUILD)/test_pp2_,cache input order placement read rms_guard scalar wave)
+$(S24_CHECKS): $(BUILD)/%: %.cpp $(S24_DEPS) | $(BUILD)
+	$(CXX) -std=c++17 -O2 -ffp-contract=off -pthread $(S24_INC) $< -o $@
+
+check-pp2: $(S24_CHECKS)
+	@set -e; for t in $^; do echo "Checking $$t"; "$$t"; done
+	python3 -m unittest -v test_pp2_worker

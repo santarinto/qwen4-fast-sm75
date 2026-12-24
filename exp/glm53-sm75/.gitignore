@@ -5,3 +5,5 @@ libstile.so
 q8_ops.so
 q8_dot.so
 evidence/
+
+.build/

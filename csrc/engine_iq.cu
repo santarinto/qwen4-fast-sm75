@@ -137,7 +137,9 @@ struct WinMmapUVA {
 #include "ple_gguf.hpp"
 #include "ple_direct_io.hpp"
 #include "input_validation.hpp"
+#if defined(Q4IQ_S24_PROBES) || defined(Q4IQ_S24_PP2)
 #include "glm_s24_input.hpp"
+#endif
 #include "kernels_iq_sm86.cuh"
 #include "kernels_tp2.cuh"
 #include "moe_inter_q8_layout.hpp"
@@ -9943,6 +9945,7 @@ int main(int argc, char** argv) {
         return 1;
 #endif
     }
+#if defined(Q4IQ_S24_PROBES) || defined(Q4IQ_S24_PP2)
     // Native S24 input probe. Return before Qwen defaults or CUDA initialization.
     if (argc > 1 && std::strcmp(argv[1], "--glm-s24-embed") == 0)
         return glm_s24::input_cli(argc, argv, glm_s24::Probe::embedding);
@@ -9968,6 +9971,7 @@ int main(int argc, char** argv) {
         return glm_s24::input_cli(argc, argv, glm_s24::Probe::kda);
     if (argc > 1 && std::strcmp(argv[1], "--glm-s24-q") == 0)
         return glm_s24::input_cli(argc, argv, glm_s24::Probe::query);
+#endif
 
     std::string model_path   = "/root/models/qwen4_iq.q4iq";
     std::string ple_path     = "/root/models/ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf";
