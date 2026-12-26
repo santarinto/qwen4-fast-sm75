@@ -413,9 +413,49 @@ Use `pp2_gateway.py ENGINE SHARD1 SHARD2 SHARD3` under the stand's GPU
 lock in a clean detached checkout with the test port available. It serves
 the shared chat handler on loopback, defaults to port 18092, and terminates
 between requests on a local `stop.request` file or after the test window.
-The PP2 context always selects `--glm-s24-pp2`. Check the response's
-`native_revision`, `binary_sha256`, `token_ids` and visible content
-against the checkout, executable and pinned chat reference. Standard PP2 accepts 1–17 greedy IDs via
+The PP2 context always selects `--glm-s24-pp2`. The engine must be a regular,
+executable native ELF image within the bounded size limit. `native_revision`
+is the checkout revision and `expected_binary_sha256` is the digest read from
+`ENGINE` at startup. The worker spawns lazily on the first `GEN` (and only
+when recovering); acquisition is nonblocking and rejects FIFOs, other
+nonregular files, permission changes, short reads, growth, and oversized
+images. Every spawn copies the verified source bytes into a sealed Linux
+memfd (mode preserved; write, grow, shrink, and further-seal changes denied),
+rehashes the sealed image against `expected_binary_sha256`, and executes that
+immutable image through an inherited `/proc/self/fd` descriptor before
+writing `GEN`. Rename or same-inode overwrite of `ENGINE` after hashing
+cannot substitute the launched bytes. Before `GEN`, the live child's
+`/proc/PID/exe` device/inode must match the sealed image and its bounded
+digest must match the configured SHA; only the startup transition from the
+known launcher image to the sealed image is waited for within a fixed bound,
+and even the first pinned observation must fall before that deadline
+(including equality) before transition completion is recorded. Later reuse
+of a verified child is not tied to that launch deadline. Unknown images,
+expired transitions, live digest mismatches and unavailable identity fail
+closed before `GEN`. Identity failures reap only the owned child and never
+replay the prompt. If termination/reap fails, the handle is retained and
+further admission is quarantined until cleanup succeeds or shutdown reports
+an explicit cleanup failure. The native reply is strictly one
+newline-terminated line of the requested canonical decimal tokens; the
+response deadline is rechecked after readiness and after reads and before a
+complete frame is accepted, including whole and fragmented replies. Trailing
+bytes already read, malformed or fragmented grammar, late complete replies,
+and pending unsolicited output before another `GEN` are rejected and
+clear/reap the worker. `/health` and `/v1/health` are HTTP 200 listener
+liveness with `loaded=false` until a complete valid response from the
+currently live verified child; `loaded` clears after errors, close or
+detected exit. Each GET readiness inspection also checks the idle child
+nonblocking for pending stdout bytes or EOF and treats poll failure as
+failure, invalidating and reaping or quarantining exactly that worker and
+reporting `loaded=false` with null running identity on both health aliases
+and `/v1/models`; GET never spawns and prior completion snapshots remain
+preserved. Discovery labels `expected_binary_sha256` separately from the live
+verified `running_binary_sha256`. A completion preserves `native_revision`,
+`binary_sha256` (the verified digest of the producing generation) and
+`token_ids` even if that child subsequently exits. A checkout SHA alone does
+not prove build provenance. Check those
+fields and visible content against the checkout, executable and pinned chat
+reference. Standard PP2 accepts 1–17 greedy IDs via
 `--ids CSV --tokens N` or `GEN N CSV`. Prompt length plus N minus one
 must fit 144 positions. A single ASCII English paragraph with basic
 punctuation is supported at low reasoning effort. At most 36 complete
