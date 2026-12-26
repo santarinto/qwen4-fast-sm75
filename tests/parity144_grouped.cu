@@ -8,6 +8,7 @@
 #include "glm_s24_route_order.hpp"
 #include "../exp/cpu-140/cpu_lane140.h"
 #include "../exp/cpu-140/sha256.hpp"
+#include "q140_fixture.hpp"
 
 #include <algorithm>
 #include <array>
@@ -33,43 +34,7 @@ static void ck(cudaError_t e, const char* what) {
 }
 static void ck_launch(const char* what) { ck(cudaGetLastError(), what); }
 
-struct CaseData {
-    int pos = 0, layer = 0, down_type = 0;
-    std::array<float, 4096> x{};
-    std::array<float, 288> prob{};
-    std::array<float, 288> bias{};
-    std::array<float, 8> weights{};
-    std::array<int, 8> ids{};
-};
-
-template<typename T>
-static void read_vec(std::ifstream& in, T* p, size_t n, const char* what) {
-    in.read(reinterpret_cast<char*>(p), std::streamsize(n * sizeof(T)));
-    if (!in) throw std::runtime_error(std::string("fixture read failed: ") + what);
-}
-
-static std::vector<CaseData> load_fixture(const char* path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) throw std::runtime_error("cannot open fixture");
-    char magic[8];
-    in.read(magic, 8);
-    if (!in || std::memcmp(magic, "Q140FIX1", 8) != 0) throw std::runtime_error("bad fixture magic");
-    uint32_t ncases = 0, reserved = 0;
-    read_vec(in, &ncases, 1, "ncases");
-    read_vec(in, &reserved, 1, "reserved");
-    std::vector<CaseData> cases(ncases);
-    for (uint32_t c = 0; c < ncases; ++c) {
-        int hdr[4];
-        read_vec(in, hdr, 4, "case header");
-        cases[c].pos = hdr[0]; cases[c].layer = hdr[1]; cases[c].down_type = hdr[2];
-        read_vec(in, cases[c].x.data(), 4096, "x");
-        read_vec(in, cases[c].prob.data(), 288, "prob");
-        read_vec(in, cases[c].bias.data(), 288, "bias");
-        read_vec(in, cases[c].weights.data(), 8, "weights");
-        read_vec(in, cases[c].ids.data(), 8, "ids");
-    }
-    return cases;
-}
+using CaseData = Q140Case;
 
 static void read_file_slice(const std::string& path, uint64_t off, void* dst, size_t bytes) {
     std::ifstream in(path, std::ios::binary);
@@ -183,7 +148,7 @@ int main(int argc, char** argv) {
         if (std::fegetround() != FE_TONEAREST || (_mm_getcsr() & (0x6000 | 0x8000 | 0x40)) != 0)
             throw std::runtime_error("FP environment not exact");
         const std::array<const char*, 3> shards = {argv[1], argv[2], argv[3]};
-        std::vector<CaseData> cases = load_fixture(argv[4]);
+        std::vector<CaseData> cases = load_q140_fixture(argv[4]);
         const std::string q112dir = argv[5];
         const std::string q137dir = argv[6];
         const char* cpus = argv[7];

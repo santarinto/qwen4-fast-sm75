@@ -7,6 +7,18 @@ namespace q4iq::glm_s24::gpu::route_order {
 #define Q4SM_ROUTE_FN inline
 #endif
 
+struct Part {
+    int lo, hi, depth;
+};
+
+// Caller-owned scratch so GPU kernels can place every large array in shared
+// memory. The host wrapper below keeps a stack instance for CPU tests/probes.
+struct ResolveWork {
+    int order[288];
+    Part todo[17];
+    unsigned used[9];
+};
+
 // The pinned GGML CPU argsort uses descending libstdc++ std::sort.
 // It is unstable. Equal biased scores can have different raw probabilities,
 // so even a tie *inside* the top eight changes the FP32 accumulation order.
@@ -33,17 +45,16 @@ Q4SM_ROUTE_FN void sift(int* a, int n, int root, const float* score) {
     a[hole] = item;
 }
 
-Q4SM_ROUTE_FN void resolve(const float* score, int* ids) {
-    int a[288];
+Q4SM_ROUTE_FN void resolve(const float* score, int* ids, ResolveWork* work) {
+    int* a = work->order;
     for (int i=0; i<288; ++i) a[i] = i;
     // Only visit partitions intersecting the requested prefix. Each split
     // consumes one of 2*floor(log2(288)) levels.
-    struct Range { int lo, hi, depth; };
-    Range todo[17];
+    Part* todo = work->todo;
     todo[0] = {0,288,16};
     int pending = 1;
     while (pending) {
-        const auto part = todo[--pending];
+        const Part part = todo[--pending];
         const int lo = part.lo, hi = part.hi;
         if (hi-lo <= 16) {
             for (int i=lo+1; i<hi; ++i) {
@@ -85,13 +96,13 @@ Q4SM_ROUTE_FN void resolve(const float* score, int* ids) {
     for (int k=0; k<8; ++k) ids[k] = a[k];
 }
 
-Q4SM_ROUTE_FN void select(const float* score, int* ids) {
-    bool used[288]{};
+Q4SM_ROUTE_FN void select(const float* score, int* ids, ResolveWork* work) {
+    for (int w=0; w<9; ++w) work->used[w] = 0;
     for (int k=0; k<8; ++k) {
         int best=-1;
         bool tie=false;
         for (int i=0; i<288; ++i) {
-            if (used[i]) continue;
+            if (work->used[i >> 5] & (1u << (i & 31))) continue;
             if (best < 0 || score[i] > score[best]) {
                 best=i;
                 tie=false;
@@ -100,13 +111,25 @@ Q4SM_ROUTE_FN void select(const float* score, int* ids) {
             }
         }
         if (tie) {
-            resolve(score,ids);
+            resolve(score,ids,work);
             return;
         }
-        used[best]=true;
+        work->used[best >> 5] |= 1u << (best & 31);
         ids[k]=best;
     }
 }
+
+#if defined(__CUDACC__)
+__host__ inline void select(const float* score, int* ids) {
+    ResolveWork work;
+    select(score, ids, &work);
+}
+#else
+inline void select(const float* score, int* ids) {
+    ResolveWork work;
+    select(score, ids, &work);
+}
+#endif
 
 #undef Q4SM_ROUTE_FN
 } // namespace q4iq::glm_s24::gpu::route_order

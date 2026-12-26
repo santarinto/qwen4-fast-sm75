@@ -66,33 +66,41 @@ static bool compare_case(int dev, DeviceBuffers& b, const std::vector<float>& x,
     }
     ensure_buffers(b, blocks);
     ck(cudaMemcpy(b.x, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "copy x");
-    ck(cudaMemset(b.old_out, 0xA5, size_t(blocks) * Q8K_BYTES), "memset old");
     ck(cudaMemset(b.new_out, 0x5A, size_t(blocks) * Q8K_BYTES), "memset new");
-    const int grid_old = (blocks + 127) / 128;
-    encode<false><<<grid_old, 128>>>(b.x, b.old_out, blocks);
-    if (actual_geometry && blocks <= 64) {
-        // Also exercise the other real PP2 call-site launch geometries:
-        // <<<1,32>>> for grouped normalized and <<<1,64>>> for grouped gate.
-        // They all enumerate blocks identically; compare one variant here.
-        encode<false><<<1, 32>>>(b.x, b.old_out, blocks);
-        encode<false><<<1, 64>>>(b.x, b.old_out, blocks);
-    }
     encode_warp_q8k<<<blocks, 32>>>(b.x, b.new_out, blocks);
-    ck(cudaGetLastError(), "kernel launch");
-    ck(cudaDeviceSynchronize(), "sync");
-    std::vector<unsigned char> old_h(size_t(blocks) * Q8K_BYTES),
-        new_h(size_t(blocks) * Q8K_BYTES);
-    ck(cudaMemcpy(old_h.data(), b.old_out, old_h.size(), cudaMemcpyDeviceToHost), "copy old");
+    ck(cudaGetLastError(), "warp kernel launch");
+    ck(cudaDeviceSynchronize(), "warp sync");
+    std::vector<unsigned char> new_h(size_t(blocks) * Q8K_BYTES);
     ck(cudaMemcpy(new_h.data(), b.new_out, new_h.size(), cudaMemcpyDeviceToHost), "copy new");
-    for (size_t i = 0; i < old_h.size(); ++i) {
-        if (old_h[i] != new_h[i]) {
-            std::fprintf(stderr,
-                         "FAIL dev=%d case=%s blocks=%d byte=%zu old=0x%02x new=0x%02x\n",
-                         dev, label, blocks, i, unsigned(old_h[i]), unsigned(new_h[i]));
-            return false;
+    const size_t out_bytes = new_h.size();
+    auto check_geometry = [&](const char* geometry, int grid, int threads) {
+        ck(cudaMemset(b.old_out, 0xA5, out_bytes), "memset old");
+        encode<false><<<grid, threads>>>(b.x, b.old_out, blocks);
+        ck(cudaGetLastError(), "scalar kernel launch");
+        ck(cudaDeviceSynchronize(), "scalar sync");
+        std::vector<unsigned char> old_h(out_bytes);
+        ck(cudaMemcpy(old_h.data(), b.old_out, out_bytes, cudaMemcpyDeviceToHost), "copy old");
+        for (size_t i = 0; i < old_h.size(); ++i) {
+            if (old_h[i] != new_h[i]) {
+                std::fprintf(stderr,
+                             "FAIL dev=%d case=%s blocks=%d geometry=%s byte=%zu old=0x%02x new=0x%02x\n",
+                             dev, label, blocks, geometry, i, unsigned(old_h[i]), unsigned(new_h[i]));
+                return false;
+            }
         }
+        std::printf("PASS dev=%d %s blocks=%d geometry=%s bytes=%zu\n",
+                    dev, label, blocks, geometry, out_bytes);
+        return true;
+    };
+    const int grid_old = (blocks + 127) / 128;
+    if (!check_geometry("scalar-128", grid_old, 128)) return false;
+    if (actual_geometry && blocks <= 64) {
+        // Exercise the other real PP2 call-site launch geometries independently:
+        // <<<1,32>>> for grouped normalized (only valid when blocks <= 32) and
+        // <<<1,64>>> for grouped gate (valid through 64 blocks).
+        if (blocks <= 32 && !check_geometry("scalar-32", 1, 32)) return false;
+        if (!check_geometry("scalar-64", 1, 64)) return false;
     }
-    std::printf("PASS dev=%d %s blocks=%d bytes=%zu\n", dev, label, blocks, old_h.size());
     return true;
 }
 

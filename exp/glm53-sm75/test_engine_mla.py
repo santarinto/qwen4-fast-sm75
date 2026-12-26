@@ -157,6 +157,20 @@ def mla_reference(model, ids):
     return mla_reference_merge(model, ids)[0]
 
 
+class MlaReferenceLimitTests(unittest.TestCase):
+    def test_reference_token_limit_boundaries(self):
+        from unittest.mock import Mock, patch
+        with patch.dict(mla_reference_merge.__globals__, {
+                "Oracle": Mock(side_effect=RuntimeError("oracle reached"))}):
+            with self.assertRaises(RuntimeError):
+                mla_reference_merge(object(), [IDS[0]] * 144)
+        for count in (0, 145, 1000):
+            with self.subTest(count=count), self.assertRaises(ValueError):
+                mla_reference_merge(object(), [IDS[0]] * count)
+        with self.assertRaises(ValueError):
+            mla_reference(object(), [IDS[0]] * 145)
+
+
 @unittest.skipUnless(ENGINE, "set Q4IQ_ENGINE to a built engine_iq binary")
 class MlaTests(unittest.TestCase):
     def test_reject_ninth(self):
@@ -177,7 +191,7 @@ class RealMlaOracle(unittest.TestCase):
             self.assertEqual(digest, TENSOR_DIGEST)
             print(f"layer3_tensor_digest={digest}", flush=True)
             with self.assertRaises(ValueError):
-                mla_reference(model, IDS + IDS[:3])
+                mla_reference(model, [IDS[0]] * 145)
             for ids in (IDS, IDS[-1:]):
                 got = mla_reference(model, ids)
                 for name, count, dtype in FIELDS:

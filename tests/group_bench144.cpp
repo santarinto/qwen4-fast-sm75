@@ -6,6 +6,7 @@
 #include "cpu_lane140.h"
 #include "host_bank140.hpp"
 #include "q8k.hpp"
+#include "q140_fixture.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -30,16 +31,7 @@ static uint64_t now_ns(){return std::chrono::duration_cast<std::chrono::nanoseco
 static double pct(std::vector<double> v,double p){if(v.empty())return 0;std::sort(v.begin(),v.end());size_t k=(size_t)std::ceil(p*(double)v.size());if(k<1)k=1;if(k>v.size())k=v.size();return v[k-1];}
 static double mean(const std::vector<double>& v){if(v.empty())return 0;double s=0;for(double x:v)s+=x;return s/v.size();}
 
-template<typename T>
-static void rv(std::ifstream& f,T* p,size_t n){f.read((char*)p,std::streamsize(n*sizeof(T)));if(!f)throw std::runtime_error("short fixture");}
-struct FixCase{int pos,layer,down_type;std::array<float,4096>x;std::array<float,8>w;std::array<int,8>ids;};
-static std::vector<FixCase> load_fixture(const char* path){
-    std::ifstream f(path,std::ios::binary);char m[8];f.read(m,8);if(!f||std::memcmp(m,"Q140FIX1",8))throw std::runtime_error("fixture magic");
-    uint32_t nc,res;rv(f,&nc,1);rv(f,&res,1);std::vector<FixCase> v(nc);
-    std::array<float,288> prob{},bias{};
-    for(uint32_t i=0;i<nc;i++){int h[4];rv(f,h,4);v[i].pos=h[0];v[i].layer=h[1];v[i].down_type=h[2];rv(f,v[i].x.data(),4096);rv(f,prob.data(),288);rv(f,bias.data(),288);rv(f,v[i].w.data(),8);rv(f,v[i].ids.data(),8);}
-    return v;
-}
+using FixCase = Q140Case;
 static void pread_all(int fd,uint64_t off,void* dst,size_t len){
     size_t done=0;while(done<len){ssize_t got=::pread(fd,(char*)dst+done,len-done,(off_t)(off+done));if(got<0){if(errno==EINTR)continue;throw std::runtime_error("pread error");}if(got==0)throw std::runtime_error("pread eof");done+=(size_t)got;}
 }
@@ -75,7 +67,14 @@ static void load_split_bank(const ExpertMatrix& m,int cpu0,int cpu1){
     std::exception_ptr e0,e1;
     auto load_half=[&](int cpu,int second,std::exception_ptr& ep){
         try{
-            pin_cpu(cpu); int fd=fileno(m.file); if(fd<0) throw std::runtime_error("fd"); size_t half=m.stride/2;
+            pin_cpu(cpu);
+            int node=-1; std::string nerr;
+            if(!q4sm140::current_numa_node(node,nerr)) throw std::runtime_error("loader NUMA lookup: "+nerr);
+            const int want_node=second?1:0;
+            if(node!=want_node) throw std::runtime_error("loader CPU on wrong NUMA node");
+            if(!q4sm140::bind_split_half(ptr,m.stride,288,second,want_node,nerr))
+                throw std::runtime_error("split mbind: "+nerr);
+            int fd=fileno(m.file); if(fd<0) throw std::runtime_error("fd"); size_t half=m.stride/2;
             for(int id=0;id<288;id++){
                 detail::validate_expert_read(m.file,m.stride,id);
                 uint64_t start=m.offset+uint64_t(id)*m.stride+(second?half:0);
@@ -114,7 +113,7 @@ int main(int argc,char** argv){
         if(argc<8){std::fprintf(stderr,"usage: %s SHARD1 SHARD2 SHARD3 FIXTURE ROUTES_TXT Q137_DIR OUT_DIR\n",argv[0]);return 2;}
         std::array<const char*,3> shards={argv[1],argv[2],argv[3]};
         const char* fixture_path=argv[4]; const char* routes_path=argv[5]; const char* q137dir=argv[6]; const char* outdir=argv[7];
-        auto cases=load_fixture(fixture_path);
+        auto cases=load_q140_fixture(fixture_path);
         auto routes=load_routes(routes_path);
         std::fprintf(stderr,"BENCH_START cases=%zu routes=%zu\n",cases.size(),routes.size());
         // matrices for all sparse layers 3..44
@@ -148,7 +147,12 @@ int main(int argc,char** argv){
         // fixture x by down type: IQ3 case0, IQ2 case1
         std::array<float,4096> x_by_type[2]; // 0=18,1=22
         bool have_x[2]={false,false};
-        for(auto& c:cases){int ix=(c.down_type==22)?1:0; if(!have_x[ix]){x_by_type[ix]=c.x; have_x[ix]=true;}}
+        std::map<std::pair<int,int>, const FixCase*> case_by_pos_layer;
+        for(auto& c:cases){
+            int ix=(c.down_type==22)?1:0;
+            if(!have_x[ix]){x_by_type[ix]=c.x; have_x[ix]=true;}
+            case_by_pos_layer[{c.pos,c.layer}]=&c;
+        }
         if(!have_x[0]||!have_x[1]) throw std::runtime_error("missing fixture x");
         // strata: 0=rank0/iq3, 1=rank0/iq2, 2=rank1/iq2, 3=rank1/iq3
         std::vector<RouteRow> strata[4];
@@ -209,7 +213,26 @@ int main(int argc,char** argv){
                     std::ifstream qf(std::string(q137dir)+"/"+tagf,std::ios::binary);
                     if(qf){
                         std::vector<uint8_t> want(514912); qf.read((char*)want.data(),want.size());
-                        if(std::memcmp(want.data(),x,16384)!=0 || std::memcmp(want.data()+16384,gxc.data(),4672)!=0) ok=false;
+                        if(!qf){ ok=false; }
+                        else {
+                            // The reference capture belongs to rr.pos/rr.layer and
+                            // starts with that case's input and Q8_K codes. Validate
+                            // against the matching fixture case input, never the
+                            // benchmark's fixed x_by_type input selected above.
+                            auto cit=case_by_pos_layer.find({rr.pos,l});
+                            std::array<float,4096> ref_x{};
+                            if(cit!=case_by_pos_layer.end()){
+                                ref_x=cit->second->x;
+                            } else {
+                                std::memcpy(ref_x.data(),want.data(),16384);
+                            }
+                            if(std::memcmp(want.data(),ref_x.data(),16384)!=0) ok=false;
+                            std::vector<uint8_t> ref_xc(16*sizeof(cpu137::Q8KBlock));
+                            cpu137::Q8KBlock ref_xq[16];
+                            q8k_encode_avx2(ref_x.data(),16,ref_xq);
+                            std::memcpy(ref_xc.data(),ref_xq,sizeof(ref_xq));
+                            if(std::memcmp(want.data()+16384,ref_xc.data(),ref_xc.size())!=0) ok=false;
+                        }
                     }
                 }
                 return ok;
@@ -221,12 +244,13 @@ int main(int argc,char** argv){
                     auto& rows=strata[st];
                     std::vector<int> picks;
                     for(int s=0;s<32;s++) picks.push_back((s*rows.size()/32 + st*7 + n*13) % rows.size());
-                    bool exact=true;
+                    bool stage_exact=true;
                     {
                         auto& rr=rows[picks[0]];
-                        exact=run_stage_exact(st,n,rr);
-                        if(!exact){exact_bad++;std::fprintf(stderr,"EXACT_FAIL mode=%s stratum=%d n=%d layer=%d\n",mode.tag,st,n,rr.layer);}
+                        stage_exact=run_stage_exact(st,n,rr);
+                        if(!stage_exact){std::fprintf(stderr,"EXACT_FAIL mode=%s stratum=%d n=%d layer=%d\n",mode.tag,st,n,rr.layer);}
                     }
+                    bool cell_exact=stage_exact;
                     std::vector<double> seq_ns,grp_ns;
                     {
                         auto& rr=rows[picks[0]];
@@ -242,21 +266,26 @@ int main(int argc,char** argv){
                         std::vector<std::vector<float>> ds(n,std::vector<float>(4096)),dg(n,std::vector<float>(4096));
                         std::vector<float*> ps(n),pg(n);
                         for(int i=0;i<n;i++){ex[i]={slice(&gates[l],rr.ids[i]),slice(&ups[l],rr.ids[i]),slice(&downs[l],rr.ids[i])};ps[i]=ds[i].data();pg[i]=dg[i].data();}
+                        bool pair_exact=true;
                         if(s&1){
                             uint64_t t0=now_ns(); cpu140_compute_group(pool,n,ex.data(),dt,x_by_type[ix].data(),pg.data()); uint64_t t1=now_ns(); grp_ns.push_back((double)(t1-t0));
                             t0=now_ns(); for(int i=0;i<n;i++) cpu140_compute_expert(pool,ex[i].gate,ex[i].up,ex[i].down,dt,x_by_type[ix].data(),ps[i]); t1=now_ns(); seq_ns.push_back((double)(t1-t0));
-                            std::fprintf(detail,"%d,%d,group,%d,%llu,1\n",st,n,s,(unsigned long long)(grp_ns.back()));
-                            std::fprintf(detail,"%d,%d,seq,%d,%llu,1\n",st,n,s,(unsigned long long)(seq_ns.back()));
+                            for(int i=0;i<n;i++) if(std::memcmp(ds[i].data(),dg[i].data(),4096*4)!=0) pair_exact=false;
+                            std::fprintf(detail,"%d,%d,group,%d,%llu,%d\n",st,n,s,(unsigned long long)(grp_ns.back()),pair_exact?1:0);
+                            std::fprintf(detail,"%d,%d,seq,%d,%llu,%d\n",st,n,s,(unsigned long long)(seq_ns.back()),pair_exact?1:0);
                         } else {
                             uint64_t t0=now_ns(); for(int i=0;i<n;i++) cpu140_compute_expert(pool,ex[i].gate,ex[i].up,ex[i].down,dt,x_by_type[ix].data(),ps[i]); uint64_t t1=now_ns(); seq_ns.push_back((double)(t1-t0));
                             t0=now_ns(); cpu140_compute_group(pool,n,ex.data(),dt,x_by_type[ix].data(),pg.data()); t1=now_ns(); grp_ns.push_back((double)(t1-t0));
-                            std::fprintf(detail,"%d,%d,seq,%d,%llu,1\n",st,n,s,(unsigned long long)(seq_ns.back()));
-                            std::fprintf(detail,"%d,%d,group,%d,%llu,1\n",st,n,s,(unsigned long long)(grp_ns.back()));
+                            for(int i=0;i<n;i++) if(std::memcmp(ds[i].data(),dg[i].data(),4096*4)!=0) pair_exact=false;
+                            std::fprintf(detail,"%d,%d,seq,%d,%llu,%d\n",st,n,s,(unsigned long long)(seq_ns.back()),pair_exact?1:0);
+                            std::fprintf(detail,"%d,%d,group,%d,%llu,%d\n",st,n,s,(unsigned long long)(grp_ns.back()),pair_exact?1:0);
                         }
+                        if(!pair_exact) cell_exact=false;
                     }
+                    if(!cell_exact) exact_bad++;
                     double sp50=pct(seq_ns,0.5)/pct(grp_ns,0.5);
-                    std::fprintf(summary,"%d,%d,%.1f,%.1f,%.1f,%.1f,%.3f,%d\n",st,n,pct(seq_ns,0.5)/1000.0,pct(seq_ns,0.95)/1000.0,pct(grp_ns,0.5)/1000.0,pct(grp_ns,0.95)/1000.0,sp50,exact?1:0);
-                    std::fprintf(stderr,"CELL mode=%s st=%d n=%d seq_p50=%.1f seq_p95=%.1f grp_p50=%.1f grp_p95=%.1f speedup=%.2f exact=%d\n",mode.tag,st,n,pct(seq_ns,0.5)/1000.0,pct(seq_ns,0.95)/1000.0,pct(grp_ns,0.5)/1000.0,pct(grp_ns,0.95)/1000.0,sp50,exact?1:0);
+                    std::fprintf(summary,"%d,%d,%.1f,%.1f,%.1f,%.1f,%.3f,%d\n",st,n,pct(seq_ns,0.5)/1000.0,pct(seq_ns,0.95)/1000.0,pct(grp_ns,0.5)/1000.0,pct(grp_ns,0.95)/1000.0,sp50,cell_exact?1:0);
+                    std::fprintf(stderr,"CELL mode=%s st=%d n=%d seq_p50=%.1f seq_p95=%.1f grp_p50=%.1f grp_p95=%.1f speedup=%.2f exact=%d\n",mode.tag,st,n,pct(seq_ns,0.5)/1000.0,pct(seq_ns,0.95)/1000.0,pct(grp_ns,0.5)/1000.0,pct(grp_ns,0.95)/1000.0,sp50,cell_exact?1:0);
                 }
             }
             std::fprintf(summary,"SUMMARY mode=%s cells=%d exact_bad=%d\n",mode.tag,total_cells,exact_bad);

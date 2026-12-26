@@ -235,9 +235,10 @@ __global__ void route_select_kernel(const float* __restrict__ bias,
                                     int* __restrict__ ids,
                                     float* __restrict__ weights) {
     const float* prob = scratch + route_prob;
-    float score[288];
+    __shared__ float score[288];
+    __shared__ route_order::ResolveWork order_work;
     for (int i = 0; i < 288; ++i) score[i] = prob[i] + bias[i];
-    route_order::select(score, ids);
+    route_order::select(score, ids, &order_work);
     route_weights(prob, ids, weights);
 }
 
@@ -251,6 +252,7 @@ __global__ void route_select_parallel_kernel(const float* __restrict__ bias,
     const int lane = threadIdx.x;
     const float* prob = scratch + route_prob;
     __shared__ float score[288];
+    __shared__ route_order::ResolveWork order_work;
     float remaining[9];
     bool invalid = false;
     #pragma unroll
@@ -264,7 +266,7 @@ __global__ void route_select_parallel_kernel(const float* __restrict__ bias,
     if (__any_sync(all, invalid)) {
         // NaN comparisons in the original scan are position dependent.
         if (!lane) {
-            route_order::select(score, ids);
+            route_order::select(score, ids, &order_work);
             route_weights(prob, ids, weights);
         }
         return;
@@ -292,7 +294,7 @@ __global__ void route_select_parallel_kernel(const float* __restrict__ bias,
         }
         const unsigned winners = __ballot_sync(all, hits != 0);
         if (__popc(winners) != 1 || __any_sync(all, (hits & (hits-1)) != 0)) {
-            if (!lane) route_order::resolve(score, ids);
+            if (!lane) route_order::resolve(score, ids, &order_work);
             break;
         }
         const int winner = __ffs(winners)-1;

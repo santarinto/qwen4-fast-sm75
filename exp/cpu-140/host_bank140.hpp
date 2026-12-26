@@ -9,12 +9,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
+#include <limits>
 #include <sched.h>
 #include <string>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <vector>
+
+#ifndef MPOL_BIND
+#define MPOL_BIND 2
+#endif
 
 namespace q4sm140 {
 
@@ -36,73 +41,156 @@ inline bool pin_current_thread(int cpu) {
     return CPU_COUNT(&got) == 1 && CPU_ISSET(cpu, &got) && sched_getcpu() == cpu;
 }
 
-// Sum page counts from /proc/self/numa_maps for every VMA inside [base, base+bytes).
-inline bool read_mapping_placement(void* base, size_t bytes, PlacementCount& out,
-                                   std::string& err) {
+inline bool current_numa_node(int& node, std::string& err) {
+#if defined(__linux__) && defined(SYS_getcpu)
+    unsigned int cpu = 0, n = 0;
+    if (syscall(SYS_getcpu, &cpu, &n, nullptr) != 0) {
+        err = std::string("getcpu failed: ") + std::strerror(errno);
+        return false;
+    }
+    node = static_cast<int>(n);
+    return true;
+#else
+    (void)node;
+    err = "NUMA node lookup unavailable on this platform";
+    return false;
+#endif
+}
+
+// Bind each expert's first or second half with MPOL_BIND before first touch.
+inline bool bind_split_half(void* base, size_t stride, int experts, int second,
+                            int node, std::string& err) {
+    if (!base || experts <= 0 || stride == 0 || (stride & 1) != 0) {
+        err = "invalid split range";
+        return false;
+    }
+    if (node < 0 || node >= 64) {
+        err = "invalid NUMA node";
+        return false;
+    }
+#if defined(__linux__) && defined(SYS_mbind)
+    const size_t half = stride / 2;
+    const size_t offset = second ? half : 0;
+    const size_t len = second ? stride - half : half;
+    unsigned long nodemask = 1UL << static_cast<unsigned>(node);
+    for (int id = 0; id < experts; ++id) {
+        void* addr = static_cast<uint8_t*>(base) + static_cast<size_t>(id) * stride + offset;
+        if ((reinterpret_cast<uintptr_t>(addr) & 4095u) != 0 || len == 0) {
+            err = "split range not page aligned";
+            return false;
+        }
+        if (syscall(SYS_mbind, addr, len, MPOL_BIND, &nodemask, 64UL, 0U) != 0) {
+            err = std::string("mbind failed: ") + std::strerror(errno);
+            return false;
+        }
+    }
+    return true;
+#else
+    (void)base; (void)stride; (void)experts; (void)second; (void)node;
+    err = "mbind unavailable on this platform";
+    return false;
+#endif
+}
+
+inline bool query_page_nodes(void* base, size_t page_size, size_t pages,
+                             std::vector<int>& nodes, std::string& err) {
+    if (!base || page_size == 0 || pages == 0) {
+        err = "invalid page query";
+        return false;
+    }
+    nodes.assign(pages, -1);
+#if defined(__linux__) && defined(SYS_move_pages)
+    std::vector<const void*> addrs(pages);
+    uint8_t* p = static_cast<uint8_t*>(base);
+    for (size_t i = 0; i < pages; ++i)
+        addrs[i] = p + i * page_size;
+    const long rc = syscall(SYS_move_pages, 0, static_cast<unsigned long>(pages),
+                            addrs.data(), nullptr, nodes.data(), 0);
+    if (rc != 0) {
+        err = std::string("move_pages query failed: ") + std::strerror(errno);
+        return false;
+    }
+    for (size_t i = 0; i < pages; ++i) {
+        if (nodes[i] < 0) {
+            err = "move_pages query returned an error status";
+            return false;
+        }
+    }
+    return true;
+#else
+    (void)base; (void)page_size; (void)pages; (void)nodes;
+    err = "move_pages unavailable on this platform";
+    return false;
+#endif
+}
+
+// Pure deterministic validator: every expert's first half pages must be on
+// node 0 and every second half page on node 1. Aggregate totals alone are not
+// sufficient because an interleaved mapping can match the totals.
+inline bool verify_split_page_nodes(const std::vector<int>& nodes,
+                                    long long experts, long long pages_per_expert,
+                                    PlacementCount& out, std::string& err) {
     out = PlacementCount{};
-    const uintptr_t lo = reinterpret_cast<uintptr_t>(base);
-    const uintptr_t hi = lo + bytes;
-    std::ifstream in("/proc/self/numa_maps");
-    if (!in) { err = "cannot open /proc/self/numa_maps"; return false; }
-    std::string line;
-    while (std::getline(in, line)) {
-        const char* s = line.c_str();
-        char* end = nullptr;
-        errno = 0;
-        const unsigned long long addr = std::strtoull(s, &end, 16);
-        if (end == s || errno != 0) continue;
-        const uintptr_t a = static_cast<uintptr_t>(addr);
-        if (a < lo || a >= hi) continue;
-        ++out.regions;
-        const char* p = end;
-        while (*p) {
-            while (*p == ' ' || *p == '\t') ++p;
-            if (*p == '\0') break;
-            const char* tok = p;
-            while (*p && *p != ' ' && *p != '\t') ++p;
-            const size_t n = static_cast<size_t>(p - tok);
-            if (n >= 4 && tok[0] == 'N') {
-                char* e2 = nullptr;
-                errno = 0;
-                const long node = std::strtol(std::string(tok + 1, n - 1).c_str(), &e2, 10);
-                (void)e2;
-                const char* eq = static_cast<const char*>(std::memchr(tok, '=', n));
-                if (node >= 0 && eq) {
-                    const long long pages = std::strtoll(eq + 1, nullptr, 10);
-                    if (node == 0) out.node0_pages += pages;
-                    else if (node == 1) out.node1_pages += pages;
-                    else out.other_pages += pages;
-                }
+    if (experts <= 0 || pages_per_expert <= 0 || (pages_per_expert & 1) != 0) {
+        err = "invalid page geometry";
+        return false;
+    }
+    if (nodes.size() != static_cast<size_t>(experts * pages_per_expert)) {
+        err = "page node count does not match geometry";
+        return false;
+    }
+    const long long half = pages_per_expert / 2;
+    out.regions = experts;
+    for (long long e = 0; e < experts; ++e) {
+        for (long long p = 0; p < pages_per_expert; ++p) {
+            const int node = nodes[static_cast<size_t>(e * pages_per_expert + p)];
+            if (node == 0) ++out.node0_pages;
+            else if (node == 1) ++out.node1_pages;
+            else ++out.other_pages;
+            const int want = p < half ? 0 : 1;
+            if (node != want) {
+                char buf[256];
+                std::snprintf(buf, sizeof(buf),
+                              "placement mismatch expert=%lld page=%lld want_node=%d got_node=%d",
+                              e, p, want, node);
+                err = buf;
+                return false;
             }
         }
     }
     return true;
 }
 
-// Verify that every region [base + k*stride, +stride) has its first half pages
-// on node 0 and second half pages on node 1, for experts regions.
+// Query actual per-page NUMA placement and verify the documented split-half
+// contract, not just aggregate page totals.
 inline bool verify_split_placement(void* base, size_t bytes, size_t stride,
                                    int experts, long long page_size,
                                    PlacementCount& out, std::string& err) {
-    if (!read_mapping_placement(base, bytes, out, err)) return false;
-    if (stride % 2 != 0 || (stride / 2) % static_cast<size_t>(page_size) != 0 ||
-        stride % static_cast<size_t>(page_size) != 0) {
-        err = "stride not page/half aligned"; return false;
-    }
-    if (static_cast<size_t>(experts) * stride != bytes) {
-        err = "size/stride mismatch"; return false;
-    }
-    const long long half_pages = static_cast<long long>(stride / 2 / static_cast<size_t>(page_size));
-    const long long want = half_pages * experts;
-    if (out.node0_pages != want || out.node1_pages != want || out.other_pages != 0) {
-        char buf[256];
-        std::snprintf(buf, sizeof(buf),
-                      "placement mismatch want_each=%lld got_n0=%lld got_n1=%lld other=%lld regions=%lld",
-                      want, out.node0_pages, out.node1_pages, out.other_pages, out.regions);
-        err = buf;
+    out = PlacementCount{};
+    if (!base || page_size <= 0 || experts <= 0 || stride == 0 ||
+        (stride & 1) != 0 ||
+        stride % static_cast<size_t>(page_size) != 0 ||
+        (stride / 2) % static_cast<size_t>(page_size) != 0) {
+        err = "stride not page/half aligned";
         return false;
     }
-    return true;
+    if (static_cast<size_t>(experts) * stride != bytes) {
+        err = "size/stride mismatch";
+        return false;
+    }
+    if (reinterpret_cast<uintptr_t>(base) % static_cast<uintptr_t>(page_size) != 0) {
+        err = "base not page aligned";
+        return false;
+    }
+    const size_t pages_per_expert = stride / static_cast<size_t>(page_size);
+    const size_t pages = bytes / static_cast<size_t>(page_size);
+    if (pages * static_cast<size_t>(page_size) != bytes) {
+        err = "size not page aligned";
+        return false;
+    }
+    std::vector<int> nodes;
+    if (!query_page_nodes(base, static_cast<size_t>(page_size), pages, nodes, err)) return false;
+    return verify_split_page_nodes(nodes, experts, static_cast<long long>(pages_per_expert), out, err);
 }
 
 } // namespace q4sm140

@@ -1,6 +1,7 @@
 #pragma once
 // CPU short absorbed MLA for GLM-5.3-Flash S24 layer 3.
 #include "glm_s24_dense.hpp"
+#include "glm_s24_route_order.hpp"
 
 #include <limits>
 
@@ -186,6 +187,14 @@ struct RouterTrace {
 };
 static_assert(sizeof(RouterTrace) == sizeof(MlaTrace) + (width + 288 + 16) * sizeof(float));
 
+inline void select_router(const std::array<float, 288>& prob, const float* bias,
+                          int32_t* ids) {
+    std::array<float, 288> score;
+    for (int i = 0; i < 288; ++i)
+        score[i] = prob[i] + bias[i];
+    gpu::route_order::select(score.data(), ids);
+}
+
 // MLA and KDA supply the same projected attention width to the MoE.
 inline void route_projected(const RouterWeights& w, const Input& residual, const Hidden& projected,
                             Routing& t, Input& mid, AttentionInput& mix) {
@@ -194,22 +203,17 @@ inline void route_projected(const RouterWeights& w, const Input& residual, const
     t.norm = mix.norm;
 
     std::array<float, 288> prob;
-    std::array<int32_t, 288> order;
     for (int i = 0; i < 288; ++i) {
-        order[i] = i;
         t.logits[i] = detail::prefill_dot(t.norm, w.gate.data() + i * width);
         if (!std::isfinite(t.logits[i])) throw std::runtime_error("nonfinite router logit");
         prob[i] = detail::logistic(t.logits[i]);
     }
     // Selection bias affects rank only. The normalized weights use raw probabilities.
-    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-        return prob[a] + w.bias[a] > prob[b] + w.bias[b];
-    });
+    // Match the pinned GGML/libstdc++ unstable argsort permutation on ties exactly.
+    select_router(prob, w.bias.data(), t.ids.data());
     double sum = 0;
-    for (int j = 0; j < 8; ++j) {
-        t.ids[j] = order[j];
-        sum += prob[order[j]];
-    }
+    for (int j = 0; j < 8; ++j)
+        sum += prob[t.ids[j]];
     for (int j = 0; j < 8; ++j)
         t.weights[j] = (prob[t.ids[j]] / std::max(float(sum), 0x1p-14f)) * 2.5f;
 }

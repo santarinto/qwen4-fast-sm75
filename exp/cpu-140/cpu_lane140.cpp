@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <ctime>
 #include <immintrin.h>
 #include <memory>
@@ -25,6 +26,12 @@
 #include <vector>
 
 using namespace cpu137;
+
+#ifdef CPU140_TESTING
+int cpu140_test_fail_spawn_at = -1;
+std::atomic<int> cpu140_test_spawned{0};
+std::atomic<int> cpu140_test_joined{0};
+#endif
 
 namespace {
 
@@ -163,6 +170,9 @@ struct PoolState {
     alignas(32) float group_hidden_buf[kMaxGroup * 2048];
     SpinBarrier bar_gateup;
     SpinBarrier bar_hidden;
+    std::mutex job_error_mu;
+    std::exception_ptr job_error;
+    std::atomic<bool> job_failed{false};
     std::unique_ptr<TraceState> trace;
     // worker trace timestamps, one slot per worker
     uint64_t w_wake[kMaxThreads]{}, w_gu_end[kMaxThreads]{}, w_bar1[kMaxThreads]{};
@@ -185,6 +195,27 @@ inline bool thread_exact_cpu(int cpu) {
     return CPU_COUNT(&actual) == 1 && CPU_ISSET(cpu, &actual) && sched_getcpu() == cpu;
 }
 
+inline void record_job_error(PoolState* S) {
+    std::lock_guard<std::mutex> lock(S->job_error_mu);
+    if (!S->job_error) S->job_error = std::current_exception();
+    S->job_failed.store(true, std::memory_order_release);
+}
+
+inline void reset_job_error(PoolState* S) {
+    std::lock_guard<std::mutex> lock(S->job_error_mu);
+    S->job_error = nullptr;
+    S->job_failed.store(false, std::memory_order_release);
+}
+
+inline void rethrow_job_error(PoolState* S) {
+    std::exception_ptr error;
+    {
+        std::lock_guard<std::mutex> lock(S->job_error_mu);
+        error = S->job_error;
+    }
+    if (error) std::rethrow_exception(error);
+}
+
 inline void worker_singleton(PoolState* S, int tid, bool tr) {
     const int half = S->half;
     const int socket = tid >= half ? 1 : 0;
@@ -196,38 +227,54 @@ inline void worker_singleton(PoolState* S, int tid, bool tr) {
     if (tr) S->w_wake[tid] = ns_now();
     int begin, end;
     balanced_range(1024, half, peer, begin, end);
-    for (int row = begin; row < end; ++row) {
-        const int r = socket * 1024 + row;
-        project_avx2<16, 16, 1>(gate + size_t(r) * (16 * 66), 16 * 66, S->x_codes,
-                                S->gate_buf + r);
-        project_avx2<16, 16, 1>(up + size_t(r) * (16 * 66), 16 * 66, S->x_codes,
-                                S->up_buf + r);
+    try {
+        for (int row = begin; row < end; ++row) {
+            const int r = socket * 1024 + row;
+            project_avx2<16, 16, 1>(gate + size_t(r) * (16 * 66), 16 * 66, S->x_codes,
+                                    S->gate_buf + r);
+            project_avx2<16, 16, 1>(up + size_t(r) * (16 * 66), 16 * 66, S->x_codes,
+                                    S->up_buf + r);
+        }
+    } catch (...) {
+        record_job_error(S);
     }
     if (tr) S->w_gu_end[tid] = ns_now();
     S->bar_gateup.wait();
     if (tr) S->w_bar1[tid] = ns_now();
     const uint64_t swb = tr ? ns_now() : 0;
-    for (int b = tid; b < 8; b += S->nthreads) {
-        const int off = b * 256;
-        swiglu_avx2(S->gate_buf + off, S->up_buf + off, S->hidden_buf + off, 256);
-        q8k_encode_avx2(S->hidden_buf + off, 1, S->hidden_codes + b);
+    if (!S->job_failed.load(std::memory_order_acquire)) {
+        try {
+            for (int b = tid; b < 8; b += S->nthreads) {
+                const int off = b * 256;
+                swiglu_avx2(S->gate_buf + off, S->up_buf + off, S->hidden_buf + off, 256);
+                q8k_encode_avx2(S->hidden_buf + off, 1, S->hidden_codes + b);
+            }
+        } catch (...) {
+            record_job_error(S);
+        }
     }
     if (tr) { S->w_sw_beg[tid] = swb; S->w_sw_end[tid] = ns_now(); }
     S->bar_hidden.wait();
     if (tr) S->w_bar2[tid] = ns_now();
-    if (dt == 22) {
-        balanced_range(2048, half, peer, begin, end);
-        for (int row = begin; row < end; ++row) {
-            const int r = socket * 2048 + row;
-            project_avx2<22, 8, 1>(down + size_t(r) * (8 * 82), 8 * 82,
-                                   S->hidden_codes, S->down_out + r);
-        }
-    } else {
-        balanced_range(2048, half, peer, begin, end);
-        for (int row = begin; row < end; ++row) {
-            const int r = socket * 2048 + row;
-            project_avx2<18, 8, 1>(down + size_t(r) * (8 * 98), 8 * 98,
-                                   S->hidden_codes, S->down_out + r);
+    if (!S->job_failed.load(std::memory_order_acquire)) {
+        try {
+            if (dt == 22) {
+                balanced_range(2048, half, peer, begin, end);
+                for (int row = begin; row < end; ++row) {
+                    const int r = socket * 2048 + row;
+                    project_avx2<22, 8, 1>(down + size_t(r) * (8 * 82), 8 * 82,
+                                           S->hidden_codes, S->down_out + r);
+                }
+            } else {
+                balanced_range(2048, half, peer, begin, end);
+                for (int row = begin; row < end; ++row) {
+                    const int r = socket * 2048 + row;
+                    project_avx2<18, 8, 1>(down + size_t(r) * (8 * 98), 8 * 98,
+                                           S->hidden_codes, S->down_out + r);
+                }
+            }
+        } catch (...) {
+            record_job_error(S);
         }
     }
     if (tr) S->w_dn_end[tid] = ns_now();
@@ -243,51 +290,67 @@ inline void worker_group(PoolState* S, int tid, bool tr) {
     // Phase 1: flattened row-local half of gate/up across all selected experts.
     int begin, end;
     balanced_range(n * 1024, half, peer, begin, end);
-    for (int q = begin; q < end; ++q) {
-        const int j = q / 1024;
-        const int row = socket * 1024 + (q % 1024);
-        const uint8_t* gate = S->g_gate[j];
-        const uint8_t* up = S->g_up[j];
-        project_avx2<16, 16, 1>(gate + size_t(row) * (16 * 66), 16 * 66, S->x_codes,
-                                S->group_gate_buf + size_t(j) * 2048 + row);
-        project_avx2<16, 16, 1>(up + size_t(row) * (16 * 66), 16 * 66, S->x_codes,
-                                S->group_up_buf + size_t(j) * 2048 + row);
+    try {
+        for (int q = begin; q < end; ++q) {
+            const int j = q / 1024;
+            const int row = socket * 1024 + (q % 1024);
+            const uint8_t* gate = S->g_gate[j];
+            const uint8_t* up = S->g_up[j];
+            project_avx2<16, 16, 1>(gate + size_t(row) * (16 * 66), 16 * 66, S->x_codes,
+                                    S->group_gate_buf + size_t(j) * 2048 + row);
+            project_avx2<16, 16, 1>(up + size_t(row) * (16 * 66), 16 * 66, S->x_codes,
+                                    S->group_up_buf + size_t(j) * 2048 + row);
+        }
+    } catch (...) {
+        record_job_error(S);
     }
     if (tr) S->w_gu_end[tid] = ns_now();
     S->bar_gateup.wait();
     if (tr) S->w_bar1[tid] = ns_now();
     // Phase 2: SwiGLU + hidden Q8_K blocks flattened across experts and blocks.
     const uint64_t swb = tr ? ns_now() : 0;
-    for (int b = tid; b < n * 8; b += S->nthreads) {
-        const int j = b / 8;
-        const int blk = b % 8;
-        const int off = j * 2048 + blk * 256;
-        swiglu_avx2(S->group_gate_buf + off, S->group_up_buf + off,
-                    S->group_hidden_buf + off, 256);
-        q8k_encode_avx2(S->group_hidden_buf + off, 1, S->group_hidden_codes + b);
+    if (!S->job_failed.load(std::memory_order_acquire)) {
+        try {
+            for (int b = tid; b < n * 8; b += S->nthreads) {
+                const int j = b / 8;
+                const int blk = b % 8;
+                const int off = j * 2048 + blk * 256;
+                swiglu_avx2(S->group_gate_buf + off, S->group_up_buf + off,
+                            S->group_hidden_buf + off, 256);
+                q8k_encode_avx2(S->group_hidden_buf + off, 1, S->group_hidden_codes + b);
+            }
+        } catch (...) {
+            record_job_error(S);
+        }
     }
     if (tr) { S->w_sw_beg[tid] = swb; S->w_sw_end[tid] = ns_now(); }
     S->bar_hidden.wait();
     if (tr) S->w_bar2[tid] = ns_now();
     // Phase 3: flattened row-local half of down across all selected experts.
     balanced_range(n * 2048, half, peer, begin, end);
-    if (dt == 22) {
-        for (int q = begin; q < end; ++q) {
-            const int j = q / 2048;
-            const int row = socket * 2048 + (q % 2048);
-            const uint8_t* down = S->g_down[j];
-            project_avx2<22, 8, 1>(down + size_t(row) * (8 * 82), 8 * 82,
-                                   S->group_hidden_codes + j * 8,
-                                   S->g_down_out[j] + row);
-        }
-    } else {
-        for (int q = begin; q < end; ++q) {
-            const int j = q / 2048;
-            const int row = socket * 2048 + (q % 2048);
-            const uint8_t* down = S->g_down[j];
-            project_avx2<18, 8, 1>(down + size_t(row) * (8 * 98), 8 * 98,
-                                   S->group_hidden_codes + j * 8,
-                                   S->g_down_out[j] + row);
+    if (!S->job_failed.load(std::memory_order_acquire)) {
+        try {
+            if (dt == 22) {
+                for (int q = begin; q < end; ++q) {
+                    const int j = q / 2048;
+                    const int row = socket * 2048 + (q % 2048);
+                    const uint8_t* down = S->g_down[j];
+                    project_avx2<22, 8, 1>(down + size_t(row) * (8 * 82), 8 * 82,
+                                           S->group_hidden_codes + j * 8,
+                                           S->g_down_out[j] + row);
+                }
+            } else {
+                for (int q = begin; q < end; ++q) {
+                    const int j = q / 2048;
+                    const int row = socket * 2048 + (q % 2048);
+                    const uint8_t* down = S->g_down[j];
+                    project_avx2<18, 8, 1>(down + size_t(row) * (8 * 98), 8 * 98,
+                                           S->group_hidden_codes + j * 8,
+                                           S->g_down_out[j] + row);
+                }
+            }
+        } catch (...) {
+            record_job_error(S);
         }
     }
     if (tr) S->w_dn_end[tid] = ns_now();
@@ -399,10 +462,13 @@ void dispatch_job(PoolState* S, bool verify_only, const uint8_t* gate, const uin
         S->job_mode = 1;
         S->gate = gate; S->up = up; S->down = down;
         S->down_type = down_type; S->x = x; S->down_out = down_out;
+        reset_job_error(S);
         publish_and_wait(S, false, t_enter, t_lock0, t_lock1, t_enc0, t_enc1, cpu0);
+        rethrow_job_error(S);
         return;
     }
     S->job_mode = 1;
+    reset_job_error(S);
     publish_and_wait(S, true, t_enter, t_lock0, t_lock1, 0, 0, cpu0);
 }
 
@@ -433,7 +499,9 @@ void dispatch_group_job(PoolState* S, int n, const CpuGroupExpert* experts, int 
         S->g_down[i] = experts[i].down;
         S->g_down_out[i] = down_out[i];
     }
+    reset_job_error(S);
     publish_and_wait(S, false, t_enter, t_lock0, t_lock1, t_enc0, t_enc1, cpu0);
+    rethrow_job_error(S);
 }
 
 } // namespace
@@ -442,21 +510,49 @@ struct CpuPool140 {
     PoolState* p;
 };
 
+void stop_and_join(PoolState* S) {
+    S->stop.store(true, std::memory_order_release);
+    for (auto& t : S->threads) {
+        if (!t.joinable()) continue;
+        t.join();
+#ifdef CPU140_TESTING
+        cpu140_test_joined.fetch_add(1, std::memory_order_relaxed);
+#endif
+    }
+    S->threads.clear();
+}
+
 CpuPool140* cpu140_pool_create(const char* cpus_csv, int nthreads) {
     try {
         std::vector<int> cpus = parse_cpus(cpus_csv);
         if (nthreads <= 0) nthreads = int(cpus.size());
         if (nthreads < 2 || (nthreads & 1) || nthreads > kMaxThreads || nthreads != int(cpus.size()))
             throw std::runtime_error("cpu140: invalid thread/cpu count");
-        PoolState* S = new PoolState(nthreads);
+        std::unique_ptr<PoolState> S(new PoolState(nthreads));
         S->nthreads = nthreads;
         S->half = nthreads / 2;
         S->cpus = cpus;
         S->trace.reset(new TraceState());
-        CpuPool140* P = new CpuPool140{S};
-        for (int t = 0; t < nthreads; ++t) S->threads.emplace_back(worker, S, t);
-        dispatch_job(S, true, nullptr, nullptr, nullptr, 22, nullptr, nullptr);
-        return P;
+        std::unique_ptr<CpuPool140> P(new CpuPool140{nullptr});
+        try {
+            for (int t = 0; t < nthreads; ++t) {
+#ifdef CPU140_TESTING
+                if (cpu140_test_fail_spawn_at >= 0 && t == cpu140_test_fail_spawn_at)
+                    throw std::runtime_error("injected worker thread creation failure");
+#endif
+                S->threads.emplace_back(worker, S.get(), t);
+#ifdef CPU140_TESTING
+                cpu140_test_spawned.fetch_add(1, std::memory_order_relaxed);
+#endif
+            }
+            dispatch_job(S.get(), true, nullptr, nullptr, nullptr, 22, nullptr, nullptr);
+        } catch (...) {
+            stop_and_join(S.get());
+            S->trace.reset();
+            throw;
+        }
+        P->p = S.release();
+        return P.release();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "cpu140_pool_create: %s\n", e.what());
         return nullptr;
@@ -466,8 +562,7 @@ CpuPool140* cpu140_pool_create(const char* cpus_csv, int nthreads) {
 void cpu140_pool_destroy(CpuPool140* p) {
     if (!p) return;
     PoolState* S = p->p;
-    S->stop.store(true, std::memory_order_release);
-    for (auto& t : S->threads) t.join();
+    stop_and_join(S);
     S->trace.reset();
     delete S;
     delete p;

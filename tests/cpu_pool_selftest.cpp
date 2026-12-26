@@ -53,7 +53,8 @@ int main(int argc, char** argv) {
   project_avx2<18,8,4096>(rd.data(),rd.size(),hq,d1.data());
   CpuPool140* p=cpu140_pool_create("0,2,4,6",4);
   if(!p){puts("pool create fail");return 2;}
-  printf("threads=%d half=%d verify=%d\n",cpu140_pool_threads(p),cpu140_pool_half_threads(p),cpu140_pool_verify(p));
+  const int verified=cpu140_pool_verify(p);
+  printf("threads=%d half=%d verify=%d\n",cpu140_pool_threads(p),cpu140_pool_half_threads(p),verified);
   cpu140_compute_stages(p,rg.data(),ru.data(),rd.data(),18,x.data(),g2.data(),u2.data(),h2.data(),xc2.data(),hc2.data(),d2.data());
   memcpy(xc1.data(),xq,sizeof(xq)); memcpy(hc1.data(),hq,sizeof(hq));
   int bad=0;
@@ -65,6 +66,6 @@ int main(int argc, char** argv) {
   chk("xcodes",xc1.data(),xc2.data(),16*292);
   chk("hcodes",hc1.data(),hc2.data(),8*292);
   cpu140_pool_destroy(p);
-  printf("CPU_POOL_SELFTEST bad=%d\n",bad);
-  return bad!=0;
+  printf("CPU_POOL_SELFTEST bad=%d verify=%d\n",bad,verified);
+  return bad!=0 || verified!=0;
 }

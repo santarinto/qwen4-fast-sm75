@@ -70,7 +70,17 @@ $(BUILD)/parity144_grouped: $(TEST_DIR)/parity144_grouped.cu $(BUILD)/cpu_lane.o
 S24_CHECKS := $(addprefix $(BUILD)/test_pp2_,cache input order placement read rms_guard scalar wave)
 $(S24_CHECKS): $(BUILD)/%: %.cpp $(S24_DEPS) | $(BUILD)
 	$(CXX) -std=c++17 -O2 -ffp-contract=off -pthread $(S24_INC) $< -o $@
+$(BUILD)/test_pp2_input_long: test_pp2_input.cpp $(S24_DEPS) | $(BUILD)
+	$(CXX) -std=c++17 -O2 -ffp-contract=off -pthread -DQ4IQ_S24_LONG $(S24_INC) $< -o $@
+$(BUILD)/q140_fixture_test: $(TEST_DIR)/q140_fixture_test.cpp $(TEST_DIR)/q140_fixture.hpp | $(BUILD)
+	$(CXX) -std=c++17 -O2 $< -o $@
+$(BUILD)/host_bank140_test: $(TEST_DIR)/host_bank140_test.cpp $(CPU_DIR)/host_bank140.hpp | $(BUILD)
+	$(CXX) -std=c++17 -O2 $(S24_INC) $< -o $@
+$(BUILD)/cpu_lane140_testing.o: $(CPU_DIR)/cpu_lane140.cpp $(S24_DEPS) | $(BUILD)
+	$(CXX) $(S24_CPU) -DCPU140_TESTING -c $< -o $@
+$(BUILD)/cpu_lane140_errors_test: $(TEST_DIR)/cpu_lane140_errors_test.cpp $(BUILD)/cpu_lane140_testing.o
+	$(CXX) $(S24_CPU) $^ -o $@
 
-check-pp2: $(S24_CHECKS)
+check-pp2: $(S24_CHECKS) $(BUILD)/test_pp2_input_long $(BUILD)/q140_fixture_test $(BUILD)/host_bank140_test $(BUILD)/cpu_lane140_errors_test
 	@set -e; for t in $^; do echo "Checking $$t"; "$$t"; done
-	python3 -m unittest -v test_pp2_worker
+	python3 -m unittest -v test_pp2_worker test_s24_chat

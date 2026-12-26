@@ -228,6 +228,21 @@ def block4_reference(model, ids):
                 router_weights=routing["router_weights"], **got)
 
 
+class MoeReferenceLimitTests(unittest.TestCase):
+    def test_block4_routing_limit_boundaries(self):
+        from unittest.mock import Mock, patch
+        incoming = np.zeros((144, 4, 4096), np.float32)
+        with patch.dict(block4_routing_reference.__globals__, {
+                "Oracle": Mock(side_effect=RuntimeError("oracle reached"))}):
+            with self.assertRaises(RuntimeError):
+                block4_routing_reference(object(), [0] * 144, incoming=incoming)
+        for count in (0, 145, 1000):
+            with self.subTest(count=count), self.assertRaises(ValueError):
+                block4_routing_reference(object(), [0] * count)
+        with self.assertRaises(ValueError):
+            block4_reference(object(), [0] * 145)
+
+
 @unittest.skipUnless(ENGINE, "set Q4IQ_ENGINE to a built engine_iq binary")
 class MoeTests(unittest.TestCase):
     def test_reject_bad_expert_bank(self):

@@ -56,7 +56,7 @@ class RealBlock4Oracle(unittest.TestCase):
             self.assertEqual(experts_digest, EXPERTS_DIGEST)
             print(f"selected_experts={len(selected)} experts_digest={experts_digest}", flush=True)
             with self.assertRaises(ValueError):
-                block4_reference(model, IDS + IDS[:3])
+                block4_reference(model, [IDS[0]] * 145)
             for ids in (IDS, IDS[-1:]):
                 got = block4_reference(model, ids)
                 for name, count, _ in BLOCK4_FIELDS:

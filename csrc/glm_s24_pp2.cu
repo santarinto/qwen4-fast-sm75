@@ -248,6 +248,15 @@ class HostBank {
     static void load_split_half(const ExpertMatrix& m, Byte* ptr, int cpu, int second) {
         if (!q4sm140::pin_current_thread(cpu))
             throw std::runtime_error("cannot pin host-bank loader thread");
+        int node = -1;
+        std::string nerr;
+        if (!q4sm140::current_numa_node(node, nerr))
+            throw std::runtime_error("host-bank loader NUMA lookup: " + nerr);
+        const int want_node = second ? 1 : 0;
+        if (node != want_node)
+            throw std::runtime_error("host-bank loader CPU is not on its target NUMA node");
+        if (!q4sm140::bind_split_half(ptr, m.stride, 288, second, want_node, nerr))
+            throw std::runtime_error("host-bank split mbind: " + nerr);
         const int fd = fileno(m.file);
         if (fd < 0) throw std::runtime_error("invalid expert shard file");
         const size_t half = m.stride / 2;

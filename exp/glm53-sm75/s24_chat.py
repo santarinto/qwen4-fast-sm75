@@ -1,4 +1,4 @@
-"""Narrow GPT-2 BPE chat tokenizer for the Maya-S24 CPU smoke test."""
+"""Narrow GLM4/llama3-style BPE chat tokenizer for the Maya-S24 CPU smoke test."""
 import hashlib
 from pathlib import Path
 import re
@@ -16,10 +16,22 @@ _USER_PUNCTUATION = ".,!?;:'\"()-"
 _USER_CHARS = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz " + _USER_PUNCTUATION
 )
+# Reference GLM4/llama3-style splitter (llama.cpp unicode rules) on the
+# restricted ASCII input accepted by encode_user, plus ASCII template text.
 _PRETOKENIZE = re.compile(
-    r"'s|'t|'re|'ve|'m|'ll|'d| ?[A-Za-z]+| ?[0-9]+|"
-    r" ?[^\sA-Za-z0-9]+|\s+(?!\S)|\s+"
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"
+    r"|[^\r\nA-Za-z0-9]?[A-Za-z]+"
+    r"|[0-9]{1,3}"
+    r"| ?[^\sA-Za-z0-9]+[\r\n]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
 )
+_EXPECTED_PRETOKENIZER = "glm4"
+
+
+def _pretokenize(text):
+    return _PRETOKENIZE.findall(text)
 
 
 def validate_user_text(text):
@@ -62,6 +74,7 @@ def _read_tokenizer_metadata(path):
         if version != 3:
             raise ValueError(f"unsupported GGUF version {version} in {path}")
         wanted = {
+            "tokenizer.ggml.pre",
             "tokenizer.ggml.tokens",
             "tokenizer.ggml.merges",
             "tokenizer.ggml.token_type",
@@ -88,6 +101,8 @@ class S24ChatTokenizer:
 
     def __init__(self, path_first_gguf):
         meta = _read_tokenizer_metadata(path_first_gguf)
+        if meta.get("tokenizer.ggml.pre") != _EXPECTED_PRETOKENIZER:
+            raise ValueError("unexpected S24 pretokenizer metadata")
         tokens = meta.get("tokenizer.ggml.tokens")
         merges = meta.get("tokenizer.ggml.merges")
         template = meta.get("tokenizer.chat_template")
@@ -180,7 +195,7 @@ class S24ChatTokenizer:
             if part in self._special_strings:
                 ids.append(self._token_to_id[part])
                 continue
-            for piece in _PRETOKENIZE.findall(part):
+            for piece in _pretokenize(part):
                 ids.extend(self._encode_piece(piece))
         return ids
 
