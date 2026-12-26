@@ -137,6 +137,9 @@ struct WinMmapUVA {
 #include "ple_gguf.hpp"
 #include "ple_direct_io.hpp"
 #include "input_validation.hpp"
+#if defined(Q4IQ_S24_PROBES) || defined(Q4IQ_S24_PP2)
+#include "glm_s24_input.hpp"
+#endif
 #include "kernels_iq_sm86.cuh"
 #include "kernels_tp2.cuh"
 #include "moe_inter_q8_layout.hpp"
@@ -9929,7 +9932,47 @@ static std::vector<int64_t> parse_i64_csv(const std::string& s) {
     return v;
 }
 
+#ifdef Q4IQ_S24_PP2
+namespace q4iq::glm_s24 { int pp2_cli(int argc, char** argv); }
+#endif
+
 int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--glm-s24-pp2") == 0) {
+#ifdef Q4IQ_S24_PP2
+        return glm_s24::pp2_cli(argc, argv);
+#else
+        std::fprintf(stderr, "GLM S24 requires a PP2 build\n");
+        return 1;
+#endif
+    }
+#if defined(Q4IQ_S24_PROBES) || defined(Q4IQ_S24_PP2)
+    // Native S24 input probe. Return before Qwen defaults or CUDA initialization.
+    if (argc > 1 && std::strcmp(argv[1], "--glm-s24-embed") == 0)
+        return glm_s24::input_cli(argc, argv, glm_s24::Probe::embedding);
+    if (argc > 1 && std::strcmp(argv[1], "--glm-s24-mhc") == 0)
+        return glm_s24::input_cli(argc, argv, glm_s24::Probe::mhc);
+    if (argc > 1 && std::strcmp(argv[1], "--glm-s24-trunk") == 0)
+        return glm_s24::input_cli(argc, argv, glm_s24::Probe::trunk);
+    if (argc > 1 && std::strcmp(argv[1], "--glm-s24-greedy") == 0)
+        return glm_s24::input_cli(argc, argv, glm_s24::Probe::greedy);
+    if (argc > 1 && std::strcmp(argv[1], "--glm-s24-block7") == 0)
+        return glm_s24::input_cli(argc, argv, glm_s24::Probe::block7);
+    if (argc > 1 && std::strcmp(argv[1], "--glm-s24-block4") == 0)
+        return glm_s24::input_cli(argc, argv, glm_s24::Probe::block4);
+    if (argc > 1 && std::strcmp(argv[1], "--glm-s24-block3") == 0)
+        return glm_s24::input_cli(argc, argv, glm_s24::Probe::block3);
+    if (argc > 1 && std::strcmp(argv[1], "--glm-s24-mla") == 0)
+        return glm_s24::input_cli(argc, argv, glm_s24::Probe::mla);
+    if (argc > 1 && std::strcmp(argv[1], "--glm-s24-dense") == 0)
+        return glm_s24::input_cli(argc, argv, glm_s24::Probe::dense_stack);
+    if (argc > 1 && std::strcmp(argv[1], "--glm-s24-block0") == 0)
+        return glm_s24::input_cli(argc, argv, glm_s24::Probe::block0);
+    if (argc > 1 && std::strcmp(argv[1], "--glm-s24-kda") == 0)
+        return glm_s24::input_cli(argc, argv, glm_s24::Probe::kda);
+    if (argc > 1 && std::strcmp(argv[1], "--glm-s24-q") == 0)
+        return glm_s24::input_cli(argc, argv, glm_s24::Probe::query);
+#endif
+
     std::string model_path   = "/root/models/qwen4_iq.q4iq";
     std::string ple_path     = "/root/models/ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf";
     std::string dflash_path  = "";
