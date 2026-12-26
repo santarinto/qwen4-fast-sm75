@@ -1281,6 +1281,9 @@
     body.art-dragging { cursor: col-resize; user-select: none; }
     body.art-dragging iframe { pointer-events: none; }
 
+    /* ---------- Fixture-only diagnostics Inspector host ---------- */
+    #inspectorHost { flex: 0 0 auto; min-width: 0; }
+
     /* ---------- Drop zone / toast ---------- */
     .dropzone {
       position: fixed;
@@ -1421,6 +1424,7 @@
       <div class="hdr-title" id="hdrTitle"><span class="proj" id="hdrProj" hidden></span><span class="ttl" id="hdrTtl">New chat</span></div>
       <div class="hdr-right">
         <span class="tele-pill" id="telePill" hidden aria-live="polite"><span class="live-dot" aria-hidden="true"></span><span class="v" id="teleVal">—</span><span class="u">tok/s</span></span>
+        <button type="button" class="icon-btn" id="inspectorBtn" hidden aria-label="Open Inspector" aria-expanded="false" aria-controls="inspectorHost" title="Diagnostics Inspector"><i data-icon="layers"></i></button>
         <button type="button" class="ctx-btn" id="ctxBtn" aria-haspopup="dialog" aria-expanded="false" aria-controls="ctxPop" title="Context usage">
           <svg class="ring" id="ctxRing" width="18" height="18" viewBox="0 0 20 20" aria-hidden="true">
             <circle class="trk" cx="10" cy="10" r="8" fill="none" stroke-width="2.4" />
@@ -1501,7 +1505,7 @@
 
         <form class="composer" id="form" autocomplete="off">
           <div class="att-row" id="attRow" hidden></div>
-          <textarea id="input" rows="1" placeholder="Message Qwen4-35B-A3B…" aria-label="Message"></textarea>
+          <textarea id="input" rows="1" placeholder="Message…" aria-label="Message"></textarea>
           <div class="composer-bar">
             <div class="bar-left">
               <button type="button" class="icon-btn" id="attachBtn" aria-label="Attach files" title="Attach files"><i data-icon="plus"></i></button>
@@ -1548,6 +1552,7 @@
     </div>
   </section>
 
+  <div id="inspectorHost" class="inspector-host" hidden></div>
   <div class="pop" id="ctxPop" role="dialog" aria-label="Context and telemetry" tabindex="-1" hidden></div>
   <div class="dropzone" id="dropzone" hidden><div class="box"><i data-icon="paperclip"></i>Drop files to attach<small>code · text · logs · up to 2 MB each</small></div></div>
   <script>
@@ -1735,8 +1740,11 @@
     /* =====================================================================
      * Global state + prefs
      * ===================================================================== */
+    const DEFAULT_MODEL = 'qwen4-35b-a3b';
     const state = {
-      model: 'qwen4-35b-a3b',
+      model: DEFAULT_MODEL,
+      // Last model identity confirmed by backend health/telemetry (never a request label).
+      backendModel: '',
       backendText: 'local',
       maxSeq: null,
       effort: 'high',
@@ -2451,6 +2459,8 @@
     const telePill = $('#telePill');
     const teleVal = $('#teleVal');
     const ctxBtn = $('#ctxBtn');
+    const inspectorBtn = $('#inspectorBtn');
+    const inspectorHost = $('#inspectorHost');
     const ctxRing = $('#ctxRing');
     const ctxTxt = $('#ctxTxt');
     const ctxPop = $('#ctxPop');
@@ -3632,7 +3642,7 @@
       sendBtn.setAttribute('aria-label', stopMode ? 'Stop generating' : (busy ? 'Queue message' : 'Send'));
       sendBtn.title = stopMode ? 'Stop' : (busy ? 'Queue (sends when current reply finishes)' : 'Send (Enter)');
       sendBtn.disabled = !busy && !input.value.trim() && !state.attachments.length;
-      input.placeholder = busy ? 'Type to queue a follow-up…' : 'Message Qwen4-35B-A3B…';
+      input.placeholder = busy ? 'Type to queue a follow-up…' : (state.backendModel ? `Message ${state.backendModel}…` : 'Message…');
     }
     function resizeInput() {
       input.style.height = 'auto';
@@ -4118,6 +4128,85 @@
       return entry;
     }
 
+    /* =====================================================================
+     * Fixture-only diagnostics Inspector drawer (lazy, gated by exact health header)
+     * ===================================================================== */
+    const INSPECTOR_ASSET_URL = '/inspector-assets/inspector.js';
+    let inspectorEnabled = false;
+    let inspectorOpen = false;
+    let inspectorModulePromise = null;
+    let inspectorController = null;
+    let inspectorReturnFocus = null;
+    function setInspectorAvailability(enabled) {
+      if (inspectorEnabled === enabled) return;
+      inspectorEnabled = enabled;
+      inspectorBtn.hidden = !enabled;
+      if (!enabled && inspectorOpen) closeInspector(false);
+    }
+    async function openInspector(trigger) {
+      if (!inspectorEnabled) return;
+      if (inspectorOpen) {
+        if (inspectorController) inspectorController.open();
+        return;
+      }
+      const active = trigger || document.activeElement;
+      inspectorReturnFocus = active && active !== document.body && typeof active.focus === 'function' ? active : inspectorBtn;
+      inspectorOpen = true;
+      inspectorBtn.setAttribute('aria-expanded', 'true');
+      if (pal) pal.m.close();
+      closeMenu();
+      closeSettings(false);
+      closeCtxPop(false);
+      closeSlash();
+      try {
+        if (!inspectorModulePromise) inspectorModulePromise = import(INSPECTOR_ASSET_URL);
+        const mod = await inspectorModulePromise;
+        if (!inspectorOpen) return;
+        if (!mod || typeof mod.mountInspector !== 'function') {
+          throw new Error('Inspector asset did not export mountInspector');
+        }
+        if (!inspectorController) {
+          inspectorController = mod.mountInspector(inspectorHost, {
+            onClose: () => closeInspector(true),
+          });
+        }
+        inspectorHost.hidden = false;
+        inspectorController.open();
+      } catch (err) {
+        if (!inspectorOpen) return;
+        inspectorModulePromise = null;
+        inspectorOpen = false;
+        inspectorBtn.setAttribute('aria-expanded', 'false');
+        inspectorHost.hidden = true;
+        toast('Inspector unavailable: ' + String((err && err.message) || err));
+        const target = inspectorReturnFocus;
+        inspectorReturnFocus = null;
+        if (target && typeof target.focus === 'function' && document.contains(target)) {
+          target.focus({ preventScroll: true });
+        } else if (!inspectorBtn.hidden) {
+          inspectorBtn.focus({ preventScroll: true });
+        }
+      }
+    }
+    function closeInspector(returnFocus) {
+      if (!inspectorOpen && inspectorHost.hidden) return;
+      inspectorOpen = false;
+      inspectorBtn.setAttribute('aria-expanded', 'false');
+      if (inspectorController) inspectorController.close();
+      inspectorHost.hidden = true;
+      const target = inspectorReturnFocus || inspectorBtn;
+      inspectorReturnFocus = null;
+      if (returnFocus !== false && target && typeof target.focus === 'function' && document.contains(target)) {
+        target.focus({ preventScroll: true });
+      } else if (returnFocus !== false && !inspectorBtn.hidden) {
+        inspectorBtn.focus({ preventScroll: true });
+      }
+    }
+    inspectorBtn.addEventListener('click', () => {
+      if (inspectorOpen) closeInspector(true);
+      else void openInspector(inspectorBtn);
+    });
+
     /* ---------- Command palette ---------- */
     let pal = null;
     function fuzzy(q, s) {
@@ -4147,6 +4236,7 @@
         { t: 'Edit system prompt', icon: 'text', run: openSysEditor },
         { t: 'Response settings', icon: 'sliders', run: openSettings },
         { t: 'Context & telemetry', icon: 'layers', run: openCtxPop },
+        { t: 'Open diagnostics Inspector', icon: 'layers', run: () => openInspector(), off: !inspectorEnabled },
         { t: 'Toggle sidebar', icon: 'sidebar', k: MOD_LABEL + 'B', run: () => toggleSidebar() },
         { t: 'New project', icon: 'folderPlus', run: () => openProjectModal() },
         { t: 'Clear this chat', icon: 'eraser', run: clearChat, off: !c || !getPath(c).length },
@@ -4647,19 +4737,67 @@
       teleVal.textContent = tps > 0 ? tps.toFixed(1) : '—';
       telePill.title = mode === 'busy' ? 'Live decode rate (streaming)' : 'Last decode rate';
     }
+    let modelRequestSeq = 0;
+    let modelAppliedSeq = 0;
+    function setBackendModel(value) {
+      const model = typeof value === 'string' ? value.trim() : '';
+      const requestModel = model || DEFAULT_MODEL;
+      const changed = state.backendModel !== model || state.model !== requestModel;
+      state.backendModel = model;
+      state.model = requestModel;
+      if (changed) updateComposerState();
+    }
+    function applyModelState(seq, value) {
+      if (seq < modelAppliedSeq) return false;
+      modelAppliedSeq = seq;
+      setBackendModel(value);
+      return true;
+    }
+    function backendBodyState(d) {
+      if (!d || typeof d !== 'object' || Array.isArray(d)) return 'invalid';
+      if (d.offline === true) return 'unavailable';
+      if (d.status === 'ok') return 'ok';
+      if (typeof d.status === 'string' && d.status) return 'unavailable';
+      return 'invalid';
+    }
     async function fetchHealth() {
+      const seq = ++modelRequestSeq;
       try {
         const r = await fetch('/health', { headers: authHeaders(false), cache: 'no-store' });
+        if (!r.ok && (r.status === 401 || r.status === 403)) {
+          if (!applyModelState(seq, '')) return false;
+          backendBadge.textContent = 'auth required';
+          setStatus('offline');
+          return false;
+        }
         const d = await r.json();
-        if (d.model) state.model = d.model;
-        if (d.max_seq) state.maxSeq = Number(d.max_seq) || state.maxSeq;
-        state.backendText = d.backend || 'local GPU';
-        backendBadge.textContent = shortBackend(d);
-        statusRow.title = state.backendText;
-        setStatus(isBusy() ? 'busy' : 'online');
-        updateContext();
-        return true;
+        if (r.ok) setInspectorAvailability(r.headers.get('X-Q4SM-Inspector-Fixture') === 'enabled');
+        if (r.ok) {
+          const stateKind = backendBodyState(d);
+          if (stateKind === 'ok') {
+            const confirmedModel = typeof d.model === 'string' ? d.model : '';
+            if (!applyModelState(seq, confirmedModel)) return false;
+            if (d.max_seq) state.maxSeq = Number(d.max_seq) || state.maxSeq;
+            state.backendText = d.backend || 'local GPU';
+            backendBadge.textContent = shortBackend(d);
+            statusRow.title = state.backendText;
+            setStatus(isBusy() ? 'busy' : 'online');
+            updateContext();
+            return true;
+          }
+          if (stateKind === 'unavailable') {
+            if (!applyModelState(seq, '')) return false;
+            backendBadge.textContent = 'offline · retrying';
+            setStatus('offline');
+            return false;
+          }
+        }
+        if (!applyModelState(seq, '')) return false;
+        backendBadge.textContent = 'offline · retrying';
+        setStatus('offline');
+        return false;
       } catch {
+        if (!applyModelState(seq, '')) return false;
         backendBadge.textContent = 'offline · retrying';
         setStatus('offline');
         return false;
@@ -4671,19 +4809,42 @@
     async function pollTelemetry() {
       if (teleOff || document.visibilityState !== 'visible') return;
       const mySeq = ++teleSeq;
+      const seq = ++modelRequestSeq;
       try {
         const r = await fetch(TELEMETRY_URL, { headers: authHeaders(false), cache: 'no-store' });
         if (mySeq !== teleSeq) return;
         if (r.status === 404) { teleOff = true; return; }
-        if (r.status === 401 || r.status === 403) { backendBadge.textContent = 'auth required'; setStatus('offline'); return; }
-        if (!r.ok) { if (++teleFails >= 3 && !isBusy()) { setStatus('offline'); if (!telePill.hidden) renderPill('offline'); } return; }
-        teleFails = 0;
-        const d = await r.json();
+        if (r.status === 401 || r.status === 403) {
+          if (!applyModelState(seq, '')) return;
+          backendBadge.textContent = 'auth required';
+          setStatus('offline');
+          return;
+        }
+        if (!r.ok) {
+          if (!applyModelState(seq, '')) return;
+          teleFails += 1;
+          backendBadge.textContent = 'offline · retrying';
+          setStatus('offline');
+          if (!telePill.hidden) renderPill('offline');
+          return;
+        }
+        let d = null;
+        try { d = await r.json(); } catch { d = null; }
         if (mySeq !== teleSeq) return;
+        if (backendBodyState(d) !== 'ok') {
+          if (!applyModelState(seq, '')) return;
+          teleFails += 1;
+          backendBadge.textContent = 'offline · retrying';
+          setStatus('offline');
+          if (!telePill.hidden) renderPill('offline');
+          return;
+        }
+        const confirmedModel = typeof d.model === 'string' ? d.model : '';
+        if (!applyModelState(seq, confirmedModel)) return;
+        teleFails = 0;
         state.tele = d;
         if (d.backend) { state.backendText = d.backend; statusRow.title = d.backend; }
         backendBadge.textContent = shortBackend(d);
-        if (d.model) state.model = d.model;
         if (d.max_seq) state.maxSeq = Number(d.max_seq) || state.maxSeq;
         let changed = false;
         const num = (v) => typeof v === 'number' && Number.isFinite(v);
@@ -4705,7 +4866,11 @@
         else if (state.lastTps) renderPill('idle', state.lastTps);
       } catch {
         if (mySeq !== teleSeq) return;
-        if (++teleFails >= 3 && !isBusy()) { setStatus('offline'); backendBadge.textContent = 'offline · retrying'; if (!telePill.hidden) renderPill('offline'); }
+        if (!applyModelState(seq, '')) return;
+        teleFails += 1;
+        setStatus('offline');
+        backendBadge.textContent = 'offline · retrying';
+        if (!telePill.hidden) renderPill('offline');
       }
     }
     setInterval(() => { if (state.online === false) fetchHealth(); pollTelemetry(); }, 5000);
@@ -4720,6 +4885,7 @@
       if (!slashPop.hidden) { closeSlash(); return true; }
       if (!settingsPop.hidden) { closeSettings(true); return true; }
       if (!ctxPop.hidden) { closeCtxPop(true); return true; }
+      if (inspectorOpen) { closeInspector(true); return true; }
       if (document.body.classList.contains('sb-open')) { toggleSidebar(false); return true; }
       if (art.open) { closeArtifact(); return true; }
       return false;

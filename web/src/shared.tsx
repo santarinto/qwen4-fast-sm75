@@ -5,7 +5,7 @@ import { BenchmarkDataset, GpuBenchmark } from './types';
 export const data = rawData as BenchmarkDataset;
 
 export type CategoryKey = GpuBenchmark['category'];
-export type PageTab = 'overview' | 'benchmarks';
+export type PageTab = 'overview' | 'benchmarks' | 'diagnostics';
 
 export const VERIFY_ASOF = data.generatedAt.slice(0, 10);
 export const RELEASES_URL = `${data.repoUrl}/releases`;

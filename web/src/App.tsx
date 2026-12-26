@@ -1,5 +1,6 @@
 import { MouseEvent, useMemo, useState } from 'react';
 import Benchmarks from './Benchmarks';
+import Diagnostics from './Diagnostics';
 import Overview from './Overview';
 import {
   CopyButton,
@@ -48,9 +49,12 @@ function GitHubMark() {
 }
 
 export default function App() {
-  const [pageTab, setPageTab] = useState<PageTab>(() =>
-    typeof window !== 'undefined' && window.location.hash === '#benchmarks' ? 'benchmarks' : 'overview',
-  );
+  const [pageTab, setPageTab] = useState<PageTab>(() => {
+    if (typeof window === 'undefined') return 'overview';
+    if (window.location.hash === '#benchmarks') return 'benchmarks';
+    if (window.location.hash === '#diagnostics') return 'diagnostics';
+    return 'overview';
+  });
   const [installTrigger, setInstallTrigger] = useState(0);
   const [installBtnCopied, setInstallBtnCopied] = useState(false);
 
@@ -58,7 +62,7 @@ export default function App() {
 
   const switchPageTab = (next: PageTab) => {
     setPageTab(next);
-    const targetHash = next === 'benchmarks' ? '#benchmarks' : '';
+    const targetHash = next === 'benchmarks' ? '#benchmarks' : next === 'diagnostics' ? '#diagnostics' : '';
     window.history.replaceState(null, '', window.location.pathname + targetHash);
     window.scrollTo({ top: 0, behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
   };
@@ -140,6 +144,15 @@ export default function App() {
             >
               Benchmarks
             </button>
+            <button
+              type="button"
+              className={`nav-tab nav-tab-dev ${pageTab === 'diagnostics' ? 'active' : ''}`}
+              aria-current={pageTab === 'diagnostics' ? 'page' : undefined}
+              onClick={() => switchPageTab('diagnostics')}
+              title="Frontend-only Debug & Diagnostics workspace (offline prototype)"
+            >
+              Diagnostics <span className="nav-dev-dot" aria-hidden="true" />
+            </button>
             <a className="nav-link nav-hide-sm" href={data.repoUrl} target="_blank" rel="noreferrer">
               GitHub
             </a>
@@ -184,6 +197,8 @@ export default function App() {
         </aside>
         {pageTab === 'benchmarks' ? (
           <Benchmarks uniqueGpuCount={uniqueGpuCount} jumpToMetal={jumpToMetal} />
+        ) : pageTab === 'diagnostics' ? (
+          <Diagnostics />
         ) : (
           <Overview installTrigger={installTrigger} />
         )}
