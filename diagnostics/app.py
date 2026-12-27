@@ -619,7 +619,31 @@ def create_app(
         body_model = _validate_model(m.CancelRequestBody, body, request_id=rid)
         data = {"run_id": request.path_params["run_id"], "request_id": body_model.request_id}
         req = _validate_model(m.RunCancelRequest, data, request_id=rid)
-        snapshot = manager.cancel_run(req, principal=principal)
+        header_pairs = [
+            (key.decode("latin1").lower(), value.decode("latin1"))
+            for key, value in (request.scope.get("headers") or [])
+        ]
+        expected_headers = {
+            "x-q4sm-expected-chat-id": "chat_completion_id",
+            "x-q4sm-expected-request-id": "request_id",
+            "x-q4sm-expected-profile-id": "profile_id",
+            "x-q4sm-expected-profile-generation": "profile_generation",
+            "x-q4sm-expected-profile-sha256": "profile_sha256",
+            "x-q4sm-expected-capture-preset": "capture_preset",
+            "x-q4sm-expected-payload-sha256": "payload_sha256",
+        }
+        expected_binding: dict[str, str] = {}
+        for header, field in expected_headers.items():
+            values = [value for key, value in header_pairs if key == header]
+            if len(values) > 1:
+                raise ServiceError(400, "invalid_request", f"duplicate {header} header is not allowed", request_id=rid)
+            if not values:
+                continue
+            value = values[0].strip()
+            if not value or len(value) > 256:
+                raise ServiceError(400, "invalid_request", f"{header} must be a non-empty bounded value", request_id=rid)
+            expected_binding[field] = value
+        snapshot = manager.cancel_run(req, principal=principal, expected_binding=expected_binding or None)
         return _canonical_response(200, snapshot)
 
     async def events_route(request: Request) -> Response:

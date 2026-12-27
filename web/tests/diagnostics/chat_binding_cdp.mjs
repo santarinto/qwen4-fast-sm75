@@ -22,6 +22,7 @@ const desktopShot = arg('screenshot-desktop');
 const mobileShot = arg('screenshot-mobile');
 const chatToken = arg('chat-token', 'fixture-chat-token');
 const barrierFile = requiredArg('barrier-file');
+const capturesOut = arg('captures-out', path.join(path.dirname(networkOut), 'browser-run-bodies.json'));
 
 const cdp = await connectCdp(cdpport);
 const { send, evalJs, waitFor, pressKey, screenshot: capture, events } = cdp;
@@ -118,6 +119,29 @@ await send('Emulation.setDeviceMetricsOverride', {
   mobile: false,
 });
 await send('Page.addScriptToEvaluateOnNewDocument', { source: tracerScript(chatToken) });
+// Capture the actual browser JSON bodies for run events/result endpoints so the
+// permanent mobile run can be compared byte-for-byte (canonical JSON) with MCP.
+await send('Page.addScriptToEvaluateOnNewDocument', { source: `
+window.__q166RunBodyCaptures = [];
+const __q166OrigFetch = window.fetch.bind(window);
+window.fetch = async (...args) => {
+  const res = await __q166OrigFetch(...args);
+  try {
+    const url = new URL(res.url, location.href);
+    if (
+      res.ok &&
+      url.origin === location.origin &&
+      url.pathname.startsWith('/diag/v1/runs/run_') &&
+      (url.pathname.endsWith('/events') || url.pathname.endsWith('/result'))
+    ) {
+      const entry = { path: url.pathname, search: url.search, status: res.status };
+      window.__q166RunBodyCaptures.push(entry);
+      res.clone().json().then((body) => { entry.body = body; }).catch((err) => { entry.failure = String((err && err.name) || err); });
+    }
+  } catch {}
+  return res;
+};
+` });
 await send('Page.navigate', { url: `${origin}/#token=${encodeURIComponent(chatToken)}` });
 await waitFor(
   `document.querySelector('#statusRow')?.classList.contains('online') && window.__qwen4 && location.hash === ''`,
@@ -221,6 +245,16 @@ check((await evalJs(`document.querySelector('#fixtureIdentity').textContent`)).i
 check(await setInput('#testOutputLimit', '2'), 'output limit adjustable to 2');
 check((await evalJs(`document.querySelector('#fixtureIdentity').textContent`)).includes('output 2 of 8'), 'output limit restored to 2');
 check(await evalJs(`document.querySelector('#input').value === 'mobile draft preserved'`), 'desktop resize preserves draft');
+if (desktopShot) {
+  const bytes = await capture(desktopShot);
+  check(bytes > 1000, 'desktop screenshot captured');
+}
+
+// Full 390 px mobile profiled run: hold after token 201, inspect and complete at 390.
+await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+await sleep(200);
+await waitFor(`window.innerWidth === 390`, 3000, 'mobile send width 390');
+check(await evalJs(`window.innerWidth === 390`), 'mobile send width 390');
 
 // Profile on live send: hold after token 201, observe through browser Inspector before DONE.
 const beforeProfileNet = await readNet();
@@ -254,6 +288,8 @@ await waitFor(`Boolean(${SHADOW}) && ${SHADOW}.querySelector('[data-testid="insp
 await waitShadowPredicate(`sh.querySelectorAll('[data-testid="operations-table"] tbody tr').length === 7 && sh.querySelectorAll('[data-testid="chat-operations-table"] tbody tr').length === 3`, 12000, 'Inspector shows seven core plus three chat operations');
 await waitShadowPredicate(`sh.querySelector('[data-testid="snapshot-run-id"]')?.textContent.trim() === ${JSON.stringify(binding.run_id)} && sh.querySelector('[data-testid="token-pos-3"]')?.textContent.includes('201') && sh.querySelector('[data-testid="status-terminal"]')?.textContent.trim() === 'false' && sh.querySelector('[data-testid="chat-binding-chat-id"]')?.textContent.trim() === ${JSON.stringify(binding.chat_id)} && sh.querySelector('[data-testid="chat-binding-request-id"]')?.textContent.trim() === ${JSON.stringify(binding.request_id)}`, 15000, 'Inspector bound live run token 201 before DONE');
 const liveInspector = await readInspectorBinding();
+check(await evalJs(`window.innerWidth === 390`), 'mobile inspect live width 390');
+check(liveInspector.layout === 'sheet' && liveInspector.role === 'dialog', 'mobile Inspector opens as a 390px sheet');
 check(liveInspector.token3.includes('201') && liveInspector.state === 'running' && liveInspector.terminal === 'false', 'Inspector bound live run token 201 before DONE');
 check(liveInspector.token4.includes('pending / not emitted'), 'Inspector shows no second token before release');
 check(liveInspector.delivery_status.includes('complete=false') && !liveInspector.generation_state.includes('succeeded'), 'Inspector keeps generation and delivery nonterminal before DONE');
@@ -280,10 +316,13 @@ await waitShadowPredicate(`sh.querySelector('[data-testid="token-pos-4"]')?.text
 const finalInspector = await readInspectorBinding();
 check(finalInspector.deltas.length === 2 && finalInspector.deltas.some((r) => r.includes('201')) && finalInspector.deltas.some((r) => r.includes('202')), 'Inspector displays bounded reply deltas for token 201 and 202');
 report.phases.live_after_done = { inspector: finalInspector };
-if (desktopShot) {
-  const bytes = await capture(desktopShot);
-  check(bytes > 1000, 'desktop screenshot captured');
-}
+check(await evalJs(`window.innerWidth === 390`), 'mobile profiled run completes at 390');
+report.phases.mobile_profiled_run = {
+  width: 390,
+  run_id: binding.run_id,
+  token3: liveInspector.token3,
+  token4: finalInspector.token4,
+};
 writeJson(path.join(syncDir, 'ui_completed.json'), {
   run_id: binding.run_id,
   chat_id: binding.chat_id,
@@ -349,8 +388,8 @@ check(!rawNet.includes(chatToken), 'network transcript never contains raw chat t
 check(!rawNet.includes('arm_handle'), 'network transcript never contains raw arm handle');
 const exceptions = events.filter((e) => e.method === 'Runtime.exceptionThrown');
 const consoleErrors = events.filter((e) => e.method === 'Runtime.consoleAPICalled' && e.params.type === 'error');
-check(exceptions.length === 0, 'no uncaught browser runtime exceptions');
-check(consoleErrors.length === 0, `no browser console errors (${consoleErrors.length})`);
+check(exceptions.length === 0, `no uncaught browser runtime exceptions (${JSON.stringify(exceptions.slice(0, 3)).slice(0, 1200)})`);
+check(consoleErrors.length === 0, `no browser console errors (${consoleErrors.length}) ${JSON.stringify(consoleErrors.slice(0, 3)).slice(0, 1200)}`);
 const fixtureLog = readJsonLines(requestLog);
 check(!fixtureLog.some((e) => e.route === 'fixture_rejected' || e.denied_reason), 'Q166 fixture denied no request');
 let ledger = [];
@@ -373,6 +412,16 @@ report.checks = {
 report.fixture_request_log = fixtureLog;
 report.worker_ledger = ledger;
 report.fetch_requests = redactedNetworkSummary(net.requests);
+for (let i = 0; i < 80; i += 1) {
+  const pending = await evalJs(`(window.__q166RunBodyCaptures || []).some((e) => !e.body && !e.failure)`);
+  if (!pending) break;
+  await sleep(25);
+}
+const browserBodies = await evalJs('JSON.parse(JSON.stringify(window.__q166RunBodyCaptures || []))');
+check(browserBodies.filter((e) => e.body && e.path.endsWith('/events')).length >= 1, 'browser captured actual run event response bodies');
+check(browserBodies.filter((e) => e.body && e.path.endsWith('/result')).length >= 1, 'browser captured actual run result response bodies');
+writeJson(capturesOut, browserBodies);
+report.browser_run_body_capture_count = browserBodies.length;
 writeJson(networkOut, report);
 console.log('ALL_Q166_CHAT_BINDING_BROWSER_CHECKS_PASS');
 cdp.close();

@@ -23,10 +23,16 @@ class ChatBindingBrowserMcpTests(unittest.TestCase):
             "one armed chat POST carries chat credential and no diagnostic CSRF",
             "Inspector bound live run token 201 before DONE",
             "Inspector displays bounded reply deltas for token 201 and 202",
+            "mobile send width 390",
+            "mobile inspect live width 390",
+            "mobile Inspector opens as a 390px sheet",
+            "mobile profiled run completes at 390",
             "390px Inspector sheet fills viewport",
             "390px sheet close returns focus to the exact Inspect trigger",
             "Inspector observes MCP-started run token 201 before cancel",
             "UI cancel reconciles MCP-started run to cancelled without fabricating 202",
+            "browser captured actual run event response bodies",
+            "browser captured actual run result response bodies",
             "two bound sends produced exactly two reaped children with one GEN each",
         ):
             self.assertIn(marker, result["stdout"], f"missing browser evidence marker: {marker}")
@@ -41,6 +47,14 @@ class ChatBindingBrowserMcpTests(unittest.TestCase):
         self.assertEqual(reverse["mcp_final"]["result"]["result"]["state"], "cancelled")
         self.assertEqual(reverse["mcp_final"]["result"]["result"]["output_ids"], [201])
         self.assertFalse(reverse["mcp_final"]["chat_read"]["delivery_complete"])
+        parity = transcript["browser_mcp_body_parity"]
+        for label in ("main", "reverse"):
+            self.assertTrue(parity[label]["events_match"], parity[label])
+            self.assertTrue(parity[label]["results_match"], parity[label])
+            self.assertGreaterEqual(parity[label]["browser_event_page_count"], 1)
+            self.assertGreaterEqual(parity[label]["browser_result_page_count"], 1)
+            self.assertEqual(parity[label]["browser_events_digest"], parity[label]["mcp_events_digest"])
+            self.assertEqual(parity[label]["browser_result_digest"], parity[label]["mcp_result_digest"])
         checks = result["network"]["checks"]
         self.assertEqual(checks["uncaught_exceptions"], 0)
         self.assertEqual(checks["console_errors"], 0)

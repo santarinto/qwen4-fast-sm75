@@ -654,7 +654,11 @@ class InProcessProfileFixtureTests(unittest.TestCase):
                     arm_handle=arm.arm_handle,
                 )
                 self.assertEqual(lease.binding.request_id, "preheader-1")
-                self.assertIsNone(lease.worker_handle)
+                # Ownership is registered at reservation (before headers) so cancel
+                # can race the flush without spawning a child or sending GEN.
+                self.assertIsNotNone(lease.worker_handle)
+                self.assertFalse(lease.worker_handle.has_worker)
+                self.assertIn(lease.binding.run_id, manager._workers)
                 self.assertEqual(fake_iq_processes(), [])
                 lease.on_headers_sent(False)
                 snap = store.get_snapshot(lease.binding.run_id)
@@ -664,7 +668,12 @@ class InProcessProfileFixtureTests(unittest.TestCase):
                 self.assertEqual(read.delivery_status, "cancelled")
                 self.assertFalse(read.delivery_complete)
                 self.assertFalse(read.complete)
-                self.assertEqual(ledger_entries(runtime / "ledger.jsonl"), [])
+                ledger = ledger_entries(runtime / "ledger.jsonl")
+                self.assertEqual(len(ledger), 1)
+                self.assertFalse(ledger[0]["spawned"])
+                self.assertEqual(ledger[0]["gen_count"], 0)
+                self.assertIsNone(ledger[0]["pid"])
+                self.assertTrue(ledger[0]["reaped"])
                 # The slot is free for a fresh arm and reservation without spawning for the cancelled one.
                 arm2 = service.issue_arm(
                     "operator",

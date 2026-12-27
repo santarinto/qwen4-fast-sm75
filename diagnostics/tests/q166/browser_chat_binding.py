@@ -27,6 +27,7 @@ from diagnostics.tests.q166.support import (
 from diagnostics.tests.q166.test_chat_binding import mcp_params
 from diagnostics.tests.slice.support import (
     REPO_ROOT,
+    canonical_digest,
     fake_iq_processes,
     temp_workdir,
     wait_until,
@@ -102,6 +103,7 @@ def run_chat_binding_browser(evidence_dir: Path | None = None) -> dict[str, Any]
         desktop = (evidence_dir / "chat-desktop.png") if evidence_dir else (td / "chat-desktop.png")
         mobile = (evidence_dir / "chat-mobile-390.png") if evidence_dir else (td / "chat-mobile-390.png")
         network_out = (evidence_dir / "network-redacted.json") if evidence_dir else (td / "network-redacted.json")
+        captures_out = (evidence_dir / "browser-run-bodies.json") if evidence_dir else (td / "browser-run-bodies.json")
         if evidence_dir:
             evidence_dir.mkdir(parents=True, exist_ok=True)
         transcript: dict[str, Any] = {"calls": [], "reverse": {}}
@@ -133,6 +135,8 @@ def run_chat_binding_browser(evidence_dir: Path | None = None) -> dict[str, Any]
                         str(request_log),
                         "--network-out",
                         str(network_out),
+                        "--captures-out",
+                        str(captures_out),
                         "--screenshot-desktop",
                         str(desktop),
                         "--screenshot-mobile",
@@ -343,6 +347,83 @@ def run_chat_binding_browser(evidence_dir: Path | None = None) -> dict[str, Any]
                     raise AssertionError(f"chat binding CDP failed rc={node_proc.returncode}: {stderr[-2500:]} {stdout[-2500:]}")
                 if "ALL_Q166_CHAT_BINDING_BROWSER_CHECKS_PASS" not in stdout:
                     raise AssertionError(f"chat binding CDP missing pass marker: {stdout[-2000:]}")
+                captures = (
+                    json.loads(captures_out.read_text(encoding="utf-8"))
+                    if captures_out.is_file()
+                    else []
+                )
+
+                def _body_parity(run_id: str, mcp_final: dict[str, Any]) -> dict[str, Any]:
+                    event_pages = [
+                        c["body"]
+                        for c in captures
+                        if isinstance(c.get("body"), dict)
+                        and c.get("path", "").endswith("/events")
+                        and c["body"].get("run_id") == run_id
+                    ]
+                    # Reopening Inspector re-verifies the saved target and may
+                    # legitimately replay the event page from cursor 0. Union
+                    # captured items by seq (requiring identical duplicates) so
+                    # the comparison still proves every browser event body item
+                    # equals the final MCP events page.
+                    by_seq: dict[str, dict[str, Any]] = {}
+                    raw_item_count = 0
+                    for page in event_pages:
+                        for item in page.get("items", []):
+                            raw_item_count += 1
+                            seq = str(item.get("seq"))
+                            if seq in by_seq:
+                                if by_seq[seq] != item:
+                                    raise AssertionError(
+                                        f"inconsistent duplicate browser event seq {seq} for {run_id}"
+                                    )
+                            else:
+                                by_seq[seq] = item
+                    items = [by_seq[seq] for seq in sorted(by_seq, key=int)]
+                    result_pages = [
+                        c["body"]
+                        for c in captures
+                        if isinstance(c.get("body"), dict)
+                        and c.get("path", "").endswith("/result")
+                        and c["body"].get("status") == "ready"
+                        and c["body"].get("result", {}).get("run_id") == run_id
+                    ]
+                    events_match = items == mcp_final["events"]["items"]
+                    results_match = bool(result_pages) and all(
+                        page == mcp_final["result"] for page in result_pages
+                    )
+                    summary = {
+                        "run_id": run_id,
+                        "browser_event_page_count": len(event_pages),
+                        "browser_event_item_count": len(items),
+                        "browser_event_raw_item_count": raw_item_count,
+                        "browser_events_digest": canonical_digest(items),
+                        "mcp_events_digest": canonical_digest(mcp_final["events"]["items"]),
+                        "events_match": events_match,
+                        "browser_result_page_count": len(result_pages),
+                        "browser_result_digest": canonical_digest(result_pages[0]) if result_pages else None,
+                        "mcp_result_digest": canonical_digest(mcp_final["result"]),
+                        "results_match": results_match,
+                    }
+                    if not events_match:
+                        raise AssertionError(f"browser events mismatch MCP for {run_id}: {summary}")
+                    if not results_match:
+                        raise AssertionError(f"browser result mismatch MCP for {run_id}: {summary}")
+                    return summary
+
+                main_parity = _body_parity(
+                    transcript["mcp_final"]["chat_read"]["run_id"], transcript["mcp_final"]
+                )
+                reverse_parity = _body_parity(
+                    transcript["reverse"]["mcp_final"]["chat_read"]["run_id"],
+                    transcript["reverse"]["mcp_final"],
+                )
+                transcript["browser_mcp_body_parity"] = {
+                    "main": main_parity,
+                    "reverse": reverse_parity,
+                }
+                if evidence_dir:
+                    _write_json(evidence_dir / "browser-mcp-body-parity.json", transcript["browser_mcp_body_parity"])
             finally:
                 if node_proc is not None and node_proc.poll() is None:
                     node_proc.kill()

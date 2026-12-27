@@ -531,6 +531,8 @@ class ChatWorkerObserver:
 
 
 class ChatWorkerHandle:
+    """Cancellable ownership registered at reservation; lazily dispatches one child."""
+
     def __init__(
         self,
         service: "ChatBindingService",
@@ -539,49 +541,131 @@ class ChatWorkerHandle:
         *,
         adapter: str,
         max_tokens: int,
+        created_monotonic: float,
+        deadline_monotonic: float,
     ):
         self.service = service
         self.binding = binding
         self.buffer = buffer
         self.adapter = adapter
         self.max_tokens = max_tokens
+        self.created_monotonic = created_monotonic
+        self.deadline_monotonic = deadline_monotonic
+        self.gate_lock = threading.RLock()
         self.worker: IqStdioWorker | None = None
         self.thread: threading.Thread | None = None
         self._started = False
         self._supervisor: threading.Thread | None = None
+        self._cancel_requested = False
+        self._unstarted_finalized = False
+        self._unstarted_state: str | None = None
+        self._unstarted_reason: str | None = None
 
-    def start(self) -> None:
-        if self._started:
+    @property
+    def has_worker(self) -> bool:
+        return self.worker is not None
+
+    @property
+    def unstarted_state(self) -> str | None:
+        return self._unstarted_state
+
+    @property
+    def unstarted_reason(self) -> str | None:
+        return self._unstarted_reason
+
+    def _finalize_unstarted(self, state: str, reason: str) -> None:
+        if self._unstarted_finalized:
             return
-        self._started = True
-        snap = self.service.store.get_snapshot(self.binding.run_id)
-        limits = snap.descriptor.limits
-        observer = ChatWorkerObserver(self.service, self.binding, self.buffer, self.service.tokenizer)
-        worker = IqStdioWorker(
-            self.service.store,
-            self.binding.run_id,
-            self.binding.request_id,
-            limits,
-            input_ids=list(m.CHAT_INPUT_IDS),
-            max_new_tokens=self.max_tokens,
-            profile=self.service.iq_profile,
-            stop_event=self.service.manager.stop_event,
-            created_monotonic=time.monotonic(),
-            observer=observer,
+        self._unstarted_finalized = True
+        self._unstarted_state = state
+        self._unstarted_reason = reason
+        try:
+            snap = self.service.store.get_snapshot(self.binding.run_id)
+            if not snap.terminal and state in ("cancelled", "timed_out"):
+                self.service.store.finalize_unstarted_chat_run(
+                    self.binding.run_id,
+                    state=state,
+                    reason=reason,
+                )
+        except Exception:
+            pass
+        self.service.finalize_unstarted(
+            self.binding,
+            self.buffer,
+            state,
+            reason,
+            self.adapter,
+            self.max_tokens,
         )
-        self.worker = worker
-        worker.start()
-        self.thread = threading.Thread(
-            target=self._supervise,
-            name=f"chat-supervisor-{self.binding.run_id}",
-            daemon=True,
-        )
-        self._supervisor = self.thread
-        self.thread.start()
+
+    def start(self) -> bool:
+        with self.gate_lock:
+            if self._started:
+                return self.worker is not None
+            if self._unstarted_finalized:
+                return False
+            if self._cancel_requested:
+                self._finalize_unstarted("cancelled", "cancelled_before_dispatch")
+                return False
+            now = time.monotonic()
+            if now >= self.deadline_monotonic:
+                self._finalize_unstarted("timed_out", "deadline_exceeded")
+                return False
+            try:
+                snap = self.service.store.get_snapshot(self.binding.run_id)
+            except Exception:
+                self._finalize_unstarted("failed", "snapshot_failed")
+                return False
+            if snap.terminal:
+                state = snap.state if snap.state in ("cancelled", "timed_out", "failed", "interrupted", "succeeded") else "failed"
+                self._finalize_unstarted(state, snap.terminal_reason or snap.state)
+                return False
+            if snap.state in ("cancelling", "cancelled"):
+                self._finalize_unstarted("cancelled", snap.terminal_reason or "cancel_requested")
+                return False
+            self._started = True
+            limits = snap.descriptor.limits
+            observer = ChatWorkerObserver(self.service, self.binding, self.buffer, self.service.tokenizer)
+            worker = IqStdioWorker(
+                self.service.store,
+                self.binding.run_id,
+                self.binding.request_id,
+                limits,
+                input_ids=list(m.CHAT_INPUT_IDS),
+                max_new_tokens=self.max_tokens,
+                profile=self.service.iq_profile,
+                stop_event=self.service.manager.stop_event,
+                created_monotonic=self.created_monotonic,
+                deadline_monotonic=self.deadline_monotonic,
+                gate_lock=self.gate_lock,
+                observer=observer,
+            )
+            self.worker = worker
+            worker.start()
+            self.thread = threading.Thread(
+                target=self._supervise,
+                name=f"chat-supervisor-{self.binding.run_id}",
+                daemon=True,
+            )
+            self._supervisor = self.thread
+            self.thread.start()
+            return True
 
     def request_cancel(self) -> None:
-        if self.worker is not None:
-            self.worker.request_cancel()
+        with self.gate_lock:
+            self._cancel_requested = True
+            if self.worker is not None:
+                self.worker.request_cancel()
+            elif not self._started and not self._unstarted_finalized:
+                self._finalize_unstarted("cancelled", "cancel_requested")
+
+    def cancel_unstarted(self, reason: str) -> None:
+        with self.gate_lock:
+            if self.worker is not None:
+                self.worker.request_cancel()
+                return
+            if not self._unstarted_finalized:
+                self._finalize_unstarted("cancelled", reason or "cancelled_before_dispatch")
 
     def join(self, timeout: float | None = None) -> None:
         if self._supervisor is not None:
@@ -604,7 +688,7 @@ class ChatLease:
         self.worker_handle: ChatWorkerHandle | None = admission.worker_handle
         self.aborted = False
         self.failure_reason: str | None = None
-        self._started = self.worker_handle is not None
+        self._started = False
         self.delivered_events = 0
         self._stalled_once = False
 
@@ -615,17 +699,24 @@ class ChatLease:
             ("X-Q4SM-Chat-Id", self.binding.chat_completion_id),
         ]
 
-    def ensure_worker(self) -> None:
+    def ensure_worker(self) -> bool:
         if self.aborted:
-            return
+            return False
+        if self._started:
+            return self.worker_handle is not None and self.worker_handle.has_worker
         if self.worker_handle is None:
-            self.worker_handle = self.service._launch_worker(
-                self.binding,
-                self.binding.effective_options.max_tokens,
-                adapter="http_chat",
-                buffer=self.buffer,
-            )
-            self._started = True
+            self.aborted = True
+            self.failure_reason = "worker_ownership_missing"
+            self.buffer.abort(self.failure_reason)
+            return False
+        launched = self.worker_handle.start()
+        if not launched:
+            self.aborted = True
+            self.failure_reason = self.worker_handle.unstarted_reason or "dispatch_rejected"
+            self.buffer.abort(self.failure_reason)
+            return False
+        self._started = True
+        return True
 
     def on_headers_sent(self, client_alive: bool) -> None:
         if not client_alive:
@@ -659,11 +750,23 @@ class ChatLease:
         self.aborted = True
         self.failure_reason = reason
         self.buffer.abort(reason)
+        handle = self.worker_handle
+        if handle is not None and not handle.has_worker:
+            if cancel_if_active:
+                handle.cancel_unstarted(reason)
+            else:
+                self.service.fail_http_delivery(
+                    self.binding,
+                    reason,
+                    cancel_if_active=False,
+                    worker_started=False,
+                )
+            return
         self.service.fail_http_delivery(
             self.binding,
             reason,
             cancel_if_active=cancel_if_active,
-            worker_started=self.worker_handle is not None,
+            worker_started=bool(handle is not None and handle.has_worker),
         )
 
     def stream_reply(self, peer_closed: Callable[[], bool] | None = None) -> Iterable[tuple[str, Any]]:
@@ -672,7 +775,8 @@ class ChatLease:
         if peer_closed is not None and peer_closed():
             self.abort("client_disconnected", cancel_if_active=True)
             return
-        self.ensure_worker()
+        if not self.ensure_worker():
+            return
         if not self._stalled_once and self.service.delivery_stall_ms > 0:
             self._stalled_once = True
             time.sleep(self.service.delivery_stall_ms / 1000.0)
@@ -978,13 +1082,7 @@ class ChatBindingService:
                     raise ServiceError(409, "idempotency_conflict", "attempt binding mismatch")
                 if chat_completion_id is not None and chat_completion_id != binding.chat_completion_id:
                     raise ServiceError(409, "idempotency_conflict", "chat completion id already bound for this attempt")
-                snap = self.store.get_snapshot(binding.run_id, principal=principal)
-                ref = m.RunRef(
-                    run_id=binding.run_id,
-                    request_id=binding.request_id,
-                    state=snap.state,
-                    body_sha256=hashlib.sha256(canonical_json_bytes({"request_id": attempt_id, "payload_sha256": payload_sha})).hexdigest(),
-                )
+                ref = self.store.get_run_ref(binding.run_id, principal=principal)
                 return ChatAdmission(created=False, binding=binding, run_ref=ref, lease=None, worker_handle=self._handles.get(binding.run_id))
             arm = self._arms.get(arm_handle)
             if arm is None:
@@ -1081,6 +1179,7 @@ class ChatBindingService:
             ).hexdigest()
             self._arms.pop(arm_handle, None)
             self._attempted[arm_handle] = self._clock()
+            created_monotonic = time.monotonic()
             try:
                 binding, run_ref, created = self.store.create_chat_run(
                     run_request,
@@ -1122,18 +1221,24 @@ class ChatBindingService:
                 capture_preset=profile.capture_preset,
                 consumed_at=self._clock(),
             )
+            deadline_epoch = self.store.get_deadline_epoch(binding.run_id, principal=principal)
+            deadline_monotonic = time.monotonic() + max(0.0, deadline_epoch - time.time())
             buffer = None
-            worker_handle = None
             if adapter == "http_chat":
                 buffer = ChatStreamBuffer(profile.queue_capacity)
                 self._buffers[binding.run_id] = buffer
-            else:
-                worker_handle = self._launch_worker(
-                    binding,
-                    max_tokens,
-                    adapter=adapter,
-                    buffer=None,
-                )
+            # Register cancellable ownership at reservation, before any HTTP
+            # success/role flush; actual child dispatch is gated later.
+            worker_handle = self._register_worker_handle(
+                binding,
+                max_tokens,
+                adapter=adapter,
+                buffer=buffer,
+                created_monotonic=created_monotonic,
+                deadline_monotonic=deadline_monotonic,
+            )
+            if adapter == "typed_start":
+                worker_handle.start()
             admission = ChatAdmission(created=True, binding=binding, run_ref=run_ref, lease=None, worker_handle=worker_handle)
             if buffer is not None:
                 admission.lease = ChatLease(self, admission, buffer)
@@ -1152,13 +1257,15 @@ class ChatBindingService:
         )
         return m.ChatStartResponse(binding=admission.binding, run=admission.run_ref)
 
-    def _launch_worker(
+    def _register_worker_handle(
         self,
         binding: m.ChatBinding,
         max_tokens: int,
         *,
         adapter: str,
         buffer: ChatStreamBuffer | None,
+        created_monotonic: float,
+        deadline_monotonic: float,
     ) -> ChatWorkerHandle:
         handle = ChatWorkerHandle(
             self,
@@ -1166,11 +1273,79 @@ class ChatBindingService:
             buffer,
             adapter=adapter,
             max_tokens=max_tokens,
+            created_monotonic=created_monotonic,
+            deadline_monotonic=deadline_monotonic,
         )
         self._handles[binding.run_id] = handle
         self.manager.register_worker(binding.run_id, handle)
-        handle.start()
         return handle
+
+    def _prune_run_maps(self, run_id: str) -> None:
+        with self._lock:
+            self._handles.pop(run_id, None)
+            self._buffers.pop(run_id, None)
+            self._sink_failed.pop(run_id, None)
+
+    def finalize_unstarted(
+        self,
+        binding: m.ChatBinding,
+        buffer: ChatStreamBuffer | None,
+        state: str,
+        reason: str,
+        adapter: str,
+        max_tokens: int,
+    ) -> None:
+        finish = (
+            "cancelled"
+            if state == "cancelled"
+            else "timeout"
+            if state == "timed_out"
+            else "error"
+            if state in ("failed", "interrupted")
+            else None
+        )
+        self._write_ledger(
+            binding,
+            None,
+            state,
+            finish,
+            True,
+            unstarted_reason=reason,
+        )
+        if adapter == "typed_start":
+            try:
+                if state == "cancelled":
+                    self._update_delivery(
+                        binding.run_id,
+                        "cancelled",
+                        reason=reason or "cancelled",
+                        finish_reason="cancelled",
+                        delivery_complete=False,
+                        reply_finished=True,
+                    )
+                elif state == "timed_out":
+                    self._update_delivery(
+                        binding.run_id,
+                        "incomplete",
+                        reason=reason or "deadline_exceeded",
+                        finish_reason="timeout",
+                        delivery_complete=False,
+                        reply_finished=True,
+                    )
+                elif state in ("failed", "interrupted"):
+                    self._update_delivery(
+                        binding.run_id,
+                        "failed",
+                        reason=reason or state,
+                        finish_reason="error",
+                        delivery_complete=False,
+                        reply_finished=True,
+                    )
+            except Exception:
+                pass
+        if buffer is not None:
+            buffer.finish(success=False, failure=state, terminal_state=state)
+        self._prune_run_maps(binding.run_id)
 
     # --------------------------------------------------------------- delivery
     def _update_delivery(
@@ -1427,11 +1602,22 @@ class ChatBindingService:
                         )
             except Exception:
                 pass
+        self._prune_run_maps(binding.run_id)
 
-    def _write_ledger(self, binding: m.ChatBinding, worker: IqStdioWorker, state: str, finish: str | None, terminal: bool) -> None:
-        observations = worker.observations if isinstance(worker.observations, dict) else {}
+    def _write_ledger(
+        self,
+        binding: m.ChatBinding,
+        worker: IqStdioWorker | None,
+        state: str,
+        finish: str | None,
+        terminal: bool,
+        *,
+        unstarted_reason: str | None = None,
+    ) -> None:
+        observations = worker.observations if worker is not None and isinstance(worker.observations, dict) else {}
         transcript = observations.get("transcript", {}) if isinstance(observations, dict) else {}
         sent_lines = list(transcript.get("sent_lines", [])) if isinstance(transcript, dict) else []
+        spawned = bool(isinstance(transcript, dict) and transcript.get("pid"))
         record = {
             "run_id": binding.run_id,
             "request_id": binding.request_id,
@@ -1446,18 +1632,19 @@ class ChatBindingService:
             "state": state,
             "terminal": terminal,
             "finish_reason": finish,
-            "outcome_state": observations.get("outcome_state"),
-            "outcome_reason": observations.get("outcome_reason"),
+            "outcome_state": observations.get("outcome_state") if worker is not None else state,
+            "outcome_reason": observations.get("outcome_reason") if worker is not None else (unstarted_reason or state),
             "error_code": observations.get("error_code"),
             "wire_emitted_ids": observations.get("wire_emitted_ids", []),
             "sent_lines": sent_lines,
+            "spawned": spawned,
             "gen_count": sum(1 for line in sent_lines if line.startswith("GEN ")),
             "quit_count": sum(1 for line in sent_lines if line == "QUIT"),
             "received_lines": list(transcript.get("received_lines", [])) if isinstance(transcript, dict) else [],
             "pid": transcript.get("pid") if isinstance(transcript, dict) else None,
             "exit_code": transcript.get("exit_code") if isinstance(transcript, dict) else None,
-            "reaped": transcript.get("reaped") if isinstance(transcript, dict) else None,
-            "cleanup_actions": transcript.get("cleanup_actions") if isinstance(transcript, dict) else None,
+            "reaped": (transcript.get("reaped") if spawned else True),
+            "cleanup_actions": (transcript.get("cleanup_actions") if spawned else ["no_child_spawned"]),
             "cleanup_info": observations.get("cleanup_info"),
             "drain_info": observations.get("drain_info"),
             "profile_mode": self.iq_profile.test_mode,

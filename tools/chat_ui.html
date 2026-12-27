@@ -4703,7 +4703,15 @@
       if (inspectorOpen) {
         if (inspectorController) {
           if (target && target.runId && typeof inspectorController.inspectRun === 'function') {
-            inspectorController.inspectRun(target.runId, { chatId: target.chatId, requestId: target.requestId });
+            inspectorController.inspectRun(target.runId, {
+              chatId: target.chatId,
+              requestId: target.requestId,
+              profileId: target.profileId,
+              profileGeneration: target.profileGeneration,
+              profileSha256: target.profileSha256,
+              capturePreset: target.capturePreset,
+              payloadSha256: target.payloadSha256,
+            });
           }
           inspectorController.open();
         }
@@ -4733,7 +4741,15 @@
         inspectorHost.hidden = false;
         inspectorController.open();
         if (target && target.runId && typeof inspectorController.inspectRun === 'function') {
-          inspectorController.inspectRun(target.runId, { chatId: target.chatId, requestId: target.requestId });
+          inspectorController.inspectRun(target.runId, {
+            chatId: target.chatId,
+            requestId: target.requestId,
+            profileId: target.profileId,
+            profileGeneration: target.profileGeneration,
+            profileSha256: target.profileSha256,
+            capturePreset: target.capturePreset,
+            payloadSha256: target.payloadSha256,
+          });
         }
       } catch (err) {
         if (!inspectorOpen) return;
@@ -4782,6 +4798,11 @@
         runId: binding.runId,
         chatId: binding.chatId,
         requestId: binding.requestId,
+        profileId: binding.profileId,
+        profileGeneration: binding.profileGeneration,
+        profileSha256: binding.profileSha256,
+        capturePreset: binding.capturePreset,
+        payloadSha256: binding.payloadSha256,
       });
     }
 

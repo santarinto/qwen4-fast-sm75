@@ -138,7 +138,19 @@ export default function InspectorApp({ mount, client, onClose }: InspectorAppPro
           variant="inspector"
           focusRunId={focusTarget?.runId ?? null}
           focusNonce={focusTarget?.nonce ?? 0}
-          focusMeta={focusTarget ? { chatId: focusTarget.chatId, requestId: focusTarget.requestId } : null}
+          focusMeta={
+            focusTarget
+              ? {
+                  chatId: focusTarget.chatId,
+                  requestId: focusTarget.requestId,
+                  profileId: focusTarget.profileId,
+                  profileGeneration: focusTarget.profileGeneration,
+                  profileSha256: focusTarget.profileSha256,
+                  capturePreset: focusTarget.capturePreset,
+                  payloadSha256: focusTarget.payloadSha256,
+                }
+              : null
+          }
         />
       </div>
     </div>

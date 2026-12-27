@@ -2,10 +2,18 @@ export interface InspectorMountOptions {
   onClose?: () => void;
 }
 
-export interface InspectorFocusTarget {
-  runId: string;
+export interface InspectorFocusMeta {
   chatId?: string;
   requestId?: string;
+  profileId?: string;
+  profileGeneration?: string;
+  profileSha256?: string;
+  capturePreset?: string;
+  payloadSha256?: string;
+}
+
+export interface InspectorFocusTarget extends InspectorFocusMeta {
+  runId: string;
   nonce: number;
 }
 
@@ -18,7 +26,7 @@ export interface InspectorMount {
   getSnapshot(): boolean;
   subscribe(listener: () => void): () => void;
   registerAbort(handler: () => void): () => void;
-  inspectRun(runId: string, meta?: { chatId?: string; requestId?: string }): void;
+  inspectRun(runId: string, meta?: InspectorFocusMeta): void;
   subscribeFocus(listener: (target: InspectorFocusTarget) => void): () => void;
   getFocusTarget(): InspectorFocusTarget | null;
 }

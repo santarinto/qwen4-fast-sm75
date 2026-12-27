@@ -549,15 +549,20 @@ class JournalStore:
                     fx.preflight_limits(request.request_id, limits, self.service_limits)
 
                 active = self._conn.execute(
-                    "SELECT run_id, state FROM runs WHERE terminal_seq IS NULL ORDER BY created_at ASC"
+                    "SELECT run_id, state, principal FROM runs WHERE terminal_seq IS NULL ORDER BY created_at ASC"
                 ).fetchall()
                 if len(active) >= self.service_limits.max_active_runs:
+                    busy_details: dict[str, Any] = {
+                        "max_active_runs": self.service_limits.max_active_runs,
+                    }
+                    if active and active[0]["principal"] == principal:
+                        busy_details["active_run_id"] = active[0]["run_id"]
                     raise ServiceError(
                         409,
                         "busy",
                         "one active run is already owned; zero queue configured",
                         request_id=request.request_id,
-                        details={"active_run_id": active[0]["run_id"], "max_active_runs": self.service_limits.max_active_runs},
+                        details=busy_details,
                     )
 
                 # Prune old terminal runs beyond retention window when possible.
@@ -722,15 +727,20 @@ class JournalStore:
 
                 iq_events.preflight_iq_limits(request, limits, self.service_limits)
                 active = self._conn.execute(
-                    "SELECT run_id, state FROM runs WHERE terminal_seq IS NULL ORDER BY created_at ASC"
+                    "SELECT run_id, state, principal FROM runs WHERE terminal_seq IS NULL ORDER BY created_at ASC"
                 ).fetchall()
                 if len(active) >= self.service_limits.max_active_runs:
+                    busy_details: dict[str, Any] = {
+                        "max_active_runs": self.service_limits.max_active_runs,
+                    }
+                    if active and active[0]["principal"] == principal:
+                        busy_details["active_run_id"] = active[0]["run_id"]
                     raise ServiceError(
                         409,
                         "busy",
                         "one active run is already owned; zero queue configured",
                         request_id=request.request_id,
-                        details={"active_run_id": active[0]["run_id"], "max_active_runs": self.service_limits.max_active_runs},
+                        details=busy_details,
                     )
                 now = time.time()
                 retention_s = self.service_limits.terminal_retention_ms / 1000.0
@@ -1143,10 +1153,12 @@ class JournalStore:
             self._cond.notify_all()
             return updated
 
-    def cancel_unstarted_chat_run(self, run_id: str, reason: str) -> None:
-        """Terminate an accepted chat reservation that never launched a worker."""
+    def finalize_unstarted_chat_run(self, run_id: str, *, state: str, reason: str) -> None:
+        """Atomically terminalize a reservation that never dispatched a worker."""
         from .adapters.iq_stdio import events as iq_events
 
+        if state not in ("cancelled", "timed_out"):
+            raise ServiceError(400, "invalid_request", "unstarted chat run terminal state must be cancelled or timed_out")
         with self._lock:
             self._raise_if_quarantined()
             self._conn.execute("BEGIN IMMEDIATE")
@@ -1158,8 +1170,8 @@ class JournalStore:
                 event = iq_events.terminal_event(
                     run_id,
                     row["request_id"],
-                    state="cancelled",
-                    reason=reason or "cancelled_before_worker",
+                    state=state,
+                    reason=reason or ("deadline_exceeded" if state == "timed_out" else "cancelled_before_worker"),
                     previous_state=row["state"],
                     observed_ns=time.monotonic_ns(),
                 )
@@ -1172,14 +1184,36 @@ class JournalStore:
                     outputs=json.loads(row["outputs_json"]),
                     limits=limits,
                 )
+                delivery_status = "cancelled" if state == "cancelled" else "incomplete"
+                finish_reason = "cancelled" if state == "cancelled" else "timeout"
+                self._conn.execute(
+                    "UPDATE chat_bindings SET delivery_status = ?, delivery_reason = ?, finish_reason = ?, "
+                    "delivery_complete = 0, reply_finished = 1 WHERE run_id = ? AND delivery_status != 'complete'",
+                    (delivery_status, (reason or "")[:256], finish_reason, run_id),
+                )
                 self._conn.execute("COMMIT")
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
             self._cond.notify_all()
 
-    def cancel_run(self, request: m.RunCancelRequest, principal: str = "operator") -> tuple[m.RunSnapshot, bool]:
-        """Request cancellation. Returns (snapshot, should_signal_worker)."""
+    def cancel_unstarted_chat_run(self, run_id: str, reason: str) -> None:
+        """Compatibility wrapper for an accepted reservation never launched."""
+        self.finalize_unstarted_chat_run(run_id, state="cancelled", reason=reason)
+
+    def cancel_run(
+        self,
+        request: m.RunCancelRequest,
+        principal: str = "operator",
+        *,
+        expected_binding: dict[str, str] | None = None,
+    ) -> tuple[m.RunSnapshot, bool]:
+        """Request cancellation. Returns (snapshot, should_signal_worker).
+
+        Optional expected_binding values are checked atomically inside the same
+        SQLite transaction before cancellation is recorded, protecting saved UI
+        targets against journal replacement/ID reuse.
+        """
         body_sha = hashlib.sha256(
             canonical_json_bytes({"run_id": request.run_id, "request_id": request.request_id})
         ).hexdigest()
@@ -1191,19 +1225,53 @@ class JournalStore:
                     "SELECT body_sha256, run_id FROM idempotency WHERE principal = ? AND operation = 'run_cancel' AND request_id = ?",
                     (principal, request.request_id),
                 ).fetchone()
-                if existing is not None:
-                    if existing["body_sha256"] != body_sha:
+                if existing is not None and existing["body_sha256"] != body_sha:
+                    raise ServiceError(
+                        409,
+                        "idempotency_conflict",
+                        "request_id was already used with a different cancel body",
+                        request_id=request.request_id,
+                        details={"request_id": request.request_id, "run_id": existing["run_id"]},
+                    )
+                row = self._run_row(
+                    existing["run_id"] if existing is not None else request.run_id,
+                    principal,
+                )
+                if expected_binding:
+                    binding_row = self._conn.execute(
+                        "SELECT b.*, r.principal AS run_principal FROM chat_bindings b JOIN runs r ON r.run_id = b.run_id WHERE b.run_id = ?",
+                        (row["run_id"],),
+                    ).fetchone()
+                    allowed_keys = {
+                        "request_id",
+                        "chat_completion_id",
+                        "profile_id",
+                        "profile_generation",
+                        "profile_sha256",
+                        "capture_preset",
+                        "payload_sha256",
+                    }
+                    matches = (
+                        binding_row is not None
+                        and binding_row["run_principal"] == principal
+                        and all(
+                            key in allowed_keys
+                            and isinstance(value, str)
+                            and binding_row[key] == value
+                            for key, value in expected_binding.items()
+                        )
+                    )
+                    if not matches:
                         raise ServiceError(
                             409,
-                            "idempotency_conflict",
-                            "request_id was already used with a different cancel body",
+                            "binding_mismatch",
+                            "cancellation target binding no longer matches the expected immutable reply",
                             request_id=request.request_id,
-                            details={"request_id": request.request_id, "run_id": existing["run_id"]},
+                            details={"reason": "binding_mismatch"},
                         )
-                    row = self._run_row(existing["run_id"], principal)
+                if existing is not None:
                     self._conn.execute("COMMIT")
                     return self._snapshot_from_row(row), False
-                row = self._run_row(request.run_id, principal)
                 self._conn.execute(
                     "INSERT INTO idempotency(principal, operation, request_id, body_sha256, run_id) VALUES(?, 'run_cancel', ?, ?, ?)",
                     (principal, request.request_id, body_sha, request.run_id),
@@ -1359,6 +1427,20 @@ class JournalStore:
             next_offset = offset + request.limit
             next_cursor = str(next_offset) if next_offset < total else None
             return m.RunPage(items=page_items, total=total, next_cursor=next_cursor)
+
+    def get_run_ref(self, run_id: str, principal: str | None = None) -> m.RunRef:
+        with self._lock:
+            row = self._run_row(run_id, principal)
+            return m.RunRef(
+                run_id=row["run_id"],
+                request_id=row["request_id"],
+                state=row["state"],
+                body_sha256=row["body_sha256"],
+            )
+
+    def get_deadline_epoch(self, run_id: str, principal: str | None = None) -> float:
+        with self._lock:
+            return float(self._run_row(run_id, principal)["deadline_epoch"])
 
     def get_result(self, run_id: str, principal: str | None = None) -> m.ResultResponse:
         with self._lock:

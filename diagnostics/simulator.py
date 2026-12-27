@@ -639,14 +639,30 @@ class RunManager:
             worker.start()
         return ref, created
 
-    def cancel_run(self, request: m.RunCancelRequest, principal: str = "operator") -> m.RunSnapshot:
-        snapshot, signal_worker = self.store.cancel_run(request, principal=principal)
-        if signal_worker:
-            with self._lock:
-                worker = self._workers.get(request.run_id)
-            if worker is not None:
+    def cancel_run(
+        self,
+        request: m.RunCancelRequest,
+        principal: str = "operator",
+        *,
+        expected_binding: dict[str, str] | None = None,
+    ) -> m.RunSnapshot:
+        with self._lock:
+            worker = self._workers.get(request.run_id)
+        gate = getattr(worker, "gate_lock", None)
+        if gate is not None:
+            gate.acquire()
+        try:
+            snapshot, signal_worker = self.store.cancel_run(
+                request,
+                principal=principal,
+                expected_binding=expected_binding,
+            )
+            if signal_worker and worker is not None:
                 worker.request_cancel()
-        return snapshot
+            return snapshot
+        finally:
+            if gate is not None:
+                gate.release()
 
     def shutdown(self) -> None:
         self.stop_event.set()

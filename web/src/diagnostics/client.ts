@@ -112,8 +112,20 @@ export interface DiagnosticClientOptions {
   fetchImpl?: typeof fetch;
 }
 
+export interface ExpectedBindingHeaders {
+  requestId?: string;
+  chatId?: string;
+  profileId?: string;
+  profileGeneration?: string;
+  profileSha256?: string;
+  capturePreset?: string;
+  payloadSha256?: string;
+}
+
 export interface RequestOptions {
   signal?: AbortSignal;
+  headers?: Record<string, string>;
+  expectedBinding?: ExpectedBindingHeaders;
 }
 
 function abortError(): Error {
@@ -190,7 +202,7 @@ export class DiagnosticClient {
     options: RequestOptions = {},
   ): Promise<T> {
     const epoch = this.authEpoch;
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = { ...(options.headers ?? {}) };
     let payload: string | undefined;
     if (method === 'POST') {
       if (!this.csrf) {
@@ -268,11 +280,28 @@ export class DiagnosticClient {
   }
 
   runCancel(runId: string, body: CancelRequestBody, options: RequestOptions = {}): Promise<RunSnapshot> {
+    const headers: Record<string, string> = { ...(options.headers ?? {}) };
+    const expected = options.expectedBinding;
+    if (expected) {
+      const mapping: [keyof ExpectedBindingHeaders, string][] = [
+        ['chatId', 'X-Q4SM-Expected-Chat-Id'],
+        ['requestId', 'X-Q4SM-Expected-Request-Id'],
+        ['profileId', 'X-Q4SM-Expected-Profile-Id'],
+        ['profileGeneration', 'X-Q4SM-Expected-Profile-Generation'],
+        ['profileSha256', 'X-Q4SM-Expected-Profile-Sha256'],
+        ['capturePreset', 'X-Q4SM-Expected-Capture-Preset'],
+        ['payloadSha256', 'X-Q4SM-Expected-Payload-Sha256'],
+      ];
+      for (const [field, header] of mapping) {
+        const value = expected[field];
+        if (typeof value === 'string' && value.length > 0) headers[header] = value;
+      }
+    }
     return this.request<RunSnapshot>(
       `/diag/v1/runs/${encodeURIComponent(runId)}/cancel`,
       'POST',
       body,
-      options,
+      { ...options, headers },
     );
   }
 

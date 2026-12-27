@@ -57,6 +57,10 @@ def collect(evidence_dir: Path) -> dict[str, Any]:
         "tree": tree,
         "browser_checks": browser["network"].get("checks", {}),
         "browser_cleanup": browser["cleanup"],
+        "browser_mcp_body_parity": transcript.get("browser_mcp_body_parity"),
+        "mobile_profiled_run": browser["network"].get("phases", {}).get(
+            "mobile_profiled_run"
+        ),
         "browser_screenshots": {
             "desktop_bytes": browser["screenshot_desktop_bytes"],
             "mobile_390_bytes": browser["screenshot_mobile_bytes"],
