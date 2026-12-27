@@ -236,6 +236,29 @@ class IqStdioWorker:
                 error_code = outcome_reason
                 error_message = "running state event was not committed before worker spawn"
 
+        def dispatch_guard_ok() -> bool:
+            """Single invariant for post-READY GEN dispatch.
+
+            Returns false when any shutdown, cancellation or absolute-deadline
+            condition wins, recording the control outcome where applicable.
+            Dispatch is the exclusive else of the final call to this guard.
+            """
+            nonlocal outcome_state, outcome_reason, stop_requested
+            if outcome_state is not None or stop_requested:
+                return False
+            if self.stop_event.is_set():
+                stop_requested = True
+                return False
+            if self.cancel_event.is_set():
+                outcome_state = "cancelled"
+                outcome_reason = "cancelled"
+                return False
+            if time.monotonic() >= self.deadline_monotonic:
+                outcome_state = "timed_out"
+                outcome_reason = "deadline_exceeded"
+                return False
+            return True
+
         try:
             # Serialize spawn/commit with cancellation and absolute expiry. The
             # manager cancellation path holds the same gate_lock across the store
@@ -350,18 +373,13 @@ class IqStdioWorker:
                     break
 
             if outcome_state is None and handshake_done and transport is not None:
-                # Serialize the GEN command write with cancellation/expiry: a
-                # cancellation committed before this gate check wins with zero GEN.
+                # Serialize the complete GEN dispatch guard with shutdown,
+                # cancellation, original absolute deadline, journal state and
+                # buffered-output checks under the same gate. GEN dispatch is
+                # the exclusive else of the final guard; shutdown cannot fall
+                # through to send_line.
                 with self.gate_lock:
-                    if stop_requested or self.stop_event.is_set():
-                        stop_requested = True
-                    elif self.cancel_event.is_set():
-                        outcome_state = "cancelled"
-                        outcome_reason = "cancelled"
-                    elif time.monotonic() >= self.deadline_monotonic:
-                        outcome_state = "timed_out"
-                        outcome_reason = "deadline_exceeded"
-                    else:
+                    if dispatch_guard_ok():
                         try:
                             dispatch_snap = self.store.get_snapshot(self.run_id)
                         except Exception as exc:
@@ -370,7 +388,7 @@ class IqStdioWorker:
                             outcome_reason = "engine_worker_error"
                             error_code = outcome_reason
                             error_message = f"snapshot before GEN failed: {type(exc).__name__}"
-                        if outcome_state is None and dispatch_snap is not None:
+                        if dispatch_guard_ok() and outcome_state is None and dispatch_snap is not None:
                             if dispatch_snap.terminal:
                                 outcome_state = dispatch_snap.state
                                 outcome_reason = dispatch_snap.terminal_reason or dispatch_snap.state
@@ -378,7 +396,7 @@ class IqStdioWorker:
                                 outcome_state = "cancelled"
                                 outcome_reason = "cancelled"
                         buffered = None
-                        if outcome_state is None:
+                        if dispatch_guard_ok():
                             try:
                                 buffered = transport.buffered_stdout_summary()
                             except IqFailure as exc:
@@ -387,7 +405,7 @@ class IqStdioWorker:
                                 error_code = exc.code
                                 error_message = exc.message
                                 buffered = None
-                        if outcome_state is None and buffered is not None and buffered["has_buffered"]:
+                        if outcome_state is None and dispatch_guard_ok() and buffered is not None and buffered["has_buffered"]:
                             outcome_state = "failed"
                             outcome_reason = "engine_protocol_error"
                             error_code = "engine_protocol_error"
@@ -399,21 +417,7 @@ class IqStdioWorker:
                                     f"{buffered['partial_bytes']} buffered partial byte(s): {buffered['partial_excerpt']!r}"
                                 )
                             error_message = ("child emitted buffered output before GEN: " + "; ".join(parts))[:512]
-                        # Recheck the original absolute monotonic deadline,
-                        # cancellation and service shutdown immediately before
-                        # GEN dispatch. The journal snapshot above can block on
-                        # a competing journal holder past the deadline, and the
-                        # cancellation lock alone cannot stop time.
-                        if outcome_state is None:
-                            if self.stop_event.is_set():
-                                stop_requested = True
-                            elif self.cancel_event.is_set():
-                                outcome_state = "cancelled"
-                                outcome_reason = "cancelled"
-                            elif time.monotonic() >= self.deadline_monotonic:
-                                outcome_state = "timed_out"
-                                outcome_reason = "deadline_exceeded"
-                        if outcome_state is None:
+                        if dispatch_guard_ok():
                             try:
                                 line = format_gen(self.input_ids, self.max_new_tokens)
                                 transport.send_line(line)

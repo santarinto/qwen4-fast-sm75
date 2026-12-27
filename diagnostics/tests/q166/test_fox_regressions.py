@@ -372,13 +372,14 @@ class HandshakeCancelRegressionTests(unittest.TestCase):
                         client,
                         fixture,
                         rid,
-                        lambda v: v["terminal"],
+                        lambda v: v["terminal"] and v["reply_finished"],
                         timeout=8.0,
                     )
                     self.assertEqual(final["state"], "cancelled")
                     self.assertEqual(final["generation_state"], "cancelled")
                     self.assertEqual(final["delivery_status"], "cancelled")
                     self.assertFalse(final["delivery_complete"])
+                    self.assertFalse(final["complete"])
                     wait_until(
                         lambda: len(ledger_entries(fixture.ledger_path)) == 1,
                         timeout=4.0,
@@ -434,13 +435,17 @@ class HandshakeCancelRegressionTests(unittest.TestCase):
                         headers=fixture.headers(**{"Content-Type": "application/json"}),
                     )
                     self.assertEqual(cancel2.status_code, 200, cancel2.text)
-                    wait_chat_read(
+                    final2 = wait_chat_read(
                         client,
                         fixture,
                         rid2,
-                        lambda v: v["terminal"],
+                        lambda v: v["terminal"] and v["reply_finished"],
                         timeout=8.0,
                     )
+                    self.assertEqual(final2["state"], "cancelled")
+                    self.assertEqual(final2["generation_state"], "cancelled")
+                    self.assertEqual(final2["delivery_status"], "cancelled")
+                    self.assertFalse(final2["delivery_complete"])
                     wait_until(
                         lambda: len(ledger_entries(fixture.ledger_path)) == 2,
                         timeout=4.0,
@@ -1197,6 +1202,164 @@ class ReadyDeadlineJournalContentionRegressionTests(unittest.TestCase):
         for mode in ("normal", "cancel", "late-ready"):
             with self.subTest(mode=mode):
                 self._run_ready_mode(mode)
+
+
+class ReadyShutdownJournalContentionRegressionTests(unittest.TestCase):
+    def _run_shutdown(self, phase: str) -> None:
+        with temp_workdir(f"q166-ready-shutdown-{phase}-") as td:
+            runtime = td / "runtime"
+            runtime.mkdir(mode=0o700)
+            store = JournalStore(runtime)
+            profile = offline_fake_iq_profile(mode="normal")
+            manager = RunManager(store, iq_profile=profile)
+            service = ChatBindingService(
+                store,
+                manager,
+                profile,
+                deadline_ms=4000,
+                worker_ledger_path=runtime / "ledger.jsonl",
+            )
+            data = chat_payload("fixture")
+            arm = service.issue_arm(
+                "operator",
+                m.ChatArmRequest.model_validate(chat_arm_body("fox-stop", data)),
+            )
+            ready = threading.Event()
+            resume = threading.Event()
+            reading = threading.Event()
+            orig_next = IqStdioTransport.next_message
+            orig_send = IqStdioTransport.send_line
+            orig_get = store.get_snapshot
+            history: list[tuple[int, str]] = []
+            gen_lines: list[str] = []
+
+            def record(note: str) -> None:
+                history.append((time.monotonic_ns(), note))
+
+            def gate_ready(self: Any, *args: Any, **kwargs: Any) -> Any:
+                msg = orig_next(self, *args, **kwargs)
+                if isinstance(msg, ReadyMessage):
+                    record("READY")
+                    ready.set()
+                    assert resume.wait(3)
+                return msg
+
+            def observe_get(*args: Any, **kwargs: Any) -> Any:
+                if ready.is_set() and not reading.is_set():
+                    record("snapshot-enter")
+                    reading.set()
+                return orig_get(*args, **kwargs)
+
+            def observe_send(self: Any, line: str, *args: Any, **kwargs: Any) -> Any:
+                if line.startswith("GEN "):
+                    gen_lines.append(line)
+                    record("GEN stop_event=" + str(manager.stop_event.is_set()))
+                return orig_send(self, line, *args, **kwargs)
+
+            stop_thread = threading.Thread(
+                target=manager.shutdown, name="q166-test-shutdown", daemon=True
+            )
+            try:
+                with patch.object(IqStdioTransport, "next_message", gate_ready), patch.object(
+                    IqStdioTransport, "send_line", observe_send
+                ), patch.object(store, "get_snapshot", observe_get):
+                    started = service.start_typed_chat(
+                        "operator",
+                        m.ChatStartRequest.model_validate(
+                            chat_start_body("fox-stop", arm.arm_handle, data)
+                        ),
+                    )
+                    rid = started.binding.run_id
+                    handle = manager._workers[rid]
+                    self.assertTrue(ready.wait(2.0), "child READY")
+                    self.assertGreater(
+                        handle.deadline_monotonic - time.monotonic(), 2.0
+                    )
+                    if phase == "before":
+                        stop_thread.start()
+                        self.assertTrue(manager.stop_event.wait(1.0))
+                        record("shutdown-signalled")
+                        resume.set()
+                    else:
+                        with store._lock:
+                            resume.set()
+                            self.assertTrue(reading.wait(1.0), "snapshot-enter")
+                            stop_thread.start()
+                            self.assertTrue(manager.stop_event.wait(1.0))
+                            record("shutdown-signalled")
+                            record("releasing-snapshot-lock")
+                    stop_thread.join(timeout=3.0)
+                    self.assertFalse(stop_thread.is_alive(), "shutdown completed")
+                    handle.join(timeout=4.0)
+                    wait_until(
+                        lambda: bool(ledger_entries(runtime / "ledger.jsonl")),
+                        timeout=4.0,
+                        label="shutdown ledger",
+                    )
+                    record_entry = ledger_entries(runtime / "ledger.jsonl")[0]
+                    snap = store.get_snapshot(rid)
+                    events = store.get_events(
+                        m.EventsReadRequest(
+                            run_id=rid, after="0", limit=64, wait_ms=0
+                        )
+                    ).model_dump(mode="json")
+                    self.assertEqual(gen_lines, [], phase)
+                    self.assertFalse(
+                        (runtime / "iq-gen-acked").is_file(),
+                        "child must not acknowledge GEN on shutdown",
+                    )
+                    self.assertEqual(record_entry["gen_count"], 0, phase)
+                    self.assertFalse(
+                        any(
+                            line.startswith("GEN ")
+                            for line in record_entry["sent_lines"]
+                        ),
+                        phase,
+                    )
+                    self.assertTrue(record_entry["reaped"], phase)
+                    self.assertIsNotNone(record_entry["pid"], phase)
+                    self.assertEqual(record_entry["wire_emitted_ids"], [], phase)
+                    self.assertFalse(
+                        any(
+                            line.startswith("T ")
+                            for line in record_entry["received_lines"]
+                        ),
+                        phase,
+                    )
+                    # Unfinished-on-shutdown: no terminal event committed; run
+                    # remains running for restart recovery -> interrupted.
+                    self.assertFalse(snap.terminal, phase)
+                    self.assertEqual(snap.state, "running", phase)
+                    self.assertEqual(_terminal_events(events), [], phase)
+                    if phase == "during":
+                        notes = [note for _, note in history]
+                        self.assertIn("snapshot-enter", notes)
+                        self.assertLess(
+                            notes.index("snapshot-enter"),
+                            notes.index("shutdown-signalled"),
+                        )
+                    interrupted = store.recover_interrupted()
+                    self.assertIn(rid, interrupted, phase)
+                    recovered = store.get_snapshot(rid)
+                    self.assertTrue(recovered.terminal, phase)
+                    self.assertEqual(recovered.state, "interrupted", phase)
+                    result = store.get_result(rid)
+                    self.assertEqual(result.result.state, "interrupted")  # type: ignore[union-attr]
+                    self.assertEqual(result.result.output_ids, [])  # type: ignore[union-attr]
+                    self.assertEqual(fake_iq_processes(), [], phase)
+            finally:
+                resume.set()
+                if stop_thread.is_alive():
+                    stop_thread.join(timeout=3.0)
+                manager.shutdown()
+                service.shutdown()
+                store.close()
+            self.assertEqual(fake_iq_processes(), [])
+
+    def test_ready_shutdown_before_and_during_journal_contention_zero_gen_reap_recoverable(self) -> None:
+        for phase in ("before", "during", "during", "during"):
+            with self.subTest(phase=phase):
+                self._run_shutdown(phase)
 
 if __name__ == "__main__":
     unittest.main()
