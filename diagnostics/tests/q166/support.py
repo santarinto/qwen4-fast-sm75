@@ -60,6 +60,10 @@ class RunningChatFixture:
     def iq_barrier_file(self) -> Path:
         return self.runtime_dir / "iq-test-barrier"
 
+    @property
+    def iq_gen_ack_file(self) -> Path:
+        return self.runtime_dir / "iq-gen-acked"
+
 
 def _read_request_log(path: Path) -> list[dict[str, Any]]:
     if not path.is_file():

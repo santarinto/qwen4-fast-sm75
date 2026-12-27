@@ -115,12 +115,18 @@ class IqStdioTransport:
             raise IqFailure("engine_start_denied", "only the fixed offline fake IQ profile may spawn")
         self.runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         barrier_file = self.runtime_dir / "iq-test-barrier"
+        gen_ack_file = self.runtime_dir / "iq-gen-acked"
+        try:
+            gen_ack_file.unlink(missing_ok=True)
+        except OSError:
+            pass
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "LANG": "C.UTF-8",
             "PYTHONDONTWRITEBYTECODE": "1",
             "Q4SM_FAKE_IQ_MODE": self.profile.test_mode or "normal",
             "Q4SM_FAKE_IQ_BARRIER_FILE": str(barrier_file),
+            "Q4SM_FAKE_IQ_GEN_ACK_FILE": str(gen_ack_file),
         }
         try:
             proc = subprocess.Popen(

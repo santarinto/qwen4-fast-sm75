@@ -399,6 +399,20 @@ class IqStdioWorker:
                                     f"{buffered['partial_bytes']} buffered partial byte(s): {buffered['partial_excerpt']!r}"
                                 )
                             error_message = ("child emitted buffered output before GEN: " + "; ".join(parts))[:512]
+                        # Recheck the original absolute monotonic deadline,
+                        # cancellation and service shutdown immediately before
+                        # GEN dispatch. The journal snapshot above can block on
+                        # a competing journal holder past the deadline, and the
+                        # cancellation lock alone cannot stop time.
+                        if outcome_state is None:
+                            if self.stop_event.is_set():
+                                stop_requested = True
+                            elif self.cancel_event.is_set():
+                                outcome_state = "cancelled"
+                                outcome_reason = "cancelled"
+                            elif time.monotonic() >= self.deadline_monotonic:
+                                outcome_state = "timed_out"
+                                outcome_reason = "deadline_exceeded"
                         if outcome_state is None:
                             try:
                                 line = format_gen(self.input_ids, self.max_new_tokens)

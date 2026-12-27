@@ -120,8 +120,18 @@ def run_chat_ui_edge(scenario: str, evidence_dir: Path | None = None) -> dict[st
                         assert fake_iq_processes() == []
                         result = {"edge": edge, "stdout": stdout, "stderr": stderr}
                     elif scenario == "stop":
+                        stop_ready = _wait_json_file(sync_dir / "ui_stop_ready.json", proc)
+                        # Wait for the test-only child acknowledgment that GEN was
+                        # consumed and no T has been emitted yet before UI Stop.
+                        wait_until(
+                            lambda: fixture.iq_gen_ack_file.is_file(),
+                            timeout=8.0,
+                            label="silent Stop child GEN acknowledgment before first T",
+                        )
+                        (sync_dir / "stop_go.json").write_text("{}\n", encoding="utf-8")
                         stop_done = _wait_json_file(sync_dir / "ui_stop_done.json", proc)
                         rid = stop_done["run_id"]
+                        assert stop_ready["run_id"] == rid
 
                         def cancelled_state() -> dict[str, Any] | None:
                             r = client.get(fixture.base_url + f"/chat/runs/{rid}", headers=fixture.headers())
@@ -136,7 +146,13 @@ def run_chat_ui_edge(scenario: str, evidence_dir: Path | None = None) -> dict[st
                         assert not final["complete"]
                         assert final["deltas"] == []
                         assert final["delivery_status"] in ("cancelled", "incomplete")
-                        assert all(entry["gen_count"] == 1 and entry["reaped"] for entry in ledger_entries(fixture.ledger_path))
+                        wait_until(
+                            lambda: len(ledger_entries(fixture.ledger_path)) >= 1,
+                            timeout=5.0,
+                            label="silent Stop ledger entry",
+                        )
+                        ledger = ledger_entries(fixture.ledger_path)
+                        assert len(ledger) == 1 and ledger[0]["gen_count"] == 1 and ledger[0]["reaped"] is True
                         wait_until(lambda: not fake_iq_processes(), timeout=5.0, label="silent Stop child reaped")
                         # Release barrier for the fresh admission requested by the browser.
                         (fixture.runtime_dir / "iq-test-barrier").write_text("release\n", encoding="utf-8")
@@ -158,6 +174,11 @@ def run_chat_ui_edge(scenario: str, evidence_dir: Path | None = None) -> dict[st
                         assert fresh_final["delivery_status"] == "complete"
                         assert [d["text"] for d in fresh_final["deltas"]] == ["Hello", " world"]
                         wait_until(lambda: not fake_iq_processes(), timeout=5.0, label="fresh child reaped")
+                        wait_until(
+                            lambda: len(ledger_entries(fixture.ledger_path)) >= 2,
+                            timeout=5.0,
+                            label="silent Stop fresh ledger entry",
+                        )
                         ledger = ledger_entries(fixture.ledger_path)
                         assert len(ledger) == 2 and all(entry["gen_count"] == 1 and entry["reaped"] for entry in ledger)
                         result = {

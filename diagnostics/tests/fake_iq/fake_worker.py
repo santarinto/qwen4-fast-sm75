@@ -30,6 +30,7 @@ MODES = {
 
 MODE = os.environ.get("Q4SM_FAKE_IQ_MODE", "normal")
 BARRIER_FILE = Path(os.environ.get("Q4SM_FAKE_IQ_BARRIER_FILE", "/nonexistent/iq-test-barrier"))
+GEN_ACK_FILE = os.environ.get("Q4SM_FAKE_IQ_GEN_ACK_FILE", "")
 CANCEL = False
 
 
@@ -75,6 +76,16 @@ def parse_gen(line: str) -> tuple[int, list[int]] | None:
     if any(value < 0 or value > 1_000_000_000 for value in ids):
         return None
     return int(parts[2]), ids
+
+
+def ack_gen_consumed() -> None:
+    """Test-only deterministic acknowledgment after consuming GEN, before first T."""
+    if not GEN_ACK_FILE:
+        return
+    try:
+        Path(GEN_ACK_FILE).write_text("gen-acked\n", encoding="utf-8")
+    except OSError:
+        pass
 
 
 def wait_barrier_or_cancel() -> bool:
@@ -156,6 +167,7 @@ def main() -> int:
             if parsed is None:
                 out(b"ERR bad_request\n")
                 continue
+            ack_gen_consumed()
             out(b"T 201\n")
             while True:
                 time.sleep(0.02)
@@ -164,6 +176,7 @@ def main() -> int:
             out(b"ERR bad_request\n")
             continue
         count, _input_ids = parsed
+        ack_gen_consumed()
         if MODE == "err":
             out(b"ERR injected_failure\n")
             continue

@@ -16,6 +16,7 @@ import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import anyio
 import httpx
@@ -24,6 +25,8 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 
 from diagnostics import models as m
 from diagnostics.adapters.iq_stdio.profile import offline_fake_iq_profile
+from diagnostics.adapters.iq_stdio.protocol import ReadyMessage
+from diagnostics.adapters.iq_stdio.transport import IqStdioTransport
 from diagnostics.auth import AuthState
 from diagnostics.chat import ChatBindingService, ChatFixtureContext
 from diagnostics.simulator import RunManager
@@ -1004,6 +1007,196 @@ class DuplicateTypedStartDigestRegressionTests(unittest.TestCase):
                 finally:
                     client.close()
 
+
+
+class ReadyDeadlineJournalContentionRegressionTests(unittest.TestCase):
+    def _run_ready_mode(self, mode: str) -> None:
+        with temp_workdir(f"q166-ready-{mode}-") as td:
+            runtime = td / "runtime"
+            runtime.mkdir(mode=0o700)
+            store = JournalStore(runtime)
+            profile = offline_fake_iq_profile(mode="normal")
+            manager = RunManager(store, iq_profile=profile)
+            service = ChatBindingService(
+                store,
+                manager,
+                profile,
+                deadline_ms=500,
+                worker_ledger_path=runtime / "ledger.jsonl",
+            )
+            data = chat_payload(f"ready gate {mode}", max_tokens=2)
+            arm = service.issue_arm(
+                "operator",
+                m.ChatArmRequest.model_validate(
+                    chat_arm_body(f"fox-ready-{mode}", data)
+                ),
+            )
+            orig_next = IqStdioTransport.next_message
+            orig_send = IqStdioTransport.send_line
+            ready = threading.Event()
+            release = threading.Event()
+            gen_offsets: list[float] = []
+            handle_box: dict[str, Any] = {}
+
+            def observe_ready(self: Any, *args: Any, **kwargs: Any) -> Any:
+                msg = orig_next(self, *args, **kwargs)
+                if isinstance(msg, ReadyMessage):
+                    ready.set()
+                    assert release.wait(3)
+                return msg
+
+            def trace_send(self: Any, line: str, *args: Any, **kwargs: Any) -> Any:
+                if line.startswith("GEN "):
+                    handle = handle_box.get("handle")
+                    if handle is not None:
+                        gen_offsets.append(
+                            round((time.monotonic() - handle.deadline_monotonic) * 1000, 2)
+                        )
+                return orig_send(self, line, *args, **kwargs)
+
+            try:
+                with patch.object(IqStdioTransport, "next_message", observe_ready), patch.object(
+                    IqStdioTransport, "send_line", trace_send
+                ):
+                    started = service.start_typed_chat(
+                        "operator",
+                        m.ChatStartRequest.model_validate(
+                            chat_start_body(
+                                f"fox-ready-{mode}", arm.arm_handle, data
+                            )
+                        ),
+                    )
+                    rid = started.binding.run_id
+                    handle = manager._workers[rid]
+                    handle_box["handle"] = handle
+                    self.assertTrue(ready.wait(2.0), "child READY before deadline")
+                    self.assertLessEqual(
+                        handle.deadline_monotonic - time.monotonic(), 0.8
+                    )
+                    if mode == "normal":
+                        release.set()
+                    elif mode == "cancel":
+                        ack = manager.cancel_run(
+                            m.RunCancelRequest(
+                                run_id=rid, request_id="ready-cancel"
+                            ),
+                            principal="operator",
+                        )
+                        self.assertEqual(ack.state, "cancelling")
+                        release.set()
+                    elif mode == "late-ready":
+                        time.sleep(
+                            max(0.0, handle.deadline_monotonic - time.monotonic())
+                            + 0.18
+                        )
+                        release.set()
+                    elif mode == "lock":
+                        # Competing actual journal lock holder delays the
+                        # snapshot until 180 ms past the original deadline.
+                        with store._lock:
+                            release.set()
+                            time.sleep(
+                                max(0.0, handle.deadline_monotonic - time.monotonic())
+                                + 0.18
+                            )
+                    else:
+                        raise AssertionError(f"unknown ready mode {mode}")
+                    handle.join(timeout=4.0)
+                    wait_until(
+                        lambda: bool(ledger_entries(runtime / "ledger.jsonl")),
+                        timeout=4.0,
+                        label=f"{mode} ledger",
+                    )
+                    record = ledger_entries(runtime / "ledger.jsonl")[0]
+                    snapshot = store.get_snapshot(rid)
+                    events = store.get_events(
+                        m.EventsReadRequest(
+                            run_id=rid, after="0", limit=64, wait_ms=0
+                        )
+                    ).model_dump(mode="json")
+                    terminals = _terminal_events(events)
+                    self.assertEqual(len(terminals), 1, mode)
+                    result = store.get_result(rid)
+                    self.assertTrue(record["reaped"], mode)
+                    self.assertTrue(record["spawned"], mode)
+                    self.assertEqual(fake_iq_processes(), [], mode)
+                    if mode == "normal":
+                        self.assertEqual(snapshot.state, "succeeded")
+                        self.assertEqual(record["gen_count"], 1)
+                        self.assertEqual(terminals[0]["payload"]["state"], "succeeded")
+                        self.assertEqual(result.result.output_ids, [201, 202])  # type: ignore[union-attr]
+                    else:
+                        expected_state = (
+                            "cancelled" if mode == "cancel" else "timed_out"
+                        )
+                        self.assertEqual(snapshot.state, expected_state, mode)
+                        self.assertEqual(gen_offsets, [], mode)
+                        self.assertEqual(record["gen_count"], 0, mode)
+                        self.assertFalse(
+                            any(
+                                line.startswith("GEN ")
+                                for line in record["sent_lines"]
+                            ),
+                            mode,
+                        )
+                        self.assertEqual(
+                            terminals[0]["payload"]["state"], expected_state, mode
+                        )
+                        self.assertEqual(result.result.output_ids, [])  # type: ignore[union-attr]
+                if mode == "lock":
+                    # Slot is reusable: fresh admission after timed_out runs normal.
+                    fresh_data = chat_payload("fresh after lock", max_tokens=2)
+                    arm2 = service.issue_arm(
+                        "operator",
+                        m.ChatArmRequest.model_validate(
+                            chat_arm_body("fox-ready-fresh", fresh_data)
+                        ),
+                    )
+                    fresh = service.start_typed_chat(
+                        "operator",
+                        m.ChatStartRequest.model_validate(
+                            chat_start_body(
+                                "fox-ready-fresh", arm2.arm_handle, fresh_data
+                            )
+                        ),
+                    )
+                    fresh_rid = fresh.binding.run_id
+                    self.assertNotEqual(fresh_rid, rid)
+                    fresh_snap = wait_until(
+                        lambda: (
+                            lambda snap: snap if snap.terminal else None
+                        )(store.get_snapshot(fresh_rid)),
+                        timeout=4.0,
+                        label="fresh admission terminal",
+                    )
+                    self.assertEqual(fresh_snap.state, "succeeded")
+                    fresh_result = store.get_result(fresh_rid)
+                    self.assertEqual(fresh_result.result.output_ids, [201, 202])  # type: ignore[union-attr]
+                    wait_until(
+                        lambda: len(ledger_entries(runtime / "ledger.jsonl")) >= 2,
+                        timeout=4.0,
+                        label="fresh ledger",
+                    )
+                    fresh_record = ledger_entries(runtime / "ledger.jsonl")[1]
+                    self.assertEqual(fresh_record["gen_count"], 1)
+                    self.assertTrue(fresh_record["reaped"])
+                    self.assertEqual(fake_iq_processes(), [])
+            finally:
+                release.set()
+                manager.shutdown()
+                service.shutdown()
+                store.close()
+            self.assertEqual(fake_iq_processes(), [])
+
+    def test_ready_deadline_contention_two_trials_zero_gen_reap_and_fresh_admission(self) -> None:
+        for trial in range(2):
+            with self.subTest(trial=trial):
+                self._run_ready_mode("lock")
+
+    def test_ready_controls_normal_cancel_and_late_ready(self) -> None:
+        for mode in ("normal", "cancel", "late-ready"):
+            with self.subTest(mode=mode):
+                self._run_ready_mode(mode)
 
 if __name__ == "__main__":
     unittest.main()

@@ -82,6 +82,8 @@ if (scenario === 'nosignal') {
   await waitFor(`(() => { const a = [...document.querySelectorAll('.msg.assistant')].at(-1); const b = a?.querySelector('.profile-binding'); return window.__qwen4.state.stream !== null && b && b.dataset.runId && !document.querySelector('#stopBtn').hidden; })()`, 12000, 'worker held before token with explicit Stop visible');
   const held = await evalJs(`(() => { const a = [...document.querySelectorAll('.msg.assistant')].at(-1); const b = a.querySelector('.profile-binding'); return { run_id: b.dataset.runId, chat_id: b.dataset.chatId, request_id: b.dataset.requestId, delivery: b.dataset.delivery, text: a.querySelector('.assistant-body')?.textContent || '' }; })()`);
   check(held.text === '', 'no token T is rendered while silent barrier holds');
+  writeJson(path.join(syncDir, 'ui_stop_ready.json'), { run_id: held.run_id, chat_id: held.chat_id, request_id: held.request_id });
+  await waitJson(path.join(syncDir, 'stop_go.json'), 20000);
   check(await click('#stopBtn'), 'explicit Stop button clickable while silent');
   await waitFor(`window.__qwen4.state.stream === null`, 10000, 'silent Stop terminates foreground stream promptly');
   await waitFor(`(() => { const a = [...document.querySelectorAll('.msg.assistant')].at(-1); const b = a?.querySelector('.profile-binding'); return b && b.dataset.delivery === 'incomplete' && Boolean(a.querySelector('[data-testid="delivery-incomplete"]')); })()`, 6000, 'UI labels silent Stop delivery incomplete, never complete');
