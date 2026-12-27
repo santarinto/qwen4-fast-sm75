@@ -10,7 +10,7 @@ from . import models as m
 from .chat import chat_payload_sha256
 from .client import DiagnosticsClient
 from .errors import ServiceError
-from .jsonutil import canonical_json_dumps
+from .jsonutil import StrictJsonError, canonical_json_dumps, strict_json_loads
 from .models import RequestId
 
 
@@ -131,6 +131,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat_read.add_argument("run_id")
     p_chat_read.add_argument("--after", default="0")
     p_chat_read.add_argument("--limit", type=int, default=64)
+
+    p_artifact_import = sub.add_parser("artifact-import", help="import one bounded recorded-evidence manifest")
+    p_artifact_import.add_argument("--manifest", required=True, help="local JSON manifest path (bytes are read by this client only)")
+
+    p_artifacts_list = sub.add_parser("artifacts-list", help="list principal-scoped imported artifacts")
+    p_artifacts_list.add_argument("--format", choices=["q92.records.v1", "q92.fp32_rows.v1", "q4lg.v1", "replay.v1", "public_log.v1"], default=None)
+    p_artifacts_list.add_argument("--cursor", default="0")
+    p_artifacts_list.add_argument("--limit", type=int, default=20)
+
+    p_artifact_read = sub.add_parser("artifact-read", help="read artifact metadata and optional bounded byte range")
+    p_artifact_read.add_argument("artifact_id")
+    p_artifact_read.add_argument("--part", default=None)
+    p_artifact_read.add_argument("--offset", default="0")
+    p_artifact_read.add_argument("--length", type=int, default=None)
     return parser
 
 
@@ -227,6 +241,27 @@ def main(argv: list[str] | None = None) -> int:
             _emit(client.chat_start({**payload, "request_id": args.request_id, "arm_handle": args.arm_handle}))
         elif args.command == "chat-read":
             _emit(client.chat_read(args.run_id, after=args.after, limit=args.limit))
+        elif args.command == "artifact-import":
+            try:
+                raw_manifest = Path(args.manifest).read_bytes()
+                manifest = strict_json_loads(raw_manifest)
+            except StrictJsonError as exc:
+                raise ServiceError(400, "invalid_json", f"manifest JSON parse failed: {exc}") from exc
+            except OSError as exc:
+                raise ServiceError(400, "invalid_arguments", f"manifest file could not be read: {type(exc).__name__}") from exc
+            _emit(client.artifact_import(manifest))
+        elif args.command == "artifacts-list":
+            payload: dict[str, Any] = {"cursor": args.cursor, "limit": args.limit}
+            if args.format is not None:
+                payload["format"] = args.format
+            _emit(client.artifacts_list(**payload))
+        elif args.command == "artifact-read":
+            kwargs: dict[str, Any] = {"offset": args.offset}
+            if args.part is not None:
+                kwargs["part"] = args.part
+            if args.length is not None:
+                kwargs["length"] = args.length
+            _emit(client.artifact_read(args.artifact_id, **kwargs))
         else:
             parser.error("unknown command")
         return 0

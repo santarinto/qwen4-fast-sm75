@@ -119,7 +119,7 @@ def run_browser_iq_handshake(evidence_dir: Path | None = None) -> dict[str, Any]
                             transcript["initialize"] = init.model_dump(mode="json", by_alias=True)
                             listed = await session.list_tools()
                             transcript["tools"] = [tool.name for tool in listed.tools]
-                            assert len(transcript["tools"]) == 10
+                            assert len(transcript["tools"]) == 13
                             caps = await session.call_tool("diag_v1_capabilities", {})
                             transcript["calls"].append(_call_record("diag_v1_capabilities", {}, caps))
                             assert not caps.isError and caps.structuredContent is not None

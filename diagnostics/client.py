@@ -243,6 +243,15 @@ class DiagnosticsClient:
     def chat_read(self, run_id: str, **kwargs: Any) -> m.ChatRunReadResponse:
         return self.call("chat_read", {"run_id": run_id, **kwargs})
 
+    def artifact_import(self, request: dict[str, Any]) -> m.ArtifactRecord:
+        return self.call("artifact_import", request)
+
+    def artifacts_list(self, **kwargs: Any) -> m.ArtifactPage:
+        return self.call("artifacts_list", kwargs)
+
+    def artifact_read(self, artifact_id: str, **kwargs: Any) -> m.ArtifactReadResponse:
+        return self.call("artifact_read", {"artifact_id": artifact_id, **kwargs})
+
 
 def capability_without_service(runtime_dir: Path | None = None) -> m.Capabilities:
     """Static registry capabilities helper for offline contract inspection only."""

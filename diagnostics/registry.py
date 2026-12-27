@@ -188,6 +188,44 @@ OPERATIONS: tuple[Operation, ...] = (
             "finish reason and bounded reply delta replay by cursor."
         ),
     ),
+    Operation(
+        name="artifact_import",
+        method="POST",
+        path="/artifacts",
+        input_model=m.ArtifactImportRequest,
+        output_type=m.ArtifactRecord,
+        success_status=201,
+        description=(
+            "Import one bounded recorded-evidence manifest into a distinct immutable "
+            "artifact namespace with original SHA-256 verification, typed metadata "
+            "and private principal-scoped retention. No live run is created."
+        ),
+    ),
+    Operation(
+        name="artifacts_list",
+        method="GET",
+        path="/artifacts",
+        input_model=m.ArtifactsListRequest,
+        output_type=m.ArtifactPage,
+        query_params=("format", "cursor", "limit"),
+        description=(
+            "List principal-scoped imported evidence artifacts with source digest, "
+            "format, coverage and explicit missing evidence."
+        ),
+    ),
+    Operation(
+        name="artifact_read",
+        method="GET",
+        path="/artifacts/{artifact_id}",
+        input_model=m.ArtifactReadRequest,
+        output_type=m.ArtifactReadResponse,
+        path_params=("artifact_id",),
+        query_params=("part", "offset", "length"),
+        description=(
+            "Read imported artifact metadata and optionally one bounded 32 KiB "
+            "base64 byte range with exact offset, length, total and original digest."
+        ),
+    ),
 )
 
 OPERATION_BY_NAME = {op.name: op for op in OPERATIONS}
@@ -291,10 +329,6 @@ def capabilities(iq_profile: Any | None = None, chat_profile: Any | None = None)
                 reason="offline slice denies engine/worker launch; only immutable simulated fixture is enabled",
             ),
             m.UnavailableFeature(
-                feature="imports",
-                reason="Q4SM-158 owns bounded byte import and artifact reads",
-            ),
-            m.UnavailableFeature(
                 feature="compare",
                 reason="Q4SM-160 owns typed comparison",
             ),
@@ -325,10 +359,6 @@ def capabilities(iq_profile: Any | None = None, chat_profile: Any | None = None)
                     "real IQ stdio worker requires an immutable reviewed local "
                     "profile and an external approval capability; no real launch path exists"
                 ),
-            ),
-            m.UnavailableFeature(
-                feature="imports",
-                reason="Q4SM-158 owns bounded byte import and artifact reads",
             ),
             m.UnavailableFeature(
                 feature="compare",
@@ -386,6 +416,17 @@ def capabilities(iq_profile: Any | None = None, chat_profile: Any | None = None)
             ),
             iq_adapter,
             chat_adapter,
+            m.AdapterInfo(
+                adapter="recorded_evidence_import",
+                version="1.0.0",
+                available=True,
+                reason=(
+                    "bounded local manifest import (<=8 parts, <=2 MiB decoded, <=3 MiB "
+                    "encoded request, <=32 KiB byte ranges); private read-only artifacts, "
+                    "never a live run"
+                ),
+                presets=list(get_args(m.ArtifactFormat)),
+            ),
             m.AdapterInfo(
                 adapter="muse_glimmer_1_5",
                 version="research-only",

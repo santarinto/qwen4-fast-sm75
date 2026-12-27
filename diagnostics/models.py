@@ -6,7 +6,7 @@ from these models in diagnostics.registry.
 from __future__ import annotations
 
 import hashlib
-from typing import Annotated, Literal, Union
+from typing import Annotated, Any, Literal, Union
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
@@ -194,6 +194,13 @@ class ServiceLimits(StrictModel):
     subscriber_stall_timeout_ms: int = 2000
     heartbeat_ms: int = 5000
     max_request_bytes: int = 16 * 1024
+    max_import_parts: int = 8
+    max_import_decoded_bytes: int = 2 * 1024 * 1024
+    max_import_request_bytes: int = 3 * 1024 * 1024
+    max_import_metadata_bytes: int = 64 * 1024
+    max_import_range_bytes: int = 32 * 1024
+    max_artifacts_per_principal: int = 8
+    max_artifact_bytes_per_principal: int = 16 * 1024 * 1024
 
 
 class RunLimits(StrictModel):
@@ -874,3 +881,333 @@ class ChatRunReadResponse(StrictModel):
     deltas: list[ChatReplyDelta] = Field(default_factory=list)
     next_cursor: NonNegIntStr
     complete: bool
+
+# ---------------------------------------------------------------------------
+# Q4SM-158 recorded evidence artifacts (distinct immutable namespace)
+# ---------------------------------------------------------------------------
+
+IMPORT_MANIFEST_VERSION = "q4sm.import.v1"
+
+ArtifactId = Annotated[str, StringConstraints(pattern=r"^art_[0-9a-f]{16}$")]
+ArtifactRole = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_-]{0,63}$")]
+ArtifactPartFormat = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$")]
+ArtifactFormat = Literal[
+    "q92.records.v1",
+    "q92.fp32_rows.v1",
+    "q4lg.v1",
+    "replay.v1",
+    "public_log.v1",
+]
+ArtifactSourceKind = Literal[
+    "measured",
+    "synthetic",
+    "public_fixture",
+    "replay",
+    "declared",
+    "unknown",
+]
+ArtifactDtype = Literal["float32", "float16", "uint32", "json", "utf8", "bytes"]
+
+
+class ArtifactSource(StrictModel):
+    kind: ArtifactSourceKind
+    label: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def _safe_label(self) -> "ArtifactSource":
+        label = self.label
+        if label is not None:
+            if (
+                any(ch in label for ch in ("/", "\\", ":", "<", ">"))
+                or ".." in label
+                or label.startswith(".")
+                or any(ord(ch) < 32 for ch in label)
+            ):
+                raise ValueError("source label must be a safe basename without path, URL or markup syntax")
+        return self
+
+
+class ArtifactExcerpt(StrictModel):
+    start_offset: NonNegIntStr
+    end_offset: NonNegIntStr
+    parent_total_bytes: NonNegIntStr
+    parent_sha256: Sha256
+
+    @model_validator(mode="after")
+    def _bounded(self) -> "ArtifactExcerpt":
+        start = int(self.start_offset)
+        end = int(self.end_offset)
+        total = int(self.parent_total_bytes)
+        if end < start or end > total:
+            raise ValueError("excerpt offsets must satisfy 0 <= start <= end <= parent_total_bytes")
+        return self
+
+
+class ArtifactMapping(StrictModel):
+    semantic: str = Field(min_length=1, max_length=64)
+    mode: str = Field(min_length=1, max_length=64)
+    layer: int = Field(ge=0, le=1024)
+    row_count: int = Field(ge=1, le=1024)
+    positions: list[int] = Field(min_length=1, max_length=1024)
+    includes_last_layer_gather: bool
+
+    @model_validator(mode="after")
+    def _mapping_consistent(self) -> "ArtifactMapping":
+        if len(self.positions) != self.row_count:
+            raise ValueError("mapping positions length must equal row_count")
+        if any((not isinstance(p, int) or isinstance(p, bool) or p < 0 or p > 1_000_000) for p in self.positions):
+            raise ValueError("mapping positions must be bounded non-negative integers")
+        if len(set(self.positions)) != len(self.positions):
+            raise ValueError("mapping positions must be unique")
+        return self
+
+
+class ArtifactPartInput(StrictModel):
+    role: ArtifactRole
+    format: ArtifactPartFormat
+    length: int = Field(ge=0)
+    sha256: Sha256
+    base64: str
+    source: ArtifactSource | None = None
+    shape: list[int] | None = Field(default=None, max_length=4)
+    dtype: ArtifactDtype | None = None
+    endian: Literal["little", "big"] | None = None
+    history: list[int] | None = Field(default=None, max_length=4096)
+    position: int | None = Field(default=None, ge=0, le=1_000_000)
+    mapping: ArtifactMapping | None = None
+    excerpt: ArtifactExcerpt | None = None
+
+    @model_validator(mode="after")
+    def _bounded_part_metadata(self) -> "ArtifactPartInput":
+        if self.shape is not None:
+            if any((not isinstance(d, int) or isinstance(d, bool) or d < 0 or d > 10_000_000) for d in self.shape):
+                raise ValueError("shape dimensions must be bounded non-negative integers")
+        if self.history is not None:
+            if any((not isinstance(t, int) or isinstance(t, bool) or t < 0 or t > 1_000_000_000) for t in self.history):
+                raise ValueError("history entries must be bounded non-negative token IDs")
+        return self
+
+
+class ArtifactImportRequest(StrictModel):
+    request_id: RequestId
+    manifest_version: Literal["q4sm.import.v1"] = IMPORT_MANIFEST_VERSION
+    format: ArtifactFormat
+    source: ArtifactSource
+    parts: list[ArtifactPartInput] = Field(min_length=1, max_length=8)
+
+    @model_validator(mode="after")
+    def _unique_roles(self) -> "ArtifactImportRequest":
+        roles = [part.role for part in self.parts]
+        if len(set(roles)) != len(roles):
+            raise ValueError("manifest parts must use unique roles")
+        return self
+
+
+class ArtifactPartSummary(StrictModel):
+    role: ArtifactRole
+    format: ArtifactPartFormat
+    length: NonNegIntStr
+    sha256: Sha256
+    source: ArtifactSource | None = None
+    shape: list[int] | None = None
+    dtype: ArtifactDtype | None = None
+    endian: Literal["little", "big"] | None = None
+    history: list[int] | None = None
+    position: int | None = None
+    mapping: ArtifactMapping | None = None
+    excerpt: ArtifactExcerpt | None = None
+
+
+DeclaredPromptProvenance = Literal["declared by sidecar, identity unverified"]
+
+
+class ArtifactPromptBinding(StrictModel):
+    mode: Literal["A", "B"]
+    input_ids: list[int]
+    provenance: DeclaredPromptProvenance = "declared by sidecar, identity unverified"
+    identity_verified: Literal[False] = False
+
+
+class ArtifactRecordRow(StrictModel):
+    index: int = Field(ge=0)
+    mode: Literal["A", "B"]
+    phase: Literal["cold", "gate", "warmup", "measure"]
+    input_count: int = Field(ge=0)
+    input_ids: list[int] | None = None
+    input_ids_provenance: DeclaredPromptProvenance | None = None
+    output_count: int = Field(ge=0)
+    output_ids: list[int]
+    ttft_ns: NonNegIntStr
+    decode_ns: NonNegIntStr
+    wall_ns: NonNegIntStr
+    before: list[int]
+    after: list[int]
+    prefill_tps: float | None = None
+    decode_tps: float | None = None
+    breakdown: dict[str, Any] | None = None
+
+
+class ArtifactQ92Records(StrictModel):
+    n: str
+    order: str
+    kind: str
+    process_ns: NonNegIntStr
+    model_ns: NonNegIntStr
+    init_ns: NonNegIntStr
+    cold_first_ns: NonNegIntStr
+    cold_wall_ns: NonNegIntStr
+    sidecar_bound: bool
+    prompt_input_ids_provenance: DeclaredPromptProvenance | None = None
+    prompts: list[ArtifactPromptBinding] = Field(default_factory=list)
+    rows: list[ArtifactRecordRow]
+
+
+class ArtifactRawFp32Row(StrictModel):
+    position: int = Field(ge=0)
+    row_index: int = Field(ge=0)
+    offset: NonNegIntStr
+    length: NonNegIntStr
+    sha256: Sha256
+
+
+class ArtifactRawFp32Rows(StrictModel):
+    shape: list[int]
+    dtype: Literal["float32"]
+    endian: Literal["little"]
+    row_count: int
+    width: int
+    row_bytes: NonNegIntStr
+    mapping: ArtifactMapping
+    history: list[int] | None = None
+    rows: list[ArtifactRawFp32Row]
+
+
+class ArtifactQ4lgValue(StrictModel):
+    row_index: int = Field(ge=0)
+    column_index: int = Field(ge=0)
+    bits_hex: str = Field(pattern=r"^[0-9a-f]{4}$")
+    value: float
+    signed_zero: bool
+
+
+class ArtifactQ4lg(StrictModel):
+    magic: Literal["Q4LG"]
+    magic_uint32: int
+    rows: int
+    vocab_size: int
+    width: Literal[16]
+    exact_length: NonNegIntStr
+    values: list[ArtifactQ4lgValue]
+
+
+class ArtifactReplay(StrictModel):
+    run_id: RunId
+    request_id: RequestId
+    event_count: int
+    token_ids: list[int]
+    output_ids: list[int]
+    state: TerminalState
+    synthetic: Literal[True] = True
+    evidence_source: Literal["simulated"] = "simulated"
+    events: list[AnyEvent]
+    result: ReadyResult
+
+
+class ArtifactLogRow(StrictModel):
+    line_index: int = Field(ge=0)
+    prompt_tokens: int = Field(ge=0)
+    completion_tokens: int = Field(ge=0)
+    prefill_tok_s: str
+    decode_tok_s: str
+    accept: str
+    finish_reason: str
+
+
+class ArtifactPublicLog(StrictModel):
+    schema_name: Literal["qwen4_fast.log_excerpt.v1"]
+    label: str
+    provenance_kind: Literal["offline-fixture"]
+    source_file: str
+    excerpt_sha256: Sha256
+    parent_log_sha256: Sha256
+    notes: list[str]
+    rows: list[ArtifactLogRow]
+
+
+class ArtifactMetadata(StrictModel):
+    q92_records: ArtifactQ92Records | None = None
+    q92_fp32_rows: ArtifactRawFp32Rows | None = None
+    q4lg: ArtifactQ4lg | None = None
+    replay: ArtifactReplay | None = None
+    public_log: ArtifactPublicLog | None = None
+    notes: list[str] = Field(default_factory=list)
+
+
+class ArtifactCoverage(StrictModel):
+    summary: str
+    rows: int = Field(default=0, ge=0)
+    events: int = Field(default=0, ge=0)
+    tokens: int = Field(default=0, ge=0)
+    positions: list[int] = Field(default_factory=list)
+    output_ids: list[int] = Field(default_factory=list)
+    fields: list[str] = Field(default_factory=list)
+
+
+class ArtifactRecord(StrictModel):
+    schema_version: Literal["diag.v1"] = SCHEMA_VERSION
+    artifact_id: ArtifactId
+    artifact_type: Literal["imported_evidence"] = "imported_evidence"
+    format: ArtifactFormat
+    manifest_version: Literal["q4sm.import.v1"] = IMPORT_MANIFEST_VERSION
+    request_id: RequestId
+    created_at: str
+    original_sha256: Sha256
+    manifest_sha256: Sha256
+    total_bytes: NonNegIntStr
+    source: ArtifactSource
+    parts: list[ArtifactPartSummary]
+    coverage: ArtifactCoverage
+    missing: list[MissingField]
+    metadata: ArtifactMetadata
+
+
+class ArtifactsListRequest(StrictModel):
+    format: ArtifactFormat | None = None
+    cursor: NonNegIntStr = "0"
+    limit: int = Field(default=20, ge=1, le=100)
+
+
+class ArtifactPage(StrictModel):
+    items: list[ArtifactRecord]
+    total: int = Field(ge=0)
+    next_cursor: NonNegIntStr | None = None
+
+
+class ArtifactReadRequest(StrictModel):
+    artifact_id: ArtifactId
+    part: ArtifactRole | None = None
+    offset: NonNegIntStr = "0"
+    length: int | None = Field(default=None, ge=1, le=32 * 1024)
+
+    @model_validator(mode="after")
+    def _range_shape(self) -> "ArtifactReadRequest":
+        if self.length is None and (self.part is not None or self.offset != "0"):
+            raise ValueError("artifact_read range requires length when part or offset is provided")
+        return self
+
+
+class ArtifactByteRange(StrictModel):
+    part_role: ArtifactRole
+    offset: NonNegIntStr
+    length: NonNegIntStr
+    total_bytes: NonNegIntStr
+    original_sha256: Sha256
+    part_sha256: Sha256
+    range_sha256: Sha256
+    encoding: Literal["base64"] = "base64"
+    data_base64: str
+
+
+class ArtifactReadResponse(StrictModel):
+    artifact: ArtifactRecord
+    range: ArtifactByteRange | None = None

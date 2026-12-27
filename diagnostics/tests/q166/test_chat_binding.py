@@ -212,6 +212,9 @@ class ProtocolAuthAndScopeTests(unittest.TestCase):
                             "chat_arm",
                             "chat_start",
                             "chat_read",
+                            "artifact_import",
+                            "artifacts_list",
+                            "artifact_read",
                         ],
                     )
                     adapters = {a["adapter"]: a for a in cap_data["adapters"]}
@@ -1465,6 +1468,9 @@ class ClientParityTests(unittest.TestCase):
                                         "diag_v1_chat_arm",
                                         "diag_v1_chat_start",
                                         "diag_v1_chat_read",
+                                        "diag_v1_artifact_import",
+                                        "diag_v1_artifacts_list",
+                                        "diag_v1_artifact_read",
                                     ],
                                 )
                                 out["tool_names"] = names

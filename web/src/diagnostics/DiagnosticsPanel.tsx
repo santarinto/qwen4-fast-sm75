@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  ArtifactByteRange,
+  ArtifactImportRequest,
+  ArtifactReadResponse,
+  ArtifactRecord,
+  ArtifactsListRequest,
+  ArtifactSource,
   Capabilities,
   ChatRunReadResponse,
   EventPage,
@@ -11,6 +17,7 @@ import type {
   RunSummary,
   CancelRequestBody,
 } from './generated';
+import { sha256HexBytes } from '../diagnostics';
 import {
   DiagnosticClient,
   DiagnosticsApiError,
@@ -21,6 +28,8 @@ import {
 
 type AnyEvent = EventPage['items'][number];
 type TokenEventLike = Extract<AnyEvent, { kind: 'token' }>;
+type ArtifactFormat = ArtifactImportRequest['format'];
+type ArtifactSourceKind = ArtifactSource['kind'];
 
 interface PageMeta {
   low_seq: string;
@@ -175,6 +184,153 @@ function expectedMatchText(
   ].join(' · ');
 }
 
+
+const IMPORT_FORMAT_OPTIONS: Array<{
+  value: ArtifactFormat;
+  label: string;
+  primaryRole: string;
+  primaryPartFormat: string;
+  defaultSourceKind: ArtifactSourceKind;
+  hasSidecar?: boolean;
+  rawFp32?: boolean;
+}> = [
+  {
+    value: 'q92.records.v1',
+    label: 'Q92 9-diag recording (records.json)',
+    primaryRole: 'records',
+    primaryPartFormat: 'q92.records.json.v1',
+    defaultSourceKind: 'measured',
+    hasSidecar: true,
+  },
+  {
+    value: 'q92.fp32_rows.v1',
+    label: 'Q92 declared raw FP32 rows',
+    primaryRole: 'raw_fp32',
+    primaryPartFormat: 'q92.fp32_rows.bin.v1',
+    defaultSourceKind: 'measured',
+    rawFp32: true,
+  },
+  {
+    value: 'q4lg.v1',
+    label: 'Q4LG FP16 logits',
+    primaryRole: 'q4lg',
+    primaryPartFormat: 'q4lg.bin.v1',
+    defaultSourceKind: 'synthetic',
+  },
+  {
+    value: 'replay.v1',
+    label: 'v1 replay envelope (events/result)',
+    primaryRole: 'replay',
+    primaryPartFormat: 'q4sm.replay.json.v1',
+    defaultSourceKind: 'replay',
+  },
+  {
+    value: 'public_log.v1',
+    label: 'Public gen-log excerpt',
+    primaryRole: 'public_log',
+    primaryPartFormat: 'qwen4_fast.log_excerpt.v1',
+    defaultSourceKind: 'public_fixture',
+  },
+];
+
+const SOURCE_KIND_OPTIONS: ArtifactSourceKind[] = [
+  'measured',
+  'synthetic',
+  'public_fixture',
+  'replay',
+  'declared',
+  'unknown',
+];
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(value: string): Uint8Array {
+  const binary = atob(value);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+function bytesToHex(bytes: Uint8Array, limit = 128): string {
+  const shown = bytes.subarray(0, Math.min(bytes.length, limit));
+  const hex = Array.from(shown)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join(' ');
+  return bytes.length > shown.length ? `${hex} … (${bytes.length} bytes; preview limited to ${limit})` : hex;
+}
+
+function safeSourceLabel(name: string): string | undefined {
+  const trimmed = name.trim();
+  if (
+    trimmed.length > 0 &&
+    trimmed.length <= 128 &&
+    !/[\/:<>]/.test(trimmed) &&
+    !trimmed.includes('..') &&
+    !trimmed.startsWith('.')
+  ) {
+    return trimmed;
+  }
+  return undefined;
+}
+
+function artifactPreviewData(record: ArtifactRecord): string {
+  const meta = record.metadata;
+  if (meta.q92_records) {
+    const rows = meta.q92_records.rows
+      .map(
+        (row) =>
+          `row ${row.index} · ${row.mode}/${row.phase} · inputs (measured) ${row.input_count} · outputs (measured) ${row.output_count} [${row.output_ids.join(', ')}] · ttft ${row.ttft_ns} ns · decode ${row.decode_ns} ns · wall ${row.wall_ns} ns` +
+          (row.input_ids
+            ? ` · input_ids (${row.input_ids_provenance ?? 'declared by sidecar, identity unverified'}) [${row.input_ids.join(', ')}]`
+            : ' · input_ids unknown (no sidecar)'),
+      )
+      .join('\n');
+    return `${rows}\nsummary: n=${meta.q92_records.n} order=${meta.q92_records.order} kind=${meta.q92_records.kind} sidecar=${String(meta.q92_records.sidecar_bound)} prompt_input_ids_provenance=${meta.q92_records.prompt_input_ids_provenance ?? 'none'}`;
+  }
+  if (meta.q92_fp32_rows) {
+    const raw = meta.q92_fp32_rows;
+    return `shape=[${raw.shape.join(', ')}] dtype=${raw.dtype} endian=${raw.endian} mapping=${raw.mapping.semantic}/${raw.mapping.mode}/layer=${raw.mapping.layer} rows=${raw.row_count} width=${raw.width}\n` +
+      raw.rows
+        .map(
+          (row) =>
+            `position ${row.position} · row ${row.row_index} · offset ${row.offset} len ${row.length} sha256 ${row.sha256}`,
+        )
+        .join('\n');
+  }
+  if (meta.q4lg) {
+    return `Q4LG rows=${meta.q4lg.rows} vocab=${meta.q4lg.vocab_size} width=${meta.q4lg.width} bytes=${meta.q4lg.exact_length}\n` +
+      meta.q4lg.values
+        .map(
+          (v) =>
+            `[${v.row_index},${v.column_index}] bits=0x${v.bits_hex} value=${String(v.value)}${v.signed_zero ? ' (signed zero)' : ''}`,
+        )
+        .join('\n');
+  }
+  if (meta.replay) {
+    return `replay run=${meta.replay.run_id} request=${meta.replay.request_id} state=${meta.replay.state} synthetic=${String(meta.replay.synthetic)} events=${meta.replay.event_count} output_ids=[${meta.replay.output_ids.join(', ')}]\n` +
+      meta.replay.events
+        .map((e) => `seq ${e.seq} · ${e.kind} · ${e.phase} · ${e.observed_ns} ns`)
+        .join('\n');
+  }
+  if (meta.public_log) {
+    return `public log schema=${meta.public_log.schema_name} label=${meta.public_log.label} source=${meta.public_log.source_file} excerpt=${meta.public_log.excerpt_sha256} parent=${meta.public_log.parent_log_sha256}\n` +
+      meta.public_log.rows
+        .map(
+          (row) =>
+            `line ${row.line_index} · prompt=${row.prompt_tokens} comp=${row.completion_tokens} prefill=${row.prefill_tok_s} tok/s decode=${row.decode_tok_s} tok/s accept=${row.accept}x finish=${row.finish_reason}`,
+        )
+        .join('\n');
+  }
+  return 'Imported evidence metadata only; no format-specific rows.';
+}
+
 let uiCounter = 0;
 function nextUiRequestId(prefix: string): string {
   uiCounter += 1;
@@ -265,6 +421,33 @@ export default function DiagnosticsPanel({
   const [chatReadMissing, setChatReadMissing] = useState(false);
   const [inspectTarget, setInspectTarget] = useState<ExpectedBindingTarget | null>(null);
   const [bindingMismatch, setBindingMismatch] = useState(false);
+  const [artifacts, setArtifacts] = useState<ArtifactRecord[]>([]);
+  const [artifactListError, setArtifactListError] = useState<string | null>(null);
+  const [artifactFormat, setArtifactFormat] = useState<ArtifactFormat>('q92.records.v1');
+  const [artifactSourceKind, setArtifactSourceKind] = useState<ArtifactSourceKind>('measured');
+  const [artifactFile, setArtifactFile] = useState<File | null>(null);
+  const [artifactBytes, setArtifactBytes] = useState<Uint8Array | null>(null);
+  const [artifactSha, setArtifactSha] = useState('');
+  const [artifactSidecarFile, setArtifactSidecarFile] = useState<File | null>(null);
+  const [artifactSidecarBytes, setArtifactSidecarBytes] = useState<Uint8Array | null>(null);
+  const [artifactSidecarSha, setArtifactSidecarSha] = useState('');
+  const [artifactRawShape, setArtifactRawShape] = useState('');
+  const [artifactRawSemantic, setArtifactRawSemantic] = useState('');
+  const [artifactRawMode, setArtifactRawMode] = useState('');
+  const [artifactRawLayer, setArtifactRawLayer] = useState('');
+  const [artifactRawPositions, setArtifactRawPositions] = useState('');
+  const [artifactRawGather, setArtifactRawGather] = useState(false);
+  const [artifactImportBusy, setArtifactImportBusy] = useState(false);
+  const [artifactImportError, setArtifactImportError] = useState<string | null>(null);
+  const [artifactNotice, setArtifactNotice] = useState<string | null>(null);
+  const [selectedArtifact, setSelectedArtifact] = useState<ArtifactRecord | null>(null);
+  const [artifactReadResult, setArtifactReadResult] = useState<ArtifactReadResponse | null>(null);
+  const [artifactRangePart, setArtifactRangePart] = useState('');
+  const [artifactRangeOffset, setArtifactRangeOffset] = useState('0');
+  const [artifactRangeLength, setArtifactRangeLength] = useState('16');
+  const [artifactRangeBusy, setArtifactRangeBusy] = useState(false);
+  const [artifactRangeError, setArtifactRangeError] = useState<string | null>(null);
+  const [selectedArtifactRow, setSelectedArtifactRow] = useState<number | null>(null);
 
   const activeRef = useRef(active);
   activeRef.current = active;
@@ -281,6 +464,10 @@ export default function DiagnosticsPanel({
   const bootGenRef = useRef(0);
   const focusNonceRef = useRef(-1);
   const appliedFocusKeyRef = useRef('');
+  const artifactPreviewGenRef = useRef(0);
+  const artifactSelectionGenRef = useRef(0);
+  const artifactRangeRequestGenRef = useRef(0);
+  const artifactRangeAbortRef = useRef<AbortController | null>(null);
   const liveControllersRef = useRef<Set<AbortController>>(new Set());
   const runsQueueRef = useRef<{ gen: number; tail: Promise<void> }>({
     gen: 0,
@@ -876,6 +1063,47 @@ export default function DiagnosticsPanel({
     trackController,
   ]);
 
+  useEffect(() => {
+    if (!active || !sessionReady) return undefined;
+    const effectGen = mountGenRef.current;
+    let stopped = false;
+    let timer = 0;
+    let inFlight: AbortController | null = null;
+    const schedule = (delay: number) => {
+      if (!stopped) timer = window.setTimeout(() => void tick(), delay);
+    };
+    const tick = async () => {
+      if (stopped || inFlight || !isCurrentGen(effectGen)) return;
+      inFlight = trackController();
+      try {
+        const page = await client.artifactsList({ limit: 100 }, { signal: inFlight.signal });
+        if (!stopped && isCurrentGen(effectGen) && !inFlight.signal.aborted) {
+          setArtifacts(page.items);
+          setArtifactListError(null);
+        }
+      } catch (err) {
+        if (isAbortError(err)) return;
+        if (!stopped && isCurrentGen(effectGen)) {
+          if (isAuthError(err)) handleAuthFailure(err);
+          else setArtifactListError(errorText(err));
+        }
+      } finally {
+        if (inFlight) releaseController(inFlight);
+        inFlight = null;
+        schedule(1000);
+      }
+    };
+    tick();
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+      if (inFlight) {
+        inFlight.abort();
+        releaseController(inFlight);
+      }
+    };
+  }, [active, client, handleAuthFailure, isCurrentGen, releaseController, sessionReady, trackController]);
+
   const recordCancelAck = useCallback((runId: string, next: RunSnapshot): void => {
     const candidate: CancelAck = {
       state: next.state,
@@ -1050,6 +1278,278 @@ export default function DiagnosticsPanel({
     }
   };
 
+  const openArtifactRecord = (record: ArtifactRecord) => {
+    // Invalidate any pending range read before switching the selected artifact.
+    artifactSelectionGenRef.current += 1;
+    artifactRangeRequestGenRef.current += 1;
+    artifactRangeAbortRef.current?.abort();
+    artifactRangeAbortRef.current = null;
+    setArtifactRangeBusy(false);
+    setSelectedArtifact(record);
+    setArtifactReadResult(null);
+    setArtifactRangeError(null);
+    setSelectedArtifactRow(null);
+    const primary = record.parts[0];
+    setArtifactRangePart(primary?.role ?? '');
+    setArtifactRangeOffset('0');
+    const total = primary ? Number(primary.length) : 0;
+    setArtifactRangeLength(String(Math.max(1, Math.min(64, total || 64))));
+  };
+
+  const handleArtifactFormatChange = (value: ArtifactFormat) => {
+    setArtifactFormat(value);
+    const option = IMPORT_FORMAT_OPTIONS.find((item) => item.value === value);
+    if (option) setArtifactSourceKind(option.defaultSourceKind);
+    setArtifactImportError(null);
+    setArtifactNotice(null);
+    if (option && !option.hasSidecar) {
+      setArtifactSidecarFile(null);
+      setArtifactSidecarBytes(null);
+      setArtifactSidecarSha('');
+    }
+  };
+
+  const previewArtifactFile = async (file: File | null, sidecar: boolean): Promise<void> => {
+    const gen = ++artifactPreviewGenRef.current;
+    if (!sidecar) {
+      setArtifactFile(file);
+      setArtifactBytes(null);
+      setArtifactSha('');
+    } else {
+      setArtifactSidecarFile(file);
+      setArtifactSidecarBytes(null);
+      setArtifactSidecarSha('');
+    }
+    setArtifactImportError(null);
+    setArtifactNotice(null);
+    if (!file) return;
+    const maxDecoded = capabilities?.limits.max_import_decoded_bytes ?? 2 * 1024 * 1024;
+    if (file.size > maxDecoded) {
+      setArtifactImportError(
+        `${file.name} is ${file.size} bytes, above the ${maxDecoded}-byte decoded import cap; the file remains local and was not uploaded.`,
+      );
+      return;
+    }
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const sha = await sha256HexBytes(bytes);
+      if (gen !== artifactPreviewGenRef.current) return;
+      if (!sha) {
+        setArtifactImportError('Local SHA-256 computation failed; file remains local.');
+        return;
+      }
+      if (!sidecar) {
+        setArtifactBytes(bytes);
+        setArtifactSha(sha);
+      } else {
+        setArtifactSidecarBytes(bytes);
+        setArtifactSidecarSha(sha);
+      }
+    } catch (err) {
+      if (gen !== artifactPreviewGenRef.current) return;
+      setArtifactImportError(`Local file read failed: ${errorText(err)}`);
+    }
+  };
+
+  const submitArtifactImport = async (): Promise<void> => {
+    const option = IMPORT_FORMAT_OPTIONS.find((item) => item.value === artifactFormat);
+    if (!option || !artifactFile || !artifactBytes || !artifactSha) {
+      setArtifactImportError('Select a local file for a supported format before importing.');
+      return;
+    }
+    const maxDecoded = capabilities?.limits.max_import_decoded_bytes ?? 2 * 1024 * 1024;
+    const maxEncoded = capabilities?.limits.max_import_request_bytes ?? 3 * 1024 * 1024;
+    let totalBytes = artifactBytes.length;
+    if (option.hasSidecar && artifactSidecarFile) {
+      if (!artifactSidecarBytes || !artifactSidecarSha) {
+        setArtifactImportError('Optional prompt sidecar has not been read or verified locally.');
+        return;
+      }
+      if (artifactSidecarBytes.length <= 0) {
+        setArtifactImportError('Optional prompt sidecar is empty.');
+        return;
+      }
+      totalBytes += artifactSidecarBytes.length;
+    }
+    if (totalBytes > maxDecoded) {
+      setArtifactImportError(
+        `Selected decoded bytes (${totalBytes}) exceed the ${maxDecoded}-byte import cap. Files remain local.`,
+      );
+      return;
+    }
+    const parts: ArtifactImportRequest['parts'] = [
+      {
+        role: option.primaryRole,
+        format: option.primaryPartFormat,
+        length: artifactBytes.length,
+        sha256: artifactSha,
+        base64: bytesToBase64(artifactBytes),
+      },
+    ];
+    if (option.hasSidecar && artifactSidecarFile && artifactSidecarBytes && artifactSidecarSha) {
+      parts.push({
+        role: 'prompt_sidecar',
+        format: 'q92.prompts.json.v1',
+        length: artifactSidecarBytes.length,
+        sha256: artifactSidecarSha,
+        base64: bytesToBase64(artifactSidecarBytes),
+      });
+    }
+    if (option.rawFp32) {
+      const shapeMatch = /^([0-9]+)x([0-9]+)$/i.exec(artifactRawShape.trim());
+      const positions = artifactRawPositions
+        .split(',')
+        .map((part) => part.trim())
+        .filter((part) => part.length > 0)
+        .map((part) => Number(part));
+      const layerRaw = artifactRawLayer.trim();
+      const layer = /^[0-9]+$/.test(layerRaw) ? Number(layerRaw) : Number.NaN;
+      const semantic = artifactRawSemantic.trim();
+      const mode = artifactRawMode.trim();
+      if (!layerRaw || !/^[0-9]+$/.test(layerRaw) || !Number.isSafeInteger(layer) || layer < 0 || layer > 1024) {
+        setArtifactImportError(
+          'Raw FP32 mapping requires an explicit nonblank decimal layer from 0 to 1024; layer is never defaulted.',
+        );
+        return;
+      }
+      if (!shapeMatch) {
+        setArtifactImportError('Raw FP32 import requires explicit shape as rows x width (for example 11x6656).');
+        return;
+      }
+      const rows = Number(shapeMatch[1]);
+      const width = Number(shapeMatch[2]);
+      if (
+        !Number.isSafeInteger(rows) ||
+        !Number.isSafeInteger(width) ||
+        rows < 1 ||
+        width < 1 ||
+        !semantic ||
+        !mode ||
+        positions.length !== rows ||
+        positions.some((p) => !Number.isSafeInteger(p) || p < 0 || p > 1_000_000) ||
+        new Set(positions).size !== positions.length
+      ) {
+        setArtifactImportError(
+          'Raw FP32 mapping must explicitly declare semantic, mode, layer, row_count and one unique position per row.',
+        );
+        return;
+      }
+      Object.assign(parts[0], {
+        shape: [rows, width],
+        dtype: 'float32',
+        endian: 'little',
+        mapping: {
+          semantic,
+          mode,
+          layer,
+          row_count: rows,
+          positions,
+          includes_last_layer_gather: artifactRawGather,
+        },
+      });
+    }
+    const label = safeSourceLabel(artifactFile.name);
+    const source: ArtifactSource = label
+      ? { kind: artifactSourceKind, label }
+      : { kind: artifactSourceKind };
+    const request: ArtifactImportRequest = {
+      request_id: nextUiRequestId('ui-import'),
+      manifest_version: 'q4sm.import.v1',
+      format: artifactFormat,
+      source,
+      parts,
+    };
+    const encodedPreviewBytes = JSON.stringify(request).length;
+    if (encodedPreviewBytes > maxEncoded) {
+      setArtifactImportError(
+        `Encoded manifest is ${encodedPreviewBytes} bytes, above the ${maxEncoded}-byte request cap; file remains local.`,
+      );
+      return;
+    }
+    const gen = mountGenRef.current;
+    if (!isCurrentGen(gen)) return;
+    setArtifactImportBusy(true);
+    setArtifactImportError(null);
+    setArtifactNotice(null);
+    const controller = trackController();
+    try {
+      const record = await client.artifactImport(request, { signal: controller.signal });
+      if (!isCurrentGen(gen) || controller.signal.aborted) return;
+      setArtifacts((prev) => [
+        ...prev.filter((item) => item.artifact_id !== record.artifact_id),
+        record,
+      ]);
+      openArtifactRecord(record);
+      setArtifactNotice(
+        `Imported ${record.artifact_id} · ${record.format} · ${record.original_sha256}`,
+      );
+    } catch (err) {
+      if (isAbortError(err) || !isCurrentGen(gen)) return;
+      if (isAuthError(err)) handleAuthFailure(err);
+      else setArtifactImportError(errorText(err));
+    } finally {
+      releaseController(controller);
+      if (isCurrentGen(gen)) setArtifactImportBusy(false);
+    }
+  };
+
+  const readArtifactRange = async (
+    artifactId: string,
+    part: string,
+    offset: string,
+    lengthValue: string,
+  ): Promise<void> => {
+    const parsedLength = Number(lengthValue);
+    if (!Number.isInteger(parsedLength) || parsedLength < 1 || parsedLength > 32768) {
+      setArtifactRangeError('Range length must be an integer from 1 to 32768 bytes.');
+      return;
+    }
+    if (!/^(0|[1-9][0-9]*)$/.test(offset.trim())) {
+      setArtifactRangeError('Range offset must be a non-negative decimal integer.');
+      return;
+    }
+    const gen = mountGenRef.current;
+    if (!isCurrentGen(gen)) return;
+    const selectionGen = artifactSelectionGenRef.current;
+    const requestGen = ++artifactRangeRequestGenRef.current;
+    const isCurrentRange = () =>
+      isCurrentGen(gen) &&
+      artifactSelectionGenRef.current === selectionGen &&
+      artifactRangeRequestGenRef.current === requestGen;
+    artifactRangeAbortRef.current?.abort();
+    setArtifactRangeBusy(true);
+    setArtifactRangeError(null);
+    const controller = trackController();
+    artifactRangeAbortRef.current = controller;
+    try {
+      const result = await client.artifactRead(
+        {
+          artifact_id: artifactId,
+          ...(part ? { part } : {}),
+          offset: offset.trim(),
+          length: parsedLength,
+        },
+        { signal: controller.signal },
+      );
+      if (!isCurrentRange() || controller.signal.aborted) return;
+      setSelectedArtifact(result.artifact);
+      setArtifactReadResult(result);
+      if (result.range) {
+        setArtifactRangePart(result.range.part_role);
+        setArtifactRangeOffset(result.range.offset);
+        setArtifactRangeLength(result.range.length);
+      }
+    } catch (err) {
+      if (isAbortError(err) || !isCurrentRange()) return;
+      if (isAuthError(err)) handleAuthFailure(err);
+      else setArtifactRangeError(errorText(err));
+    } finally {
+      releaseController(controller);
+      if (artifactRangeAbortRef.current === controller) artifactRangeAbortRef.current = null;
+      if (isCurrentRange()) setArtifactRangeBusy(false);
+    }
+  };
+
   const tokenEvents = useMemo(
     () =>
       events
@@ -1082,8 +1582,25 @@ export default function DiagnosticsPanel({
     evidenceLocked;
   const iqRun = snapshot?.descriptor.adapter === 'iq_stdio';
   const iqAdapter = capabilities?.adapters.find((adapter) => adapter.adapter.endsWith('iq_stdio'));
-  const coreOperations = capabilities ? capabilities.operations.filter((op) => !op.name.startsWith('chat_')) : [];
-  const chatOperations = capabilities ? capabilities.operations.filter((op) => op.name.startsWith('chat_')) : [];
+  const coreOperations = capabilities
+    ? capabilities.operations.filter(
+        (op) => !op.name.startsWith('chat_') && !op.name.startsWith('artifact'),
+      )
+    : [];
+  const chatOperations = capabilities
+    ? capabilities.operations.filter((op) => op.name.startsWith('chat_'))
+    : [];
+  const importOperations = capabilities
+    ? capabilities.operations.filter((op) => op.name.startsWith('artifact'))
+    : [];
+  const selectedImportOption =
+    IMPORT_FORMAT_OPTIONS.find((item) => item.value === artifactFormat) ?? IMPORT_FORMAT_OPTIONS[0];
+  const maxDecodedBytes = capabilities?.limits.max_import_decoded_bytes ?? 2 * 1024 * 1024;
+  const maxRangeBytes = capabilities?.limits.max_import_range_bytes ?? 32768;
+  const selectedRange = artifactReadResult?.range ?? null;
+  const rangePreview = selectedRange
+    ? bytesToHex(base64ToBytes(selectedRange.data_base64), 128)
+    : '';
 
   return (
     <>
@@ -1149,6 +1666,579 @@ export default function DiagnosticsPanel({
               ? `Verifying saved reply run ${inspectTarget.runId} against its exact attempt, chat ID, profile generation and digest before showing diagnostic evidence or enabling actions.`
               : `Saved reply binding for run ${inspectTarget.runId} could not be verified (stale, missing or mismatched immutable fields). Diagnostic evidence is hidden and actions are disabled. Select the run directly to inspect the current run as a new target.`}
           </p>
+        </section>
+      )}
+
+      <section className="lab-panel" data-testid="artifact-import-panel" aria-labelledby="artifact-import-heading">
+        <h2 id="artifact-import-heading">Import recording</h2>
+        <p className="lab-sub">
+          Recorded evidence only; no model is run. Local data is read in this browser for byte count and SHA-256,
+          then uploaded once only on explicit Import. Private upload destination: local loopback diagnostics
+          service <code className="lab-mono">/diag/v1/artifacts</code> (private runtime journal, not published).
+          Unsupported or unknown files remain local and inert.
+        </p>
+        <div className="lab-row">
+          <label className="lab-k" htmlFor="artifact-format-select">Format</label>
+          <select
+            id="artifact-format-select"
+            data-testid="artifact-format-select"
+            className="lab-input"
+            value={artifactFormat}
+            onChange={(e) => handleArtifactFormatChange(e.target.value as ArtifactFormat)}
+            disabled={!hasSession || artifactImportBusy}
+          >
+            {IMPORT_FORMAT_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+          <label className="lab-k" htmlFor="artifact-source-kind-select">Source kind</label>
+          <select
+            id="artifact-source-kind-select"
+            data-testid="artifact-source-kind-select"
+            className="lab-input"
+            value={artifactSourceKind}
+            onChange={(e) => setArtifactSourceKind(e.target.value as ArtifactSourceKind)}
+            disabled={!hasSession || artifactImportBusy}
+          >
+            {SOURCE_KIND_OPTIONS.map((kind) => (
+              <option key={kind} value={kind}>{kind}</option>
+            ))}
+          </select>
+        </div>
+        <div className="lab-row">
+          <label className="lab-k" htmlFor="artifact-file-input">Local data</label>
+          <input
+            id="artifact-file-input"
+            data-testid="artifact-file-input"
+            type="file"
+            onChange={(e) => void previewArtifactFile(e.target.files?.[0] ?? null, false)}
+            disabled={!hasSession || artifactImportBusy}
+          />
+          {selectedImportOption.hasSidecar && (
+            <>
+              <label className="lab-k" htmlFor="artifact-sidecar-input">Optional prompt sidecar</label>
+              <input
+                id="artifact-sidecar-input"
+                data-testid="artifact-sidecar-input"
+                type="file"
+                onChange={(e) => void previewArtifactFile(e.target.files?.[0] ?? null, true)}
+                disabled={!hasSession || artifactImportBusy}
+              />
+            </>
+          )}
+        </div>
+        {selectedImportOption.rawFp32 && (
+          <div className="lab-row" data-testid="artifact-raw-fields">
+            <label className="lab-k" htmlFor="artifact-raw-shape-input">Shape (rows x width)</label>
+            <input
+              id="artifact-raw-shape-input"
+              data-testid="artifact-raw-shape-input"
+              className="lab-input lab-mono"
+              value={artifactRawShape}
+              onChange={(e) => setArtifactRawShape(e.target.value)}
+              placeholder="11x6656"
+              spellCheck={false}
+            />
+            <label className="lab-k" htmlFor="artifact-raw-semantic-input">Semantic</label>
+            <input
+              id="artifact-raw-semantic-input"
+              data-testid="artifact-raw-semantic-input"
+              className="lab-input lab-mono"
+              value={artifactRawSemantic}
+              onChange={(e) => setArtifactRawSemantic(e.target.value)}
+              placeholder="attn_norm"
+              spellCheck={false}
+            />
+            <label className="lab-k" htmlFor="artifact-raw-mode-input">Mode</label>
+            <input
+              id="artifact-raw-mode-input"
+              data-testid="artifact-raw-mode-input"
+              className="lab-input lab-mono"
+              value={artifactRawMode}
+              onChange={(e) => setArtifactRawMode(e.target.value)}
+              placeholder="cpu_serial"
+              spellCheck={false}
+            />
+            <label className="lab-k" htmlFor="artifact-raw-layer-input">Layer</label>
+            <input
+              id="artifact-raw-layer-input"
+              data-testid="artifact-raw-layer-input"
+              className="lab-input lab-mono"
+              value={artifactRawLayer}
+              onChange={(e) => setArtifactRawLayer(e.target.value)}
+              placeholder="required 0-1024"
+              spellCheck={false}
+            />
+            <label className="lab-k" htmlFor="artifact-raw-positions-input">Positions (comma)</label>
+            <input
+              id="artifact-raw-positions-input"
+              data-testid="artifact-raw-positions-input"
+              className="lab-input lab-mono"
+              value={artifactRawPositions}
+              onChange={(e) => setArtifactRawPositions(e.target.value)}
+              placeholder="0,1,2,..."
+              spellCheck={false}
+            />
+            <label className="lab-k" htmlFor="artifact-raw-gather-input">
+              <input
+                id="artifact-raw-gather-input"
+                data-testid="artifact-raw-gather-input"
+                type="checkbox"
+                checked={artifactRawGather}
+                onChange={(e) => setArtifactRawGather(e.target.checked)}
+              />{' '}
+              includes last-layer gather
+            </label>
+          </div>
+        )}
+        {artifactFile && (
+          <div className="lab-missing" data-testid="artifact-local-preview">
+            Local file {artifactFile.name} · {artifactFile.size} bytes
+            {artifactSha ? ` · SHA-256 ${artifactSha}` : ' · hashing locally…'}
+            {artifactSidecarFile ? (
+              <>
+                <br />
+                Optional sidecar {artifactSidecarFile.name} · {artifactSidecarFile.size} bytes
+                {artifactSidecarSha ? ` · SHA-256 ${artifactSidecarSha}` : ' · hashing locally…'}
+              </>
+            ) : null}
+            <br />
+            Private upload destination: local loopback <code className="lab-mono">/diag/v1/artifacts</code>, private
+            runtime storage; decoded cap {maxDecodedBytes} bytes. Nothing is uploaded until explicit Import.
+          </div>
+        )}
+        <div className="lab-row">
+          <button
+            type="button"
+            className="lab-btn primary"
+            data-testid="artifact-import-button"
+            onClick={() => void submitArtifactImport()}
+            disabled={!hasSession || artifactImportBusy || !artifactFile || !artifactBytes || !artifactSha}
+          >
+            {artifactImportBusy ? 'Importing…' : 'Import recording'}
+          </button>
+        </div>
+        {artifactImportError && (
+          <div className="lab-error" role="alert" data-testid="artifact-import-error">
+            {artifactImportError}
+          </div>
+        )}
+        {artifactNotice && (
+          <div className="lab-missing" role="status" data-testid="artifact-import-notice">
+            {artifactNotice}
+          </div>
+        )}
+      </section>
+
+      <section className="lab-panel" data-testid="artifact-list-panel" aria-labelledby="artifact-list-heading">
+        <h2 id="artifact-list-heading">Imported records</h2>
+        {artifactListError && (
+          <div className="lab-error" role="alert" data-testid="artifact-list-error">
+            {artifactListError}
+          </div>
+        )}
+        {artifacts.length === 0 ? (
+          <p className="lab-sub" data-testid="artifact-list-empty">
+            No imported records for this principal. Imported evidence is immutable, read-only and never a live run.
+          </p>
+        ) : (
+          <div className="lab-table-wrap">
+            <table className="lab-table" data-testid="artifact-list">
+              <thead>
+                <tr>
+                  <th>Artifact</th>
+                  <th>Format</th>
+                  <th>Source</th>
+                  <th>Original digest</th>
+                  <th>Bytes</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {artifacts.map((artifact) => (
+                  <tr key={artifact.artifact_id} data-testid={`artifact-row-${artifact.artifact_id}`}>
+                    <td className="lab-mono">{artifact.artifact_id}</td>
+                    <td>{artifact.format}</td>
+                    <td>{artifact.source.kind}{artifact.source.label ? ` · ${artifact.source.label}` : ''}</td>
+                    <td className="lab-mono">{artifact.original_sha256}</td>
+                    <td className="lab-mono">{artifact.total_bytes}</td>
+                    <td>
+                      <button
+                        type="button"
+                        className="lab-btn"
+                        data-testid={`artifact-open-${artifact.artifact_id}`}
+                        onClick={() => openArtifactRecord(artifact)}
+                      >
+                        Open {artifact.artifact_id}
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {selectedArtifact && (
+        <section className="lab-panel" data-testid="artifact-detail-panel" aria-labelledby="artifact-detail-heading">
+          <h2 id="artifact-detail-heading">Imported evidence</h2>
+          <p className="lab-missing" data-testid="artifact-imported-status">
+            Imported · {selectedArtifact.format} · {selectedArtifact.artifact_id} · {selectedArtifact.artifact_type}
+          </p>
+          <div className="lab-kv">
+            <div className="lab-kv-item">
+              <span className="lab-k">Format</span>
+              <span className="lab-v" data-testid="artifact-format">{selectedArtifact.format}</span>
+            </div>
+            <div className="lab-kv-item">
+              <span className="lab-k">Artifact ID / type</span>
+              <span className="lab-v lab-mono" data-testid="artifact-id">{selectedArtifact.artifact_id} · {selectedArtifact.artifact_type}</span>
+            </div>
+            <div className="lab-kv-item">
+              <span className="lab-k">Original digest</span>
+              <span className="lab-v lab-mono" data-testid="artifact-original-sha256">{selectedArtifact.original_sha256}</span>
+            </div>
+            <div className="lab-kv-item">
+              <span className="lab-k">Manifest digest</span>
+              <span className="lab-v lab-mono" data-testid="artifact-manifest-sha256">{selectedArtifact.manifest_sha256}</span>
+            </div>
+            <div className="lab-kv-item">
+              <span className="lab-k">Total bytes</span>
+              <span className="lab-v lab-mono" data-testid="artifact-total-bytes">{selectedArtifact.total_bytes}</span>
+            </div>
+            <div className="lab-kv-item">
+              <span className="lab-k">Source</span>
+              <span className="lab-v" data-testid="artifact-source">
+                {selectedArtifact.source.kind}{selectedArtifact.source.label ? ` · ${selectedArtifact.source.label}` : ''}
+              </span>
+            </div>
+            <div className="lab-kv-item">
+              <span className="lab-k">Manifest version</span>
+              <span className="lab-v lab-mono">{selectedArtifact.manifest_version}</span>
+            </div>
+            <div className="lab-kv-item">
+              <span className="lab-k">Created</span>
+              <span className="lab-v lab-mono">{selectedArtifact.created_at}</span>
+            </div>
+            {selectedArtifact.metadata.public_log && (
+              <>
+                <div className="lab-kv-item">
+                  <span className="lab-k">Parent log digest</span>
+                  <span className="lab-v lab-mono" data-testid="artifact-parent-log-sha256">
+                    {selectedArtifact.metadata.public_log.parent_log_sha256}
+                  </span>
+                </div>
+                <div className="lab-kv-item">
+                  <span className="lab-k">Excerpt digest</span>
+                  <span className="lab-v lab-mono" data-testid="artifact-excerpt-sha256">
+                    {selectedArtifact.metadata.public_log.excerpt_sha256}
+                  </span>
+                </div>
+              </>
+            )}
+          </div>
+          <p className="lab-sub" data-testid="artifact-coverage">
+            Coverage: {selectedArtifact.coverage.summary} · rows {selectedArtifact.coverage.rows} · events{' '}
+            {selectedArtifact.coverage.events} · tokens {selectedArtifact.coverage.tokens} · fields{' '}
+            {(selectedArtifact.coverage.fields ?? []).join(', ')}
+          </p>
+          <h3>Missing evidence</h3>
+          {selectedArtifact.missing.length === 0 ? (
+            <p className="lab-sub" data-testid="artifact-missing">No missing fields declared.</p>
+          ) : (
+            <ul className="lab-sub" data-testid="artifact-missing">
+              {selectedArtifact.missing.map((missing) => (
+                <li key={`${missing.field}:${missing.scope}`}>
+                  <span className="lab-mono">{missing.field}</span> · {missing.reason} · {missing.scope} — {missing.evidence ?? ''}
+                </li>
+              ))}
+            </ul>
+          )}
+          <h3>Parts</h3>
+          <div className="lab-table-wrap">
+            <table className="lab-table" data-testid="artifact-parts-table">
+              <thead>
+                <tr><th>Role</th><th>Format</th><th>Length</th><th>SHA-256</th></tr>
+              </thead>
+              <tbody>
+                {selectedArtifact.parts.map((part) => (
+                  <tr key={part.role}>
+                    <td>{part.role}</td>
+                    <td>{part.format}</td>
+                    <td className="lab-mono">{part.length}</td>
+                    <td className="lab-mono">{part.sha256}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <h3>Parsed rows / details</h3>
+          <pre className="lab-sub lab-mono" data-testid="artifact-parsed-preview" style={{ overflowX: 'auto', whiteSpace: 'pre-wrap' }}>
+            {artifactPreviewData(selectedArtifact)}
+          </pre>
+          {selectedArtifact.metadata.q92_records && (
+            <>
+              <div className="lab-table-wrap">
+                <table className="lab-table" data-testid="artifact-records-table">
+                  <thead>
+                    <tr><th>Row</th><th>Mode</th><th>Phase</th><th>Inputs (measured)</th><th>Input IDs (declared by sidecar, identity unverified)</th><th>Outputs (measured)</th><th>Output IDs (measured)</th><th>TTFT ns</th><th>Decode ns</th><th>Wall ns</th><th>Open</th></tr>
+                  </thead>
+                  <tbody>
+                    {selectedArtifact.metadata.q92_records.rows.map((row) => (
+                      <tr key={row.index} data-testid={`artifact-record-row-${row.index}`}>
+                        <td className="lab-mono">{row.index}</td>
+                        <td>{row.mode}</td>
+                        <td>{row.phase}</td>
+                        <td className="lab-mono">{row.input_count}</td>
+                        <td className="lab-mono">
+                          {row.input_ids ? (
+                            <>
+                              <span
+                                className="lab-badge warn"
+                                data-testid={`artifact-record-input-provenance-${row.index}`}
+                                style={{ textTransform: 'none' }}
+                              >
+                                {row.input_ids_provenance ?? 'declared by sidecar, identity unverified'}
+                              </span>{' '}
+                              {row.input_ids.join(', ')}
+                            </>
+                          ) : (
+                            'unknown (no sidecar)'
+                          )}
+                        </td>
+                        <td className="lab-mono">{row.output_count}</td>
+                        <td className="lab-mono">{row.output_ids.join(', ')}</td>
+                        <td className="lab-mono">{row.ttft_ns}</td>
+                        <td className="lab-mono">{row.decode_ns}</td>
+                        <td className="lab-mono">{row.wall_ns}</td>
+                        <td>
+                          <button
+                            type="button"
+                            className="lab-btn"
+                            data-testid={`artifact-record-open-${row.index}`}
+                            onClick={() => setSelectedArtifactRow(row.index)}
+                          >
+                            Open row {row.index}
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {selectedArtifactRow !== null && (() => {
+                const row = selectedArtifact.metadata.q92_records.rows.find((item) => item.index === selectedArtifactRow);
+                if (!row) return null;
+                return (
+                  <div className="lab-missing" data-testid="artifact-record-detail">
+                    Row {row.index} · {row.mode}/{row.phase} · inputs (measured) {row.input_count}
+                    {row.input_ids
+                      ? ` · input_ids (${row.input_ids_provenance ?? 'declared by sidecar, identity unverified'}) [${row.input_ids.join(', ')}]`
+                      : ' · input_ids unknown (no sidecar)'}{' '}
+                    · output_ids (measured) [{row.output_ids.join(', ')}] · output_count {row.output_count} · ttft_ns{' '}
+                    {row.ttft_ns} · decode_ns {row.decode_ns} · wall_ns {row.wall_ns}
+                    <pre className="lab-sub lab-mono" style={{ whiteSpace: 'pre-wrap' }}>
+                      {row.breakdown ? JSON.stringify(row.breakdown, null, 2) : 'No diagnostic breakdown/host_ns/device_overlay_ns for this row.'}
+                    </pre>
+                  </div>
+                );
+              })()}
+            </>
+          )}
+          {selectedArtifact.metadata.q92_fp32_rows && (
+            <div className="lab-table-wrap">
+              <table className="lab-table" data-testid="artifact-raw-rows-table">
+                <thead>
+                  <tr><th>Position</th><th>Row</th><th>Offset</th><th>Length</th><th>SHA-256</th><th>Inspect</th></tr>
+                </thead>
+                <tbody>
+                  {selectedArtifact.metadata.q92_fp32_rows.rows.map((row) => (
+                    <tr key={row.row_index} data-testid={`artifact-raw-row-${row.position}`}>
+                      <td className="lab-mono">{row.position}</td>
+                      <td className="lab-mono">{row.row_index}</td>
+                      <td className="lab-mono">{row.offset}</td>
+                      <td className="lab-mono">{row.length}</td>
+                      <td className="lab-mono">{row.sha256}</td>
+                      <td>
+                        <button
+                          type="button"
+                          className="lab-btn"
+                          data-testid={`artifact-raw-inspect-${row.position}`}
+                          onClick={() => void readArtifactRange(selectedArtifact.artifact_id, 'raw_fp32', row.offset, row.length)}
+                        >
+                          Inspect row {row.position}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {selectedArtifact.metadata.q4lg && (
+            <div className="lab-table-wrap">
+              <table className="lab-table" data-testid="artifact-q4lg-values">
+                <thead>
+                  <tr><th>Row</th><th>Col</th><th>Bits</th><th>Value</th><th>Signed zero</th></tr>
+                </thead>
+                <tbody>
+                  {selectedArtifact.metadata.q4lg.values.map((value) => (
+                    <tr key={`${value.row_index}:${value.column_index}`}>
+                      <td className="lab-mono">{value.row_index}</td>
+                      <td className="lab-mono">{value.column_index}</td>
+                      <td className="lab-mono">{value.bits_hex}</td>
+                      <td className="lab-mono">{String(value.value)}</td>
+                      <td>{String(value.signed_zero)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {selectedArtifact.metadata.replay && (
+            <div className="lab-table-wrap">
+              <table className="lab-table" data-testid="artifact-replay-events">
+                <thead>
+                  <tr><th>Seq</th><th>Kind</th><th>Phase</th><th>Token</th><th>Observed ns</th></tr>
+                </thead>
+                <tbody>
+                  {selectedArtifact.metadata.replay.events.map((event) => (
+                    <tr key={event.seq}>
+                      <td className="lab-mono">{event.seq}</td>
+                      <td>{event.kind}</td>
+                      <td>{event.phase}</td>
+                      <td className="lab-mono">{event.token_id ?? '—'}</td>
+                      <td className="lab-mono">{event.observed_ns}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <p className="lab-sub">
+                Synthetic origin: {String(selectedArtifact.metadata.replay.synthetic)} · evidence source{' '}
+                {selectedArtifact.metadata.replay.evidence_source} · output IDs{' '}
+                {selectedArtifact.metadata.replay.output_ids.join(', ')}
+              </p>
+            </div>
+          )}
+          {selectedArtifact.metadata.public_log && (
+            <div className="lab-table-wrap">
+              <table className="lab-table" data-testid="artifact-public-log-rows">
+                <thead>
+                  <tr><th>Line</th><th>Prompt</th><th>Comp</th><th>Prefill tok/s</th><th>Decode tok/s</th><th>Accept</th><th>Finish</th></tr>
+                </thead>
+                <tbody>
+                  {selectedArtifact.metadata.public_log.rows.map((row) => (
+                    <tr key={row.line_index}>
+                      <td className="lab-mono">{row.line_index}</td>
+                      <td className="lab-mono">{row.prompt_tokens}</td>
+                      <td className="lab-mono">{row.completion_tokens}</td>
+                      <td className="lab-mono">{row.prefill_tok_s}</td>
+                      <td className="lab-mono">{row.decode_tok_s}</td>
+                      <td className="lab-mono">{row.accept}</td>
+                      <td>{row.finish_reason}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          <h3>Inspect exact byte range</h3>
+          <div className="lab-row">
+            <label className="lab-k" htmlFor="artifact-range-part-select">Part</label>
+            <select
+              id="artifact-range-part-select"
+              data-testid="artifact-range-part-select"
+              className="lab-input"
+              value={artifactRangePart}
+              onChange={(e) => setArtifactRangePart(e.target.value)}
+              disabled={artifactRangeBusy}
+            >
+              {selectedArtifact.parts.map((part) => (
+                <option key={part.role} value={part.role}>{part.role}</option>
+              ))}
+            </select>
+            <label className="lab-k" htmlFor="artifact-range-offset">Offset</label>
+            <input
+              id="artifact-range-offset"
+              data-testid="artifact-range-offset"
+              className="lab-input lab-mono"
+              value={artifactRangeOffset}
+              onChange={(e) => setArtifactRangeOffset(e.target.value)}
+              spellCheck={false}
+            />
+            <label className="lab-k" htmlFor="artifact-range-length">Length (max {maxRangeBytes})</label>
+            <input
+              id="artifact-range-length"
+              data-testid="artifact-range-length"
+              className="lab-input lab-mono"
+              value={artifactRangeLength}
+              onChange={(e) => setArtifactRangeLength(e.target.value)}
+              spellCheck={false}
+            />
+            <button
+              type="button"
+              className="lab-btn"
+              data-testid="artifact-range-read-button"
+              onClick={() => {
+                if (selectedArtifact) {
+                  void readArtifactRange(
+                    selectedArtifact.artifact_id,
+                    artifactRangePart,
+                    artifactRangeOffset,
+                    artifactRangeLength,
+                  );
+                }
+              }}
+              disabled={artifactRangeBusy}
+            >
+              {artifactRangeBusy ? 'Reading…' : 'Read byte range'}
+            </button>
+          </div>
+          {artifactRangeError && (
+            <div className="lab-error" role="alert" data-testid="artifact-range-error">
+              {artifactRangeError}
+            </div>
+          )}
+          {selectedRange && (
+            <div className="lab-missing" data-testid="artifact-range-result">
+              <div className="lab-kv">
+                <div className="lab-kv-item">
+                  <span className="lab-k">Part</span>
+                  <span className="lab-v lab-mono" data-testid="artifact-range-part">{selectedRange.part_role}</span>
+                </div>
+                <div className="lab-kv-item">
+                  <span className="lab-k">Offset</span>
+                  <span className="lab-v lab-mono" data-testid="artifact-range-offset-result">{selectedRange.offset}</span>
+                </div>
+                <div className="lab-kv-item">
+                  <span className="lab-k">Length</span>
+                  <span className="lab-v lab-mono" data-testid="artifact-range-length-result">{selectedRange.length}</span>
+                </div>
+                <div className="lab-kv-item">
+                  <span className="lab-k">Total bytes</span>
+                  <span className="lab-v lab-mono" data-testid="artifact-range-total">{selectedRange.total_bytes}</span>
+                </div>
+                <div className="lab-kv-item">
+                  <span className="lab-k">Original digest</span>
+                  <span className="lab-v lab-mono" data-testid="artifact-range-original-sha256">{selectedRange.original_sha256}</span>
+                </div>
+                <div className="lab-kv-item">
+                  <span className="lab-k">Part digest</span>
+                  <span className="lab-v lab-mono" data-testid="artifact-range-part-sha256">{selectedRange.part_sha256}</span>
+                </div>
+                <div className="lab-kv-item">
+                  <span className="lab-k">Range digest</span>
+                  <span className="lab-v lab-mono" data-testid="artifact-range-sha256">{selectedRange.range_sha256}</span>
+                </div>
+              </div>
+              <pre className="lab-sub lab-mono" data-testid="artifact-range-hex" style={{ whiteSpace: 'pre-wrap' }}>
+                {rangePreview}
+              </pre>
+            </div>
+          )}
         </section>
       )}
 
@@ -1265,6 +2355,37 @@ export default function DiagnosticsPanel({
                           </td>
                           <td>{op.role}</td>
                           <td>{op.available ? 'yes (separate chat.invoke credential required to start)' : op.unavailable_reason ?? 'no'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
+            {importOperations.length > 0 && (
+              <>
+                <h3>Recorded evidence import operations</h3>
+                <div className="lab-table-wrap">
+                  <table className="lab-table" data-testid="import-operations-table">
+                    <thead>
+                      <tr>
+                        <th>Operation</th>
+                        <th>MCP tool</th>
+                        <th>HTTP</th>
+                        <th>Role</th>
+                        <th>Available</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {importOperations.map((op) => (
+                        <tr key={op.name}>
+                          <td>{op.name}</td>
+                          <td className="lab-mono">{op.mcp_name}</td>
+                          <td className="lab-mono">
+                            {op.http_method} /diag/v1{op.http_path}
+                          </td>
+                          <td>{op.role}</td>
+                          <td>{op.available ? 'yes (bounded read-only artifact; never a live run)' : op.unavailable_reason ?? 'no'}</td>
                         </tr>
                       ))}
                     </tbody>

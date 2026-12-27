@@ -21,7 +21,7 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(path.read_text(encoding="utf-8"), content, f"stale generated file {path}")
         manifest = json.loads((REPO_ROOT / "diagnostics/generated/registry.json").read_text())
         self.assertEqual(manifest["schema_digest"], registry.schema_digest())
-        self.assertEqual(len(manifest["operations"]), 10)
+        self.assertEqual(len(manifest["operations"]), 13)
         names = [op["name"] for op in manifest["operations"]]
         self.assertEqual(
             names,
@@ -36,6 +36,9 @@ class RegistryTests(unittest.TestCase):
                 "chat_arm",
                 "chat_start",
                 "chat_read",
+                "artifact_import",
+                "artifacts_list",
+                "artifact_read",
             ],
         )
         mcp = json.loads((REPO_ROOT / "diagnostics/generated/mcp-tools.json").read_text())
@@ -53,6 +56,9 @@ class RegistryTests(unittest.TestCase):
                 "diag_v1_chat_arm",
                 "diag_v1_chat_start",
                 "diag_v1_chat_read",
+                "diag_v1_artifact_import",
+                "diag_v1_artifacts_list",
+                "diag_v1_artifact_read",
             ],
         )
         for tool in mcp["tools"]:
@@ -79,6 +85,8 @@ class RegistryTests(unittest.TestCase):
         self.assertIn("export type ChatArmRequest =", generated_ts)
         self.assertIn("export type ChatStartRequest =", generated_ts)
         self.assertIn("export type ChatRunReadResponse =", generated_ts)
+        self.assertIn("export type ArtifactRecord =", generated_ts)
+        self.assertIn("export type ArtifactReadResponse =", generated_ts)
 
     def test_generated_openapi_local_refs_and_discriminators_resolve(self) -> None:
         doc = json.loads((REPO_ROOT / "diagnostics/generated/openapi.json").read_text())
@@ -165,7 +173,19 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(caps.limits.subscriber_stall_timeout_ms, 2000)
         self.assertEqual(caps.clocks[0].method, "simulated")
         features = {f.feature for f in caps.unavailable_features}
-        self.assertTrue({"engine_start", "imports", "compare", "profile", "reload"}.issubset(features))
+        self.assertTrue({"engine_start", "compare", "profile", "reload"}.issubset(features))
+        self.assertNotIn("imports", features)
+        self.assertTrue(adapters["recorded_evidence_import"].available)
+        self.assertEqual(adapters["recorded_evidence_import"].presets, [
+            "q92.records.v1",
+            "q92.fp32_rows.v1",
+            "q4lg.v1",
+            "replay.v1",
+            "public_log.v1",
+        ])
+        self.assertEqual(ops["artifact_import"].http_method, "POST")
+        self.assertEqual(ops["artifact_import"].http_path, "/artifacts")
+        self.assertEqual(ops["artifact_read"].http_path, "/artifacts/{artifact_id}")
 
     def test_strict_json_rejects_duplicate_keys_nonfinite_and_overflow(self) -> None:
         bad_values = [
