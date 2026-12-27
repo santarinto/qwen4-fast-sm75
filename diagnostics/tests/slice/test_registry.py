@@ -21,11 +21,22 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(path.read_text(encoding="utf-8"), content, f"stale generated file {path}")
         manifest = json.loads((REPO_ROOT / "diagnostics/generated/registry.json").read_text())
         self.assertEqual(manifest["schema_digest"], registry.schema_digest())
-        self.assertEqual(len(manifest["operations"]), 7)
+        self.assertEqual(len(manifest["operations"]), 10)
         names = [op["name"] for op in manifest["operations"]]
         self.assertEqual(
             names,
-            ["capabilities", "runs_list", "run_start", "run_status", "run_cancel", "events_read", "result_read"],
+            [
+                "capabilities",
+                "runs_list",
+                "run_start",
+                "run_status",
+                "run_cancel",
+                "events_read",
+                "result_read",
+                "chat_arm",
+                "chat_start",
+                "chat_read",
+            ],
         )
         mcp = json.loads((REPO_ROOT / "diagnostics/generated/mcp-tools.json").read_text())
         self.assertEqual(mcp["schema_digest"], manifest["schema_digest"])
@@ -39,6 +50,9 @@ class RegistryTests(unittest.TestCase):
                 "diag_v1_run_cancel",
                 "diag_v1_events_read",
                 "diag_v1_result_read",
+                "diag_v1_chat_arm",
+                "diag_v1_chat_start",
+                "diag_v1_chat_read",
             ],
         )
         for tool in mcp["tools"]:
@@ -62,6 +76,9 @@ class RegistryTests(unittest.TestCase):
         self.assertIn("export type EventPage =", generated_ts)
         self.assertIn("export type ResultResponse =", generated_ts)
         self.assertIn("export type RunSnapshot =", generated_ts)
+        self.assertIn("export type ChatArmRequest =", generated_ts)
+        self.assertIn("export type ChatStartRequest =", generated_ts)
+        self.assertIn("export type ChatRunReadResponse =", generated_ts)
 
     def test_generated_openapi_local_refs_and_discriminators_resolve(self) -> None:
         doc = json.loads((REPO_ROOT / "diagnostics/generated/openapi.json").read_text())
@@ -128,6 +145,10 @@ class RegistryTests(unittest.TestCase):
         self.assertTrue(adapters["simulator"].available)
         self.assertFalse(adapters["engine_iq_stdio"].available)
         self.assertIn("denies engine starts", adapters["engine_iq_stdio"].reason or "")
+        self.assertFalse(adapters["offline_fake_chat_cpu_v1"].available)
+        self.assertIn("fixture chat binding disabled by default", adapters["offline_fake_chat_cpu_v1"].reason or "")
+        self.assertFalse(adapters["muse_glimmer_1_5"].available)
+        self.assertIn("muse_chat", {f.feature for f in caps.unavailable_features})
         ops = {op.name: op for op in caps.operations}
         self.assertEqual(set(ops.keys()), {op.name for op in registry.OPERATIONS})
         self.assertEqual(ops["events_read"].http_path, "/runs/{run_id}/events")

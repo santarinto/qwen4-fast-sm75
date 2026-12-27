@@ -15,6 +15,7 @@ from pathlib import Path
 MODES = {
     "normal",
     "barrier",
+    "barrier_pre",
     "grouped",
     "split",
     "ready_stall",
@@ -29,6 +30,7 @@ MODES = {
 
 MODE = os.environ.get("Q4SM_FAKE_IQ_MODE", "normal")
 BARRIER_FILE = Path(os.environ.get("Q4SM_FAKE_IQ_BARRIER_FILE", "/nonexistent/iq-test-barrier"))
+GEN_ACK_FILE = os.environ.get("Q4SM_FAKE_IQ_GEN_ACK_FILE", "")
 CANCEL = False
 
 
@@ -76,6 +78,16 @@ def parse_gen(line: str) -> tuple[int, list[int]] | None:
     return int(parts[2]), ids
 
 
+def ack_gen_consumed() -> None:
+    """Test-only deterministic acknowledgment after consuming GEN, before first T."""
+    if not GEN_ACK_FILE:
+        return
+    try:
+        Path(GEN_ACK_FILE).write_text("gen-acked\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
 def wait_barrier_or_cancel() -> bool:
     while not BARRIER_FILE.exists() and not CANCEL:
         time.sleep(0.01)
@@ -105,6 +117,7 @@ def read_stdin_line() -> str | None:
 
 
 def main() -> int:
+    global CANCEL
     if MODE not in MODES:
         sys.stderr.write(f"unsupported Q4SM_FAKE_IQ_MODE ({MODE})\n")
         sys.stderr.flush()
@@ -154,6 +167,7 @@ def main() -> int:
             if parsed is None:
                 out(b"ERR bad_request\n")
                 continue
+            ack_gen_consumed()
             out(b"T 201\n")
             while True:
                 time.sleep(0.02)
@@ -162,6 +176,7 @@ def main() -> int:
             out(b"ERR bad_request\n")
             continue
         count, _input_ids = parsed
+        ack_gen_consumed()
         if MODE == "err":
             out(b"ERR injected_failure\n")
             continue
@@ -196,8 +211,16 @@ def main() -> int:
             time.sleep(0.01)
             out(f"NE {count} 1.0 2.0 1.000\n".encode("ascii"))
             continue
+        if MODE == "barrier_pre":
+            CANCEL = False
+            cancelled = wait_barrier_or_cancel()
+            if cancelled:
+                out(b"DONE 0 1.0 0.0 1.000\n")
+                continue
+            emit_tokens_separate(count)
+            out(f"DONE {count} 1.0 2.0 1.000\n".encode("ascii"))
+            continue
         if MODE == "barrier":
-            global CANCEL
             CANCEL = False
             emitted = emit_tokens_separate(1)
             cancelled = wait_barrier_or_cancel()

@@ -149,6 +149,45 @@ OPERATIONS: tuple[Operation, ...] = (
         path_params=("run_id",),
         description="Read the terminal result or an explicit not_ready response.",
     ),
+    Operation(
+        name="chat_arm",
+        method="POST",
+        path="/chat/arms",
+        input_model=m.ChatArmRequest,
+        output_type=m.ChatArmResponse,
+        success_status=200,
+        description=(
+            "Request a short-lived one-use opaque arm for one exact attempt, "
+            "payload digest, configured fixture profile generation and capture preset. "
+            "No prompt, spawn or reservation occurs."
+        ),
+    ),
+    Operation(
+        name="chat_start",
+        method="POST",
+        path="/chat/runs",
+        input_model=m.ChatStartRequest,
+        output_type=m.ChatStartResponse,
+        success_status=202,
+        description=(
+            "Shared typed chat invocation command. Validates the arm and binds one "
+            "run, chat completion ID and worker invocation before starting the fixed "
+            "offline CPU fixture child."
+        ),
+    ),
+    Operation(
+        name="chat_read",
+        method="GET",
+        path="/chat/runs/{run_id}",
+        input_model=m.ChatRunReadRequest,
+        output_type=m.ChatRunReadResponse,
+        path_params=("run_id",),
+        query_params=("after", "limit"),
+        description=(
+            "Read the principal-scoped chat binding, assistant delivery status, "
+            "finish reason and bounded reply delta replay by cursor."
+        ),
+    ),
 )
 
 OPERATION_BY_NAME = {op.name: op for op in OPERATIONS}
@@ -235,7 +274,7 @@ def mcp_tools() -> list[dict[str, Any]]:
     ]
 
 
-def capabilities(iq_profile: Any | None = None) -> m.Capabilities:
+def capabilities(iq_profile: Any | None = None, chat_profile: Any | None = None) -> m.Capabilities:
     clocks = [
         m.ClockDescriptor(clock_id=m.LOGICAL_CLOCK_ID),
     ]
@@ -304,6 +343,35 @@ def capabilities(iq_profile: Any | None = None) -> m.Capabilities:
                 reason="Q4SM-162 owns controlled client refresh",
             ),
         ]
+    unavailable_features.append(
+        m.UnavailableFeature(
+            feature="muse_chat",
+            reason="No qualified resident Muse Glimmer 1.5 chat worker; load/switch/unload disabled in Q166",
+        )
+    )
+    if chat_profile is None:
+        chat_adapter = m.AdapterInfo(
+            adapter=m.CHAT_PROFILE_ID,
+            version="unavailable",
+            available=False,
+            reason="fixture chat binding disabled by default; requires explicit injected fixture seam",
+            presets=[],
+        )
+    else:
+        chat_adapter = m.AdapterInfo(
+            adapter=str(chat_profile.profile_id),
+            version=str(chat_profile.generation),
+            available=True,
+            reason=(
+                f"profile_sha256={chat_profile.profile_sha256}; "
+                f"capture_preset={chat_profile.capture_preset}; "
+                f"fixed_input_ids={','.join(str(x) for x in chat_profile.input_ids)}; "
+                f"max_input_ids={chat_profile.max_input_ids}; max_output_ids={chat_profile.max_output_ids}; "
+                f"deadline_ms={chat_profile.deadline_ms}; one foreground text turn; "
+                "offline fixed CPU fake child only; no model/GPU; no layer/device timing"
+            ),
+            presets=[str(chat_profile.capture_preset)],
+        )
     return m.Capabilities(
         schema_version=SCHEMA_VERSION,
         schema_digest=schema_digest(),
@@ -317,6 +385,13 @@ def capabilities(iq_profile: Any | None = None) -> m.Capabilities:
                 presets=[m.PRESET_ID],
             ),
             iq_adapter,
+            chat_adapter,
+            m.AdapterInfo(
+                adapter="muse_glimmer_1_5",
+                version="research-only",
+                available=False,
+                reason="No qualified resident Muse Glimmer 1.5 chat worker; load/switch/unload disabled in Q166",
+            ),
         ],
         operations=[
             m.OperationInfo(

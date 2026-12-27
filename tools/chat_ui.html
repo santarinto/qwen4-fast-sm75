@@ -1281,6 +1281,54 @@
     body.art-dragging { cursor: col-resize; user-select: none; }
     body.art-dragging iframe { pointer-events: none; }
 
+    /* ---------- Q4SM-166 Workbench Test/Profile surface ---------- */
+    .q4-nav { padding: 2px 8px 8px; display: flex; flex-direction: column; gap: 2px; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+    .q4-nav .row { height: 30px; }
+    .q4-nav-item.active { background: var(--elev-2); color: var(--text); }
+    .q4-nav-item .tag { margin-left: auto; font: 500 0.62rem var(--mono); color: var(--muted); border: 1px solid var(--border); border-radius: 999px; padding: 1px 5px; }
+    .model-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--surface); flex-shrink: 0; font-size: 0.76rem; }
+    .model-bar .model-id { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+    .model-bar .label { color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; font: 600 0.62rem var(--mono); }
+    .model-bar b { font: 600 0.78rem var(--mono); color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .model-bar .sub { color: var(--text-2); font-size: 0.72rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 240px; }
+    .model-bar .model-prof { color: var(--accent-hi); font: 0.68rem var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 430px; }
+    .model-bar .grow { flex: 1; }
+    .test-settings { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 5px 12px; border-bottom: 1px solid var(--border); background: var(--bg); flex-shrink: 0; font-size: 0.72rem; color: var(--text-2); }
+    .test-settings .ts-title { font: 600 0.62rem var(--mono); color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    .test-settings label { display: inline-flex; align-items: center; gap: 5px; }
+    .test-settings input[type="number"] { width: 52px; height: 26px; border-radius: 6px; border: 1px solid var(--border-hi); background: var(--surface); color: var(--text); padding: 0 5px; font: 0.72rem var(--mono); }
+    .test-settings .profile-opt { border: 1px solid var(--border-hi); border-radius: 999px; padding: 3px 9px; background: var(--surface); cursor: pointer; }
+    .test-settings .profile-opt.armed { border-color: var(--accent-line); background: var(--accent-soft); color: var(--text); }
+    .test-settings .profile-opt input { accent-color: var(--accent); }
+    .test-settings .profile-opt.disabled { opacity: 0.6; cursor: not-allowed; }
+    .test-settings .profile-status { color: var(--muted); font-size: 0.68rem; }
+    .test-settings .fixture-line { flex-basis: 100%; color: var(--muted); font: 0.66rem/1.4 var(--mono); overflow-wrap: anywhere; }
+    .stop-btn { height: 30px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--err-line); background: var(--err-soft); color: var(--err); font-size: 0.74rem; font-weight: 600; cursor: pointer; }
+    .stop-btn:hover { border-color: var(--err); }
+    .profile-binding { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 6px 0 0; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text-2); font: 0.68rem var(--mono); overflow-wrap: anywhere; }
+    .profile-binding .ok { color: var(--accent-hi); }
+    .profile-binding .warn { color: var(--amber); }
+    .delivery-note { margin: 6px 0 0; padding: 6px 8px; border: 1px solid var(--amber); border-radius: 8px; color: var(--amber); font-size: 0.76rem; }
+    .info-panel h3 { margin: 14px 0 6px; font-size: 0.82rem; }
+    .info-panel p, .info-panel li { font-size: 0.8rem; color: var(--text-2); line-height: 1.5; }
+    .info-panel ul { margin: 6px 0 0; padding-left: 18px; }
+    .info-panel code { font: 0.72rem var(--mono); color: var(--code-text); background: var(--code-bg); padding: 1px 4px; border-radius: 4px; overflow-wrap: anywhere; }
+    .info-card { border: 1px solid var(--border); border-radius: 9px; background: var(--surface); padding: 10px 12px; margin-top: 8px; }
+    .info-card.unavailable { border-color: var(--err-line); background: var(--err-soft); }
+    .info-card .pill { display: inline-block; font: 600 0.62rem var(--mono); border: 1px solid var(--border-hi); border-radius: 999px; padding: 2px 7px; margin-left: 6px; color: var(--text-2); }
+    .info-card .pill.ok { color: var(--accent-hi); border-color: var(--accent-line); }
+    .info-card .pill.bad { color: var(--err); border-color: var(--err-line); }
+    .msg-inspect { height: 26px; padding: 0 8px; font-size: 0.7rem; }
+    @media (max-width: 767px) {
+      .model-bar { padding: 5px 8px; gap: 6px; }
+      .model-bar .sub { max-width: 150px; }
+      .model-bar .model-prof { max-width: 100%; flex-basis: 100%; }
+      .test-settings { padding: 5px 8px; gap: 6px; }
+      .test-settings .ts-title { display: none; }
+      .test-settings .profile-status { display: none; }
+      .test-settings .fixture-line { font-size: 0.62rem; }
+    }
+
     /* ---------- Fixture-only diagnostics Inspector host ---------- */
     #inspectorHost { flex: 0 0 auto; min-width: 0; }
 
@@ -1404,6 +1452,12 @@
         <input type="search" id="sbSearch" placeholder="Search chats" autocomplete="off" aria-label="Search conversations" />
       </label>
     </div>
+    <nav class="q4-nav" aria-label="Test workbench">
+      <button type="button" class="row q4-nav-item active" data-nav="test" id="navTest"><i data-icon="sparkle"></i><span class="t">Test</span><span class="tag">CPU fixture</span></button>
+      <button type="button" class="row q4-nav-item" data-nav="models" id="navModels"><i data-icon="layers"></i><span class="t">Models</span><span class="tag">1 unavailable</span></button>
+      <button type="button" class="row q4-nav-item" data-nav="runs" id="navRuns"><i data-icon="clock"></i><span class="t">Runs</span></button>
+      <button type="button" class="row q4-nav-item" data-nav="agents" id="navAgents"><i data-icon="plug"></i><span class="t">Agents</span></button>
+    </nav>
     <nav class="sb-scroll" id="sbList"></nav>
     <div class="sb-foot">
       <div class="status" id="statusRow" title="">
@@ -1435,6 +1489,26 @@
         <button type="button" class="icon-btn" id="newChatHdr" aria-label="New chat"><i data-icon="edit"></i></button>
       </div>
     </header>
+
+    <section class="model-bar" id="modelBar" aria-label="Loaded model and configured fixture">
+      <div class="model-id"><span class="label">Loaded</span><b id="loadedModel">—</b><span class="sub" id="loadedBackend">synthetic fixture</span></div>
+      <span class="model-prof" id="fixtureProfile">Checking configured fixture…</span>
+      <span class="grow"></span>
+      <span class="lab-badge" id="museModelStatus" style="font:0.66rem var(--mono);color:var(--amber)">Muse Glimmer 1.5: unavailable</span>
+      <button type="button" class="btn ghost" id="testSettingsBtn" style="height:26px;padding:0 8px;font-size:0.72rem">Test settings</button>
+    </section>
+    <section class="test-settings" id="testSettings" aria-label="Test settings and capture">
+      <span class="ts-title">Test</span>
+      <span>Single prompt · one text turn · no history</span>
+      <span>·</span>
+      <span>Greedy nospec</span>
+      <span>·</span>
+      <label for="testOutputLimit">Output limit <input type="number" id="testOutputLimit" min="1" max="8" step="1" value="2" aria-label="Profile output limit tokens" /> tokens</label>
+      <span>· max input 16 · deadline 30 s</span>
+      <label class="profile-opt disabled" id="profileOptWrap" title="Arms one explicit foreground single-turn send only"><input type="checkbox" id="profileToggle" disabled aria-label="Profile this reply" /><span>Profile this reply</span></label>
+      <span class="profile-status" id="profileStatus">Off · ordinary replies are unprofiled</span>
+      <div class="fixture-line" id="fixtureIdentity">Configured fixture identity loading…</div>
+    </section>
 
     <main class="scroll" id="scrollArea">
       <div class="thread" id="thread"></div>
@@ -1520,6 +1594,7 @@
             </div>
             <div class="bar-right">
               <button type="button" class="icon-btn" id="settingsBtn" aria-haspopup="dialog" aria-expanded="false" aria-controls="settingsPop" aria-label="Response settings" title="Response settings"><i data-icon="sliders"></i><span class="dot" aria-hidden="true"></span></button>
+              <button type="button" class="stop-btn" id="stopBtn" aria-label="Stop" title="Stop foreground generation" hidden>Stop</button>
               <button type="submit" class="send-btn" id="sendBtn" aria-label="Send" title="Send (Enter)"><i data-icon="arrowUp"></i></button>
             </div>
           </div>
@@ -1738,6 +1813,140 @@
     }
 
     /* =====================================================================
+     * Q4SM-166 explicit diagnostics session + opaque one-use chat arm
+     * Session/CSRF stay in memory, same-origin HttpOnly cookie + /lab bootstrap.
+     * No diagnostics request happens at boot, on navigation or on ordinary sends.
+     * ===================================================================== */
+    const DIAG_SESSION_ENDPOINT = '/diag/v1/session';
+    const DIAG_CHAT_ARMS_ENDPOINT = '/diag/v1/chat/arms';
+    const DIAG_CHAT_RUNS_PREFIX = '/diag/v1/chat/runs/';
+    const diag = { csrf: '', sessionPromise: null };
+    let profileAttemptCounter = 0;
+    function diagResetSession() { diag.csrf = ''; diag.sessionPromise = null; }
+    function diagError(code, message, status) {
+      const err = new Error(message || code || 'diagnostics request failed');
+      err.code = code || 'diagnostics_error';
+      if (typeof status === 'number') err.status = status;
+      return err;
+    }
+    function nextProfileAttemptId() {
+      profileAttemptCounter += 1;
+      return 'ui-prof-' + Date.now().toString(36) + '-' + profileAttemptCounter + '-' + Math.random().toString(36).slice(2, 8);
+    }
+    function canonicalJson(value) {
+      if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
+      if (value && typeof value === 'object') {
+        return '{' + Object.keys(value).sort().map((k) => JSON.stringify(k) + ':' + canonicalJson(value[k])).join(',') + '}';
+      }
+      return JSON.stringify(value);
+    }
+    async function sha256Hex(text) {
+      if (!(window.crypto && crypto.subtle)) throw diagError('crypto_unavailable', 'Secure context SHA-256 is unavailable');
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+      return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+    }
+    async function diagReadError(resp) {
+      let code = 'http_' + resp.status;
+      let message = 'HTTP ' + resp.status;
+      try {
+        const body = await resp.json();
+        if (body && body.error) {
+          if (typeof body.error.code === 'string') code = body.error.code;
+          if (typeof body.error.message === 'string') message = body.error.message;
+        }
+      } catch {}
+      return diagError(code, code + ': ' + message, resp.status);
+    }
+    async function diagEnsureSession(signal) {
+      if (diag.csrf) return diag.csrf;
+      if (!diag.sessionPromise) {
+        diag.sessionPromise = (async () => {
+          let lab;
+          try {
+            lab = await fetch('/lab', { method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal });
+          } catch (err) {
+            if (err && err.name === 'AbortError') throw err;
+            throw diagError('bootstrap_transport', 'Diagnostics session bootstrap failed: ' + String((err && err.message) || err));
+          }
+          if (!lab.ok) throw await diagReadError(lab);
+          await lab.text();
+          let resp;
+          try {
+            resp = await fetch(DIAG_SESSION_ENDPOINT, {
+              method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+              headers: { 'Content-Type': 'application/json' }, body: '{}', signal,
+            });
+          } catch (err) {
+            if (err && err.name === 'AbortError') throw err;
+            throw diagError('session_transport', 'Diagnostics session exchange failed: ' + String((err && err.message) || err));
+          }
+          if (!resp.ok) throw await diagReadError(resp);
+          let data = null;
+          try { data = await resp.json(); } catch { data = null; }
+          if (!data || typeof data.csrf_token !== 'string' || data.csrf_token.length < 24) {
+            throw diagError('invalid_session_response', 'Diagnostics session response did not include a CSRF token', 502);
+          }
+          diag.csrf = data.csrf_token;
+          return diag.csrf;
+        })().finally(() => { diag.sessionPromise = null; });
+      }
+      return diag.sessionPromise;
+    }
+    async function diagRequest(path, method, body, signal) {
+      const csrf = await diagEnsureSession(signal);
+      let resp;
+      try {
+        resp = await fetch(path, {
+          method,
+          credentials: 'same-origin',
+          cache: 'no-store',
+          redirect: 'error',
+          headers: method === 'GET' ? {} : { 'Content-Type': 'application/json', 'X-Q4SM-CSRF': csrf },
+          body: method === 'GET' ? undefined : JSON.stringify(body || {}),
+          signal,
+        });
+      } catch (err) {
+        if (err && err.name === 'AbortError') throw err;
+        throw diagError('diagnostics_transport', 'Diagnostics request failed: ' + String((err && err.message) || err));
+      }
+      if (!resp.ok) {
+        const error = await diagReadError(resp);
+        if (resp.status === 401 || error.code === 'csrf_invalid' || error.code === 'unauthenticated') diagResetSession();
+        throw error;
+      }
+      let data = null;
+      try { data = await resp.json(); } catch { data = null; }
+      if (!data || typeof data !== 'object') throw diagError('invalid_service_response', 'Diagnostics response was not valid JSON', 502);
+      return data;
+    }
+    async function requestChatArm(attemptId, payload, signal) {
+      const fx = state.fixture;
+      if (!fx || typeof fx.profile_id !== 'string' || typeof fx.profile_generation !== 'string' || typeof fx.capture_preset !== 'string') {
+        throw diagError('profile_unavailable', 'Configured fixture profile is unavailable; refusing unprofiled fallback');
+      }
+      await diagEnsureSession(signal);
+      const payloadDigest = await sha256Hex(canonicalJson(payload));
+      const response = await diagRequest(DIAG_CHAT_ARMS_ENDPOINT, 'POST', {
+        request_id: attemptId,
+        profile_id: fx.profile_id,
+        profile_generation: fx.profile_generation,
+        capture_preset: fx.capture_preset,
+        payload_sha256: payloadDigest,
+      }, signal);
+      if (
+        response.profile_id !== fx.profile_id ||
+        response.profile_generation !== fx.profile_generation ||
+        response.profile_sha256 !== fx.profile_sha256 ||
+        response.capture_preset !== fx.capture_preset ||
+        response.payload_sha256 !== payloadDigest ||
+        typeof response.arm_handle !== 'string'
+      ) {
+        throw diagError('arm_mismatch', 'Returned chat arm does not match the configured fixture profile or payload digest');
+      }
+      return { ...response, payload_sha256: payloadDigest };
+    }
+
+    /* =====================================================================
      * Global state + prefs
      * ===================================================================== */
     const DEFAULT_MODEL = 'qwen4-35b-a3b';
@@ -1767,6 +1976,9 @@
       lastTps: null,
       lastTtft: null,
       compacting: false,
+      fixture: null,
+      testOutputLimit: 2,
+      profileArmed: false,
     };
     const ui = { theme: 'dark', sbCollapsed: false, artW: 0.46 };
     try { Object.assign(ui, JSON.parse(localStorage.getItem(UI_KEY) || '{}')); } catch {}
@@ -2461,6 +2673,20 @@
     const ctxBtn = $('#ctxBtn');
     const inspectorBtn = $('#inspectorBtn');
     const inspectorHost = $('#inspectorHost');
+    const modelBar = $('#modelBar');
+    const loadedModel = $('#loadedModel');
+    const loadedBackend = $('#loadedBackend');
+    const fixtureProfile = $('#fixtureProfile');
+    const fixtureIdentity = $('#fixtureIdentity');
+    const testOutputLimit = $('#testOutputLimit');
+    const profileToggle = $('#profileToggle');
+    const profileOptWrap = $('#profileOptWrap');
+    const profileStatus = $('#profileStatus');
+    const stopBtn = $('#stopBtn');
+    const navTest = $('#navTest');
+    const navModels = $('#navModels');
+    const navRuns = $('#navRuns');
+    const navAgents = $('#navAgents');
     const ctxRing = $('#ctxRing');
     const ctxTxt = $('#ctxTxt');
     const ctxPop = $('#ctxPop');
@@ -2497,6 +2723,69 @@
     const isMobile = () => window.matchMedia('(max-width: 767px)').matches;
     $('#apiUrl').textContent = location.origin + '/v1';
     const isBusy = () => !!(state.stream || state.searchingNodeId);
+
+    function profileLimitValue() {
+      const fx = state.fixture || {};
+      const max = clamp(parseInt(String(fx.max_output_ids ?? 8), 10) || 8, 1, 8);
+      const raw = parseInt(String(state.testOutputLimit ?? 2), 10);
+      const value = clamp(Number.isFinite(raw) ? raw : 2, 1, max);
+      state.testOutputLimit = value;
+      return value;
+    }
+    function clearProfileArm() {
+      if (!state.profileArmed) return;
+      state.profileArmed = false;
+      syncFixtureUI();
+    }
+    function syncFixtureUI() {
+      const fx = state.fixture && typeof state.fixture === 'object' ? state.fixture : null;
+      const profileReady = !!(inspectorEnabled && fx && typeof fx.profile_id === 'string' && typeof fx.profile_generation === 'string' && typeof fx.capture_preset === 'string');
+      const confirmedModel = state.backendModel || '';
+      if (loadedModel) loadedModel.textContent = confirmedModel || '—';
+      if (loadedBackend) loadedBackend.textContent = state.backendText || 'synthetic fixture';
+      if (fixtureProfile) {
+        fixtureProfile.textContent = profileReady
+          ? `CPU fixture · ${fx.profile_id} · ${fx.profile_generation}`
+          : (state.online === false ? 'Fixture offline · profile unavailable' : 'Configured fixture profile unavailable');
+      }
+      if (fixtureIdentity) {
+        if (profileReady) {
+          const limit = profileLimitValue();
+          const sha = typeof fx.profile_sha256 === 'string' ? fx.profile_sha256 : '';
+          fixtureIdentity.textContent =
+            `Configured fixture: ${fx.model_id || confirmedModel || 'qwen4-35b-a3b'} · profile ${fx.profile_id} @ ${fx.profile_generation} · preset ${fx.capture_preset}` +
+            ` · input [${(fx.input_ids || [101, 102, 103]).join(',')}] · max input ${fx.max_input_ids ?? 16} / output ${limit} of ${fx.max_output_ids ?? 8}` +
+            ` · deadline ${fx.deadline_ms ?? 30000} ms · synthetic offline fixed CPU fake child; no model/GPU/layer timing` +
+            (sha ? ` · profile_sha256 ${sha}` : '');
+          fixtureIdentity.title = sha ? `profile_sha256=${sha}` : '';
+        } else {
+          fixtureIdentity.textContent = 'Configured fixture profile unavailable on this server (no profiling fallback).';
+          fixtureIdentity.title = '';
+        }
+      }
+      if (testOutputLimit) {
+        const max = clamp(parseInt(String(fx && fx.max_output_ids != null ? fx.max_output_ids : 8), 10) || 8, 1, 8);
+        testOutputLimit.max = String(max);
+        const value = profileLimitValue();
+        if (document.activeElement !== testOutputLimit) testOutputLimit.value = String(value);
+      }
+      if (profileToggle) {
+        profileToggle.disabled = !profileReady;
+        profileToggle.checked = !!(profileReady && state.profileArmed);
+      }
+      if (profileOptWrap) {
+        profileOptWrap.classList.toggle('disabled', !profileReady);
+        profileOptWrap.classList.toggle('armed', !!(profileReady && state.profileArmed));
+      }
+      if (profileStatus) {
+        profileStatus.textContent = !profileReady
+          ? (inspectorEnabled ? 'Profile unavailable · configured fixture profile not advertised' : 'Profile unavailable · fixture signal absent')
+          : (state.profileArmed
+            ? 'Armed for next foreground send only · single-turn, one-use, 30 s'
+            : 'Off · ordinary replies are unprofiled');
+      }
+      if (profileToggle && !profileReady && state.profileArmed) state.profileArmed = false;
+    }
 
     /* =====================================================================
      * Theme + sidebar chrome
@@ -3020,6 +3309,33 @@
         else if (n.content) body.appendChild(caretEl());
       }
       m.appendChild(body);
+      if (n.profileBinding) {
+        const b = n.profileBinding;
+        const pb = el('div', 'profile-binding');
+        pb.dataset.testid = 'profile-binding';
+        pb.dataset.runId = b.runId || '';
+        pb.dataset.chatId = b.chatId || '';
+        pb.dataset.requestId = b.requestId || '';
+        pb.dataset.delivery = n.profileDelivery || b.delivery || 'bound';
+        const info = el('span');
+        const delivery = n.profileDelivery || b.delivery || 'bound';
+        info.textContent = `Profile run ${b.runId} · chat ${b.chatId} · ${delivery}`;
+        info.className = delivery === 'complete' ? 'ok' : (delivery === 'incomplete' ? 'warn' : '');
+        const ib = el('button', 'btn ghost msg-inspect');
+        ib.type = 'button';
+        ib.dataset.act = 'inspect';
+        ib.dataset.testid = 'inspect-reply';
+        ib.textContent = 'Inspect';
+        ib.title = 'Inspect this exact bound run in the diagnostics Inspector';
+        pb.append(info, ib);
+        m.appendChild(pb);
+      }
+      if (n.profileDeliveryError) {
+        const dn = el('div', 'delivery-note');
+        dn.dataset.testid = 'delivery-incomplete';
+        dn.textContent = 'Delivery incomplete — ' + n.profileDeliveryError + '. Compute outcome is preserved separately; use Inspect on this bound run.';
+        m.appendChild(dn);
+      }
       if (n.error) {
         const eb = el('div', 'err-box');
         eb.innerHTML = '<span></span>' + (n.errorNoRetry ? '' : '<button type="button" class="btn" data-act="retry">Retry</button>');
@@ -3166,13 +3482,17 @@
         flashBtn(t, ic(ok ? 'check' : 'x'));
         return;
       }
+      if (act === 'inspect') {
+        if (n.profileBinding) void openInspectorBinding(n.profileBinding, t);
+        return;
+      }
       if (isBusy() && ['edit', 'regen', 'fork', 'rewind', 'prev', 'next', 'retry'].includes(act)) return;
       if (act === 'prev' || act === 'next') { switchBranch(c, n, act === 'prev' ? -1 : 1); return; }
       if (act === 'edit') { startEdit(c, n, msgEl); return; }
       if (act === 'regen') { regenerate(c, n); return; }
       if (act === 'fork') { forkFrom(c, n); return; }
       if (act === 'rewind') { rewindTo(c, n); return; }
-      if (act === 'retry') { n.error = null; n.errorNoRetry = false; generate(c, n); return; }
+      if (act === 'retry') { clearProfileArm(); n.error = null; n.errorNoRetry = false; generate(c, n, { profile: false }); return; }
     });
     function extFor(lang) {
       const l = String(lang).toLowerCase();
@@ -3208,7 +3528,8 @@
       const send = () => {
         const v = ta.value.trim();
         if (!v && !(n.attachments && n.attachments.length)) return;
-        sendUserTurn(c, v, cloneJSON(n.attachments || []), state.webSearch, n.parentId);
+        clearProfileArm();
+        sendUserTurn(c, v, cloneJSON(n.attachments || []), state.webSearch, n.parentId, false);
       };
       box.addEventListener('click', (e) => {
         const b = e.target.closest('[data-e]');
@@ -3221,6 +3542,7 @@
       });
     }
     function regenerate(c, n) {
+      clearProfileArm();
       const a = addChild(c, n.parentId, { role: 'assistant', content: '', reasoning: '' });
       touch(c);
       persist(c);
@@ -3320,8 +3642,18 @@
         flush() { if (pending) { (inThink ? onThink : onText)(pending); pending = ''; } },
       };
     }
-    async function streamChat(payload, signal, cb) {
-      const resp = await fetch('/v1/chat/completions', { method: 'POST', headers: authHeaders(true), signal, body: JSON.stringify(payload) });
+    function profileDeliveryError(code, message) {
+      const e = new Error(message || code || 'profiled delivery incomplete');
+      e.profileDelivery = true;
+      e.code = code || 'delivery_incomplete';
+      return e;
+    }
+    async function streamChat(payload, signal, cb, opts) {
+      const options = opts || {};
+      const profile = !!options.profile;
+      const headers = authHeaders(true);
+      if (options.armHandle) headers['X-Q4SM-Chat-Arm'] = options.armHandle;
+      const resp = await fetch('/v1/chat/completions', { method: 'POST', headers, signal, body: JSON.stringify(payload) });
       if (resp.status === 401 || resp.status === 403) {
         let msg = 'Unauthorized — reopen the link printed by qwen4 --phone';
         try { const j = await resp.json(); if (resp.status === 403 && j && j.error && /origin/i.test(j.error.message || '')) msg = 'Blocked by server origin policy (open the UI from the server URL)'; } catch {}
@@ -3335,13 +3667,29 @@
           try { const p = JSON.parse(raw); if (p && p.error && p.error.message) errMsg += ` — ${p.error.message}`; else if (raw.trim()) errMsg += ` — ${raw.trim().slice(0, 200)}`; }
           catch { if (raw.trim()) errMsg += ` — ${raw.trim().slice(0, 200)}`; }
         } catch {}
-        throw new Error(errMsg);
+        const e = new Error(errMsg);
+        if (profile) { e.profileDelivery = true; e.code = 'chat_request_failed'; }
+        throw e;
+      }
+      const out = { usage: null, timings: null, finishReason: null, headers: null };
+      if (profile) {
+        const runId = resp.headers.get('X-Q4SM-Run-Id') || '';
+        const chatId = resp.headers.get('X-Q4SM-Chat-Id') || '';
+        const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+        if (!/^run_[0-9a-f]{12}$/.test(runId) || !/^chatcmpl-[A-Za-z0-9._-]{1,80}$/.test(chatId) || !contentType.includes('text/event-stream')) {
+          const e = profileDeliveryError('binding_headers_missing', 'Profiled response is missing matching bound chat headers');
+          try { await resp.body?.cancel(); } catch {}
+          throw e;
+        }
+        out.headers = { runId, chatId };
+        if (cb.onHeaders) cb.onHeaders({ runId, chatId });
       }
       const splitter = createThinkSplitter(cb.onReasoning || (() => {}), cb.onContent);
       const reader = resp.body.getReader();
       const dec = new TextDecoder();
       let buf = '';
-      const out = { usage: null, timings: null, finishReason: null };
+      let sawDone = false;
+      let sawFinish = false;
       try {
         outer: while (true) {
           const { done, value } = await reader.read();
@@ -3353,9 +3701,20 @@
             buf = buf.slice(idx + 1);
             if (!line.startsWith('data:')) continue;
             const data = line.slice(5).trim();
-            if (data === '[DONE]') break outer;
+            if (data === '[DONE]') { sawDone = true; break outer; }
             let obj;
-            try { obj = JSON.parse(data); } catch { continue; }
+            try { obj = JSON.parse(data); } catch {
+              if (profile) throw profileDeliveryError('malformed_chunk', 'Profiled SSE contained malformed JSON');
+              continue;
+            }
+            if (profile) {
+              if (!obj || obj.id !== out.headers.chatId) {
+                throw profileDeliveryError('foreign_chunk_id', 'Profiled SSE chunk ID does not match X-Q4SM-Chat-Id');
+              }
+              if (obj.error) {
+                throw profileDeliveryError('provider_error_chunk', 'Profiled SSE reported an error chunk');
+              }
+            }
             if (obj && obj.error) {
               throw new Error(obj.error.message || (typeof obj.error === 'string' ? obj.error : JSON.stringify(obj.error)));
             }
@@ -3367,12 +3726,21 @@
               if (cb.effort === 'off') cb.onContent(d.content);
               else splitter.push(d.content);
             }
-            if (ch && ch.finish_reason) out.finishReason = ch.finish_reason;
+            if (ch && ch.finish_reason) {
+              out.finishReason = ch.finish_reason;
+              if (profile) sawFinish = true;
+            }
             if (obj.usage) out.usage = obj.usage;
             if (obj.timings) out.timings = obj.timings;
           }
         }
         splitter.flush();
+        if (profile && !sawDone) {
+          throw profileDeliveryError('missing_done', 'Profiled reply delivery ended without [DONE]');
+        }
+        if (profile && !sawFinish) {
+          throw profileDeliveryError('missing_finish', 'Profiled reply delivery ended without finish_reason');
+        }
       } finally {
         try { await reader.cancel(); } catch {}
       }
@@ -3418,7 +3786,7 @@
       return ok;
     }
 
-    async function sendUserTurn(c, text, atts, useSearch, parentId) {
+    async function sendUserTurn(c, text, atts, useSearch, parentId, profileOptIn) {
       if (isBusy()) return;
       ensureSaved(c);
       closeSlash();
@@ -3437,13 +3805,15 @@
         const ok = await runSearch(c, u, a);
         if (!ok || !WS.convs[c.id]) { setTimeout(dispatchQueue, 0); return; }
       }
-      await generate(c, a);
+      await generate(c, a, { profile: !!profileOptIn });
     }
 
     let liveTimer = 0;
-    async function generate(c, a) {
+    async function generate(c, a, opts) {
+      const profile = !!(opts && opts.profile);
       const parent = c.nodes[a.parentId];
-      const messages = buildMessages(c, pathTo(c, parent.id));
+      const parentText = parent && typeof parent.content === 'string' ? parent.content : '';
+      const messages = profile ? [{ role: 'user', content: parentText }] : buildMessages(c, pathTo(c, parent.id));
       const greedyOnly = state.server.samplingEnabled === false;
       const sent = {
         effort: state.effort,
@@ -3460,7 +3830,7 @@
         deltas: 0, thinkDeltas: 0, thinkStart: 0, thinkEnd: 0, thinkUserToggled: false, stopped: false, raf: 0, lastPill: 0,
       };
       state.stream = S;
-      Object.assign(a, { content: '', reasoning: '', error: null, errorNoRetry: false, stats: null, thinkSec: null, thinkTok: null });
+      Object.assign(a, { content: '', reasoning: '', error: null, errorNoRetry: false, stats: null, thinkSec: null, thinkTok: null, profileBinding: null, profileDelivery: null, profileDeliveryError: null });
       updateComposerState();
       renderSidebar();
       if (curConv() === c) { renderThread(); scrollToBottom(true); }
@@ -3520,23 +3890,59 @@
       }, 100);
 
       const mark = () => { const now = performance.now(); if (!S.tFirst) S.tFirst = now; S.tLast = now; S.deltas++; };
-      const payload = {
-        model: state.model,
-        messages,
-        stream: true,
-        stream_options: { include_usage: true },
-        reasoning_effort: sent.effort,
-        ...(sent.temp !== null ? { temperature: sent.temp } : {}),
-        ...(sent.topP !== null ? { top_p: sent.topP } : {}),
-        ...(sent.topK !== null ? { top_k: sent.topK } : {}),
-        ...(sent.seed !== null ? { seed: sent.seed } : {}),
-        ...(sent.maxTokens ? { max_tokens: sent.maxTokens } : {}),
-        ...(sent.mode ? { mode: sent.mode } : {}),
-      };
+      const payload = profile
+        ? {
+            model: (state.fixture && state.fixture.model_id) || state.model,
+            messages: [{ role: 'user', content: parentText }],
+            stream: true,
+            stream_options: { include_usage: true },
+            max_tokens: profileLimitValue(),
+            reasoning_effort: sent.effort,
+            mode: 'nospec',
+          }
+        : {
+            model: state.model,
+            messages,
+            stream: true,
+            stream_options: { include_usage: true },
+            reasoning_effort: sent.effort,
+            ...(sent.temp !== null ? { temperature: sent.temp } : {}),
+            ...(sent.topP !== null ? { top_p: sent.topP } : {}),
+            ...(sent.topK !== null ? { top_k: sent.topK } : {}),
+            ...(sent.seed !== null ? { seed: sent.seed } : {}),
+            ...(sent.maxTokens ? { max_tokens: sent.maxTokens } : {}),
+            ...(sent.mode ? { mode: sent.mode } : {}),
+          };
       let res = null;
+      const attemptId = profile ? nextProfileAttemptId() : null;
+      let arm = null;
       try {
+        if (profile) {
+          const fx = state.fixture;
+          if (!fx || payload.model !== fx.model_id || !parentText) {
+            throw diagError('profile_unavailable', 'Configured fixture profile or single text turn is unavailable');
+          }
+          arm = await requestChatArm(attemptId, payload, ctrl.signal);
+          if (ctrl.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        }
         res = await streamChat(payload, ctrl.signal, {
           effort: sent.effort,
+          onHeaders: (headers) => {
+            if (!profile || !arm) return;
+            a.profileBinding = {
+              runId: headers.runId,
+              chatId: headers.chatId,
+              requestId: attemptId,
+              profileId: arm.profile_id,
+              profileGeneration: arm.profile_generation,
+              profileSha256: arm.profile_sha256,
+              capturePreset: arm.capture_preset,
+              payloadSha256: arm.payload_sha256,
+              delivery: 'streaming',
+            };
+            a.profileDelivery = 'streaming';
+            if (curConv() === c) replaceMsgEl(c, a);
+          },
           onReasoning: (t) => {
             if (sent.effort === 'off') return;
             mark();
@@ -3551,17 +3957,37 @@
             a.content += t;
             schedule();
           },
-        });
+        }, profile ? { profile: true, armHandle: arm.arm_handle, requestId: attemptId } : undefined);
+        if (profile) {
+          if (!res || !res.headers || !a.profileBinding || a.profileBinding.chatId !== res.headers.chatId || a.profileBinding.runId !== res.headers.runId) {
+            throw profileDeliveryError('binding_mismatch', 'Profiled reply headers do not match the persisted binding');
+          }
+          a.profileDelivery = 'complete';
+          a.profileBinding.delivery = 'complete';
+        }
       } catch (err) {
-        if (err && err.name === 'AbortError') S.stopped = true;
-        else { a.error = String((err && err.message) || err || 'Network error'); a.errorNoRetry = !!(err && err.noRetry); }
+        if (err && err.name === 'AbortError') {
+          S.stopped = true;
+          if (profile && a.profileBinding) {
+            a.profileDelivery = 'incomplete';
+            a.profileBinding.delivery = 'incomplete';
+            a.profileDeliveryError = 'stopped by user';
+          }
+        } else if (profile && a.profileBinding && (err && err.profileDelivery || err && err.name !== 'AbortError')) {
+          a.profileDelivery = 'incomplete';
+          a.profileDeliveryError = String((err && err.message) || err || 'profiled delivery incomplete');
+          a.profileBinding.delivery = 'incomplete';
+        } else {
+          a.error = String((err && err.message) || err || 'Network error');
+          a.errorNoRetry = !!(err && (err.noRetry || profile));
+        }
       } finally {
         if (S.raf) { cancelAnimationFrame(S.raf); clearTimeout(S.raf); }
         clearInterval(liveTimer);
         state.stream = null;
         if (S.thinkStart && !S.thinkEnd) S.thinkEnd = S.tLast || performance.now();
         if (S.thinkStart) { a.thinkSec = Math.round((S.thinkEnd - S.thinkStart) / 100) / 10; a.thinkTok = S.thinkDeltas; }
-        if (!a.error) {
+        if (!a.error && !a.profileDeliveryError) {
           const u = res && res.usage;
           const tm = res && res.timings;
           const compTokens = Number((u && u.completion_tokens) ?? (tm && tm.completion_tokens) ?? 0);
@@ -3643,6 +4069,8 @@
       sendBtn.title = stopMode ? 'Stop' : (busy ? 'Queue (sends when current reply finishes)' : 'Send (Enter)');
       sendBtn.disabled = !busy && !input.value.trim() && !state.attachments.length;
       input.placeholder = busy ? 'Type to queue a follow-up…' : (state.backendModel ? `Message ${state.backendModel}…` : 'Message…');
+      if (stopBtn) stopBtn.hidden = !busy;
+      syncFixtureUI();
     }
     function resizeInput() {
       input.style.height = 'auto';
@@ -3679,6 +4107,12 @@
       const text = input.value.trim();
       const atts = state.attachments.map(a => ({ name: a.name, size: a.size, tokens: a.tokens, text: a.text, lang: a.lang }));
       if (!text && !atts.length) return;
+      const profileOptIn = !!state.profileArmed;
+      if (profileOptIn) {
+        if (!inspectorEnabled || !state.fixture) { toast('Profile unavailable: configured fixture signal/profile is missing'); return; }
+        if (!text || atts.length || state.webSearch) { toast('Profile this reply supports one text turn only (no attachments or web search)'); return; }
+        if (isBusy()) { toast('Profile this reply applies to the next immediate foreground send'); return; }
+      }
       const c = curConv() || (WS.draft = newConv(null));
       input.value = '';
       state.attachments = [];
@@ -3693,7 +4127,8 @@
         renderSidebar();
         return;
       }
-      sendUserTurn(c, text, atts, state.webSearch);
+      if (profileOptIn) { state.profileArmed = false; syncFixtureUI(); }
+      sendUserTurn(c, text, atts, state.webSearch, undefined, profileOptIn);
     }
 
     /* ---------- Attachments ---------- */
@@ -4128,6 +4563,125 @@
       return entry;
     }
 
+    /* ---------- Q4SM-166 Workbench Models / Runs / Agents panels ---------- */
+    function setNavActive(name) {
+      $$('.q4-nav-item').forEach((b) => {
+        const on = b.dataset.nav === name;
+        b.classList.toggle('active', on);
+        if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+      });
+    }
+    function openModelsPanel() {
+      const fx = state.fixture && typeof state.fixture === 'object' ? state.fixture : null;
+      const fixtureHtml = fx
+        ? `<div class="info-card" data-testid="models-fixture">
+             <b>Configured offline CPU fixture</b><span class="pill ok">configured</span>
+             <ul>
+               <li>Model / profile: <code>${esc(fx.model_id || state.backendModel || 'qwen4-35b-a3b')}</code> · <code>${esc(fx.profile_id)}</code></li>
+               <li>Generation: <code>${esc(fx.profile_generation)}</code> · capture preset <code>${esc(fx.capture_preset)}</code></li>
+               <li>Profile SHA-256: <code>${esc(fx.profile_sha256)}</code></li>
+               <li>Limits: one text turn · input IDs [${esc((fx.input_ids || [101, 102, 103]).join(', '))}] · max input ${esc(String(fx.max_input_ids ?? 16))} · max output ${esc(String(fx.max_output_ids ?? 8))} · deadline ${esc(String(fx.deadline_ms ?? 30000))} ms</li>
+               <li>Worker: fixed offline CPU fake child (<code>${esc(fx.worker_mode || 'normal')}</code>) · evidence synthetic · no GPU, real model, layer or device timing.</li>
+               <li>Lifecycle controls are not present in Q166 (no load/switch/unload buttons and no implicit startup launch).</li>
+             </ul>
+           </div>`
+        : `<div class="info-card unavailable" data-testid="models-fixture-unavailable">
+             <b>Configured fixture profile unavailable</b><span class="pill bad">unavailable</span>
+             <p>This server did not advertise a configured chat fixture profile. Profiling is disabled; ordinary unprofiled chat remains available.</p>
+           </div>`;
+      const entry = openModal(
+        `<div class="info-panel" id="modelsPanel" data-testid="models-panel">
+           <div class="pop-head"><span>Models</span><button type="button" class="link-btn" data-x>Close</button></div>
+           <p>Loaded model is confirmed from server health: <b>${esc(state.backendModel || '—')}</b> · ${esc(state.backendText || 'local')}</p>
+           ${fixtureHtml}
+           <div class="info-card unavailable" data-testid="models-muse">
+             <b>Muse Glimmer 1.5</b><span class="pill bad">unavailable</span>
+             <ul>
+               <li>Reason: no qualified resident Muse Glimmer 1.5 chat worker; research-only assessment.</li>
+               <li>Load, switch and unload are disabled in Q166; no pretend Load action is offered.</li>
+             </ul>
+           </div>
+           <div class="info-card" data-testid="models-other">
+             <b>Other catalog entries</b><span class="pill">not configured</span>
+             <p>No additional approved resident profiles are configured in this offline fixture. Selection never triggers a launch.</p>
+           </div>
+         </div>`,
+        'narrow',
+      );
+      entry.m.querySelectorAll('[data-x]').forEach((b) => b.addEventListener('click', entry.close));
+      return entry;
+    }
+    function openAgentsPanel() {
+      const entry = openModal(
+        `<div class="info-panel" id="agentsPanel" data-testid="agents-panel">
+           <div class="pop-head"><span>Agents &amp; API</span><button type="button" class="link-btn" data-x>Close</button></div>
+           <div class="info-card" data-testid="agents-inference">
+             <b>Use inference from a client</b><span class="pill ok">configured</span>
+             <p>Loopback OpenAI-compatible transport: <code>${esc(location.origin)}/v1</code> (fixed same-origin base; no arbitrary destination or proxy).</p>
+             <p>Chat invocation requires its own <code>chat.invoke</code> credential. Profiled replies additionally require a one-use short-lived arm from the diagnostics service and separate diagnostic permission.</p>
+           </div>
+           <div class="info-card" data-testid="agents-mcp">
+             <b>Inspect runs via MCP</b><span class="pill">stdio · typed</span>
+             <p>Transport: stdio <code>python -B -m diagnostics.mcp_server --runtime-dir &lt;private runtime dir&gt;</code>. Secrets are placeholders only; no connected-agent status is invented.</p>
+             <ul>
+               <li>Existing seven diagnostic tools: <code>diag_v1_capabilities</code>, <code>diag_v1_runs_list</code>, <code>diag_v1_run_start</code>, <code>diag_v1_run_status</code>, <code>diag_v1_run_cancel</code>, <code>diag_v1_events_read</code>, <code>diag_v1_result_read</code>.</li>
+               <li>Bound chat tools: <code>diag_v1_chat_arm</code>, <code>diag_v1_chat_start</code> (also requires separate chat credential), <code>diag_v1_chat_read</code>.</li>
+               <li>Safe example: call <code>diag_v1_runs_list</code> with <code>{"limit":20}</code> or <code>diag_v1_chat_read</code> with a bound run ID; no shell, arbitrary command or raw JSON editor is exposed here.</li>
+             </ul>
+           </div>
+         </div>`,
+        'narrow',
+      );
+      entry.m.querySelectorAll('[data-x]').forEach((b) => b.addEventListener('click', entry.close));
+      return entry;
+    }
+    function openRunsUnavailablePanel() {
+      const entry = openModal(
+        `<div class="info-panel" id="runsPanel" data-testid="runs-unavailable">
+           <div class="pop-head"><span>Runs</span><button type="button" class="link-btn" data-x>Close</button></div>
+           <p>Runs unavailable: the fixture Inspector signal is absent. No Inspector asset or diagnostic request was made. Use ordinary unprofiled chat, or reopen from a server that advertises the fixture signal.</p>
+         </div>`,
+        'narrow',
+      );
+      entry.m.querySelectorAll('[data-x]').forEach((b) => b.addEventListener('click', entry.close));
+      return entry;
+    }
+    function setupWorkbenchNavigation() {
+      navTest.addEventListener('click', () => { setNavActive('test'); if (isMobile()) toggleSidebar(false); input.focus(); });
+      navModels.addEventListener('click', () => { setNavActive('models'); openModelsPanel(); });
+      navRuns.addEventListener('click', () => {
+        setNavActive('runs');
+        if (inspectorEnabled) void openInspector(navRuns);
+        else openRunsUnavailablePanel();
+      });
+      navAgents.addEventListener('click', () => { setNavActive('agents'); openAgentsPanel(); });
+      $('#testSettingsBtn').addEventListener('click', () => {
+        setNavActive('test');
+        testOutputLimit.focus();
+        if (typeof testOutputLimit.select === 'function') testOutputLimit.select();
+      });
+      testOutputLimit.addEventListener('input', () => {
+        const v = parseInt(testOutputLimit.value, 10);
+        if (Number.isFinite(v)) { state.testOutputLimit = v; syncFixtureUI(); }
+      });
+      testOutputLimit.addEventListener('change', () => {
+        const v = parseInt(testOutputLimit.value, 10);
+        if (Number.isFinite(v)) state.testOutputLimit = v;
+        profileLimitValue();
+        testOutputLimit.value = String(state.testOutputLimit);
+        syncFixtureUI();
+      });
+      profileToggle.addEventListener('change', () => {
+        if (profileToggle.disabled) { profileToggle.checked = false; state.profileArmed = false; syncFixtureUI(); return; }
+        state.profileArmed = !!profileToggle.checked;
+        syncFixtureUI();
+      });
+      stopBtn.addEventListener('click', () => {
+        if (state.searchCtrl) state.searchCtrl.abort();
+        if (state.stream) state.stream.ctrl.abort();
+      });
+    }
+
     /* =====================================================================
      * Fixture-only diagnostics Inspector drawer (lazy, gated by exact health header)
      * ===================================================================== */
@@ -4142,11 +4696,25 @@
       inspectorEnabled = enabled;
       inspectorBtn.hidden = !enabled;
       if (!enabled && inspectorOpen) closeInspector(false);
+      syncFixtureUI();
     }
-    async function openInspector(trigger) {
+    async function openInspector(trigger, target) {
       if (!inspectorEnabled) return;
       if (inspectorOpen) {
-        if (inspectorController) inspectorController.open();
+        if (inspectorController) {
+          if (target && target.runId && typeof inspectorController.inspectRun === 'function') {
+            inspectorController.inspectRun(target.runId, {
+              chatId: target.chatId,
+              requestId: target.requestId,
+              profileId: target.profileId,
+              profileGeneration: target.profileGeneration,
+              profileSha256: target.profileSha256,
+              capturePreset: target.capturePreset,
+              payloadSha256: target.payloadSha256,
+            });
+          }
+          inspectorController.open();
+        }
         return;
       }
       const active = trigger || document.activeElement;
@@ -4172,6 +4740,17 @@
         }
         inspectorHost.hidden = false;
         inspectorController.open();
+        if (target && target.runId && typeof inspectorController.inspectRun === 'function') {
+          inspectorController.inspectRun(target.runId, {
+            chatId: target.chatId,
+            requestId: target.requestId,
+            profileId: target.profileId,
+            profileGeneration: target.profileGeneration,
+            profileSha256: target.profileSha256,
+            capturePreset: target.capturePreset,
+            payloadSha256: target.payloadSha256,
+          });
+        }
       } catch (err) {
         if (!inspectorOpen) return;
         inspectorModulePromise = null;
@@ -4194,7 +4773,10 @@
       inspectorBtn.setAttribute('aria-expanded', 'false');
       if (inspectorController) inspectorController.close();
       inspectorHost.hidden = true;
-      const target = inspectorReturnFocus || inspectorBtn;
+      let target = inspectorReturnFocus || inspectorBtn;
+      if (target && !document.contains(target)) {
+        target = document.querySelector('.msg.assistant.last [data-testid="inspect-reply"]') || inspectorBtn;
+      }
       inspectorReturnFocus = null;
       if (returnFocus !== false && target && typeof target.focus === 'function' && document.contains(target)) {
         target.focus({ preventScroll: true });
@@ -4206,6 +4788,23 @@
       if (inspectorOpen) closeInspector(true);
       else void openInspector(inspectorBtn);
     });
+    async function openInspectorBinding(binding, trigger) {
+      if (!inspectorEnabled) {
+        toast('Inspector unavailable: fixture signal absent');
+        return;
+      }
+      if (!binding || !binding.runId) return;
+      await openInspector(trigger || inspectorBtn, {
+        runId: binding.runId,
+        chatId: binding.chatId,
+        requestId: binding.requestId,
+        profileId: binding.profileId,
+        profileGeneration: binding.profileGeneration,
+        profileSha256: binding.profileSha256,
+        capturePreset: binding.capturePreset,
+        payloadSha256: binding.payloadSha256,
+      });
+    }
 
     /* ---------- Command palette ---------- */
     let pal = null;
@@ -4745,7 +5344,7 @@
       const changed = state.backendModel !== model || state.model !== requestModel;
       state.backendModel = model;
       state.model = requestModel;
-      if (changed) updateComposerState();
+      if (changed) { updateComposerState(); syncFixtureUI(); }
     }
     function applyModelState(seq, value) {
       if (seq < modelAppliedSeq) return false;
@@ -4766,8 +5365,10 @@
         const r = await fetch('/health', { headers: authHeaders(false), cache: 'no-store' });
         if (!r.ok && (r.status === 401 || r.status === 403)) {
           if (!applyModelState(seq, '')) return false;
+          state.fixture = null;
           backendBadge.textContent = 'auth required';
           setStatus('offline');
+          syncFixtureUI();
           return false;
         }
         const d = await r.json();
@@ -4779,22 +5380,28 @@
             if (!applyModelState(seq, confirmedModel)) return false;
             if (d.max_seq) state.maxSeq = Number(d.max_seq) || state.maxSeq;
             state.backendText = d.backend || 'local GPU';
+            state.fixture = d.chat_fixture && typeof d.chat_fixture === 'object' ? d.chat_fixture : null;
             backendBadge.textContent = shortBackend(d);
             statusRow.title = state.backendText;
             setStatus(isBusy() ? 'busy' : 'online');
+            syncFixtureUI();
             updateContext();
             return true;
           }
           if (stateKind === 'unavailable') {
             if (!applyModelState(seq, '')) return false;
+            state.fixture = null;
             backendBadge.textContent = 'offline · retrying';
             setStatus('offline');
+            syncFixtureUI();
             return false;
           }
         }
         if (!applyModelState(seq, '')) return false;
+        state.fixture = null;
         backendBadge.textContent = 'offline · retrying';
         setStatus('offline');
+        syncFixtureUI();
         return false;
       } catch {
         if (!applyModelState(seq, '')) return false;
@@ -4906,6 +5513,8 @@
       applyTheme();
       applySidebar();
       applyArtWidth();
+      setupWorkbenchNavigation();
+      syncFixtureUI();
       await Store.init();
       const data = await Store.loadAll();
       for (const c of data.convs) {

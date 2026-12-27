@@ -46,7 +46,23 @@ class InspectorBrowserHarnessTests(unittest.TestCase):
         ):
             self.assertIn(marker, log, f"missing main CDP evidence marker: {marker}")
         transcript = result["transcript"]
-        self.assertEqual(len(transcript["tools"]), 7)
+        self.assertEqual(len(transcript["tools"]), 10)
+        self.assertEqual(
+            transcript["tools"][:7],
+            [
+                "diag_v1_capabilities",
+                "diag_v1_runs_list",
+                "diag_v1_run_start",
+                "diag_v1_run_status",
+                "diag_v1_run_cancel",
+                "diag_v1_events_read",
+                "diag_v1_result_read",
+            ],
+        )
+        self.assertEqual(
+            transcript["tools"][7:],
+            ["diag_v1_chat_arm", "diag_v1_chat_start", "diag_v1_chat_read"],
+        )
         self.assertEqual(transcript["mcp_before_done"]["token_ids"], [201])
         self.assertFalse(transcript["mcp_before_done"]["complete"])
         self.assertFalse(transcript["mcp_before_done"]["terminal"])

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from '
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import DiagnosticsPanel from '../diagnostics/DiagnosticsPanel';
 import type { DiagnosticClient } from '../diagnostics/client';
-import type { InspectorMount } from './mount';
+import type { InspectorFocusTarget, InspectorMount } from './mount';
 import { bootstrapFixtureSession } from './bootstrap';
 
 interface InspectorAppProps {
@@ -22,6 +22,7 @@ const FOCUSABLE = [
 
 export default function InspectorApp({ mount, client, onClose }: InspectorAppProps) {
   const active = useSyncExternalStore(mount.subscribe, mount.getSnapshot, () => false);
+  const [focusTarget, setFocusTarget] = useState<InspectorFocusTarget | null>(() => mount.getFocusTarget());
   const [sheet, setSheet] = useState(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
       ? window.matchMedia('(max-width: 767px)').matches
@@ -51,6 +52,10 @@ export default function InspectorApp({ mount, client, onClose }: InspectorAppPro
     });
     return () => window.cancelAnimationFrame(frame);
   }, [active]);
+
+  useEffect(() => {
+    return mount.subscribeFocus((target) => setFocusTarget(target));
+  }, [mount]);
 
   const requestClose = () => {
     if (onClose) onClose();
@@ -109,7 +114,7 @@ export default function InspectorApp({ mount, client, onClose }: InspectorAppPro
         <div className="inspector-head-copy">
           <h1>Diagnostics Inspector</h1>
           <p>
-            Fixture-only offline view · simulated / fixed CPU fake source only · never a chat trace or correlation
+            Fixture-only offline view · simulated / fixed CPU fake source only · unbound runs are never a chat trace or correlation; bound profile runs link only by immutable attempt
           </p>
         </div>
         <button
@@ -131,6 +136,21 @@ export default function InspectorApp({ mount, client, onClose }: InspectorAppPro
           isActive={mount.isActive}
           registerAbort={mount.registerAbort}
           variant="inspector"
+          focusRunId={focusTarget?.runId ?? null}
+          focusNonce={focusTarget?.nonce ?? 0}
+          focusMeta={
+            focusTarget
+              ? {
+                  chatId: focusTarget.chatId,
+                  requestId: focusTarget.requestId,
+                  profileId: focusTarget.profileId,
+                  profileGeneration: focusTarget.profileGeneration,
+                  profileSha256: focusTarget.profileSha256,
+                  capturePreset: focusTarget.capturePreset,
+                  payloadSha256: focusTarget.payloadSha256,
+                }
+              : null
+          }
         />
       </div>
     </div>

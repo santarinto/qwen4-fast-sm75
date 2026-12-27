@@ -1,4 +1,4 @@
-"""In-process fixture/auth negatives plus seven-operation HTTP/MCP/CLI fixture parity."""
+"""In-process fixture/auth negatives plus all-operation HTTP/MCP/CLI fixture parity."""
 from __future__ import annotations
 
 import json
@@ -196,7 +196,7 @@ class FixtureAuthAndLifespanNegatives(unittest.TestCase):
 
 
 class FixtureWireParityTests(unittest.TestCase):
-    def test_all_seven_operations_http_session_mcp_cli_parity_errors_and_sse_reconnect(self) -> None:
+    def test_all_operations_http_session_mcp_cli_parity_errors_and_sse_reconnect(self) -> None:
         with temp_workdir("q4sm165-parity-") as td:
             barrier = td / "iq-release"
             barrier.write_text("release\n", encoding="utf-8")
@@ -240,6 +240,9 @@ class FixtureWireParityTests(unittest.TestCase):
                                     "diag_v1_run_cancel",
                                     "diag_v1_events_read",
                                     "diag_v1_result_read",
+                                    "diag_v1_chat_arm",
+                                    "diag_v1_chat_start",
+                                    "diag_v1_chat_read",
                                 ])
                                 # 1 capabilities: HTTP session == MCP == CLI canonical bytes.
                                 http_caps = session_get("/capabilities")

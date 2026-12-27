@@ -250,7 +250,7 @@ class HTTPContractTests(unittest.TestCase):
                         async with ClientSession(read_stream, write_stream) as session:
                             await session.initialize()
                             listed = await session.list_tools()
-                            self.assertEqual(len(listed.tools), 7)
+                            self.assertEqual(len(listed.tools), 10)
                             cap = await session.call_tool("diag_v1_capabilities", {})
                             self.assertTrue(cap.isError)
                             self.assertEqual(cap.structuredContent["error"]["code"], "service_unavailable")

@@ -49,8 +49,12 @@ class IqStdioWorker:
         profile: IqStdioProfile,
         stop_event: threading.Event | None = None,
         created_monotonic: float | None = None,
+        deadline_monotonic: float | None = None,
+        gate_lock: threading.RLock | None = None,
+        observer: Any | None = None,
     ):
         self.store = store
+        self.observer = observer
         self.run_id = run_id
         self.request_id = request_id
         self.limits = limits
@@ -58,8 +62,13 @@ class IqStdioWorker:
         self.max_new_tokens = int(max_new_tokens)
         self.profile = profile
         self.stop_event = stop_event or threading.Event()
+        self.gate_lock = gate_lock or threading.RLock()
         self.created_monotonic = created_monotonic if created_monotonic is not None else time.monotonic()
-        self.deadline_monotonic = self.created_monotonic + limits.deadline_ms / 1000.0
+        self.deadline_monotonic = (
+            float(deadline_monotonic)
+            if deadline_monotonic is not None
+            else self.created_monotonic + limits.deadline_ms / 1000.0
+        )
         self.cancel_event = threading.Event()
         self.thread: threading.Thread | None = None
         self.transport: IqStdioTransport | None = None
@@ -74,7 +83,8 @@ class IqStdioWorker:
             self.thread.join(timeout=timeout)
 
     def request_cancel(self) -> None:
-        self.cancel_event.set()
+        with self.gate_lock:
+            self.cancel_event.set()
 
     @staticmethod
     def _now_ns() -> int:
@@ -184,28 +194,123 @@ class IqStdioWorker:
         done_seen = False
         provisional_cleanup_done = False
 
-        def commit_running() -> None:
-            self._commit(
+        def commit_running() -> bool:
+            updated = self._commit(
                 iq_events.running_event(
                     self.run_id,
                     self.request_id,
                     observed_ns=self._now_ns(),
                 )
             )
+            return bool(
+                updated is not None
+                and isinstance(updated, m.StateEvent)
+                and updated.payload.state == "running"
+            )
+
+        def classify_blocked_commit() -> None:
+            nonlocal outcome_state, outcome_reason, error_code, error_message
+            try:
+                snap2 = self.store.get_snapshot(self.run_id)
+            except Exception:
+                outcome_state = "failed"
+                outcome_reason = "engine_running_not_committed"
+                error_code = outcome_reason
+                error_message = "could not verify run state before worker spawn"
+                return
+            if snap2.terminal:
+                outcome_state = snap2.state
+                outcome_reason = snap2.terminal_reason or snap2.state
+            elif snap2.state in ("cancelling", "cancelled"):
+                outcome_state = "cancelled"
+                outcome_reason = "cancelled"
+            elif self.cancel_event.is_set():
+                outcome_state = "cancelled"
+                outcome_reason = "cancelled"
+            elif time.monotonic() >= self.deadline_monotonic:
+                outcome_state = "timed_out"
+                outcome_reason = "deadline_exceeded"
+            else:
+                outcome_state = "failed"
+                outcome_reason = "engine_running_not_committed"
+                error_code = outcome_reason
+                error_message = "running state event was not committed before worker spawn"
+
+        def dispatch_guard_ok() -> bool:
+            """Single invariant for post-READY GEN dispatch.
+
+            Returns false when any shutdown, cancellation or absolute-deadline
+            condition wins, recording the control outcome where applicable.
+            Dispatch is the exclusive else of the final call to this guard.
+            """
+            nonlocal outcome_state, outcome_reason, stop_requested
+            if outcome_state is not None or stop_requested:
+                return False
+            if self.stop_event.is_set():
+                stop_requested = True
+                return False
+            if self.cancel_event.is_set():
+                outcome_state = "cancelled"
+                outcome_reason = "cancelled"
+                return False
+            if time.monotonic() >= self.deadline_monotonic:
+                outcome_state = "timed_out"
+                outcome_reason = "deadline_exceeded"
+                return False
+            return True
 
         try:
-            commit_running()
-            transport = IqStdioTransport(self.profile, self.store.runtime_dir)
-            self.transport = transport
-            try:
-                transport.start()
-            except IqFailure as exc:
-                outcome_state = "failed"
-                outcome_reason = exc.code
-                error_code = exc.code
-                error_message = exc.message
+            # Serialize spawn/commit with cancellation and absolute expiry. The
+            # manager cancellation path holds the same gate_lock across the store
+            # cancellation commit and cancel signal.
+            with self.gate_lock:
+                if self.stop_event.is_set():
+                    stop_requested = True
+                elif self.cancel_event.is_set():
+                    outcome_state = "cancelled"
+                    outcome_reason = "cancelled"
+                elif time.monotonic() >= self.deadline_monotonic:
+                    outcome_state = "timed_out"
+                    outcome_reason = "deadline_exceeded"
+                else:
+                    try:
+                        start_snap = self.store.get_snapshot(self.run_id)
+                    except Exception as exc:
+                        start_snap = None
+                        outcome_state = "failed"
+                        outcome_reason = "engine_worker_error"
+                        error_code = outcome_reason
+                        error_message = f"snapshot before spawn failed: {type(exc).__name__}"
+                    if outcome_state is None and start_snap is not None:
+                        if start_snap.terminal:
+                            outcome_state = start_snap.state
+                            outcome_reason = start_snap.terminal_reason or start_snap.state
+                        elif start_snap.state in ("cancelling", "cancelled"):
+                            outcome_state = "cancelled"
+                            outcome_reason = "cancelled"
+                    if outcome_state is None:
+                        if not commit_running():
+                            classify_blocked_commit()
+                        elif self.stop_event.is_set():
+                            stop_requested = True
+                        elif self.cancel_event.is_set():
+                            outcome_state = "cancelled"
+                            outcome_reason = "cancelled"
+                        elif time.monotonic() >= self.deadline_monotonic:
+                            outcome_state = "timed_out"
+                            outcome_reason = "deadline_exceeded"
+                        else:
+                            transport = IqStdioTransport(self.profile, self.store.runtime_dir)
+                            self.transport = transport
+                            try:
+                                transport.start()
+                            except IqFailure as exc:
+                                outcome_state = "failed"
+                                outcome_reason = exc.code
+                                error_code = exc.code
+                                error_message = exc.message
 
-            if transport.proc is not None and outcome_state is None:
+            if transport is not None and transport.proc is not None and outcome_state is None:
                 handshake_deadline = min(self.deadline_monotonic, time.monotonic() + HANDSHAKE_TIMEOUT_S)
                 while True:
                     if self.stop_event.is_set():
@@ -267,51 +372,68 @@ class IqStdioWorker:
                     error_message = "child emitted generation output before READY"
                     break
 
-            if (
-                outcome_state is None
-                and handshake_done
-                and not stop_requested
-                and not self.stop_event.is_set()
-                and not self.cancel_event.is_set()
-                and time.monotonic() < self.deadline_monotonic
-            ):
-                try:
-                    buffered = transport.buffered_stdout_summary()
-                except IqFailure as exc:
-                    outcome_state = "failed"
-                    outcome_reason = exc.code
-                    error_code = exc.code
-                    error_message = exc.message
-                    buffered = None
-                if outcome_state is None and buffered is not None and buffered["has_buffered"]:
-                    outcome_state = "failed"
-                    outcome_reason = "engine_protocol_error"
-                    error_code = "engine_protocol_error"
-                    parts: list[str] = []
-                    if buffered["pending_line_count"]:
-                        parts.append(f"{buffered['pending_line_count']} buffered line(s)")
-                    if buffered["partial_bytes"]:
-                        parts.append(
-                            f"{buffered['partial_bytes']} buffered partial byte(s): {buffered['partial_excerpt']!r}"
-                        )
-                    error_message = ("child emitted buffered output before GEN: " + "; ".join(parts))[:512]
-                if outcome_state is None:
-                    try:
-                        line = format_gen(self.input_ids, self.max_new_tokens)
-                        transport.send_line(line)
-                        gen_sent = True
-                    except (ValueError, IqFailure) as exc:
-                        outcome_state = "failed"
-                        if isinstance(exc, IqFailure):
-                            outcome_reason = exc.code
-                            error_code = exc.code
-                            error_message = exc.message
-                        else:
+            if outcome_state is None and handshake_done and transport is not None:
+                # Serialize the complete GEN dispatch guard with shutdown,
+                # cancellation, original absolute deadline, journal state and
+                # buffered-output checks under the same gate. GEN dispatch is
+                # the exclusive else of the final guard; shutdown cannot fall
+                # through to send_line.
+                with self.gate_lock:
+                    if dispatch_guard_ok():
+                        try:
+                            dispatch_snap = self.store.get_snapshot(self.run_id)
+                        except Exception as exc:
+                            dispatch_snap = None
+                            outcome_state = "failed"
+                            outcome_reason = "engine_worker_error"
+                            error_code = outcome_reason
+                            error_message = f"snapshot before GEN failed: {type(exc).__name__}"
+                        if dispatch_guard_ok() and outcome_state is None and dispatch_snap is not None:
+                            if dispatch_snap.terminal:
+                                outcome_state = dispatch_snap.state
+                                outcome_reason = dispatch_snap.terminal_reason or dispatch_snap.state
+                            elif dispatch_snap.state in ("cancelling", "cancelled"):
+                                outcome_state = "cancelled"
+                                outcome_reason = "cancelled"
+                        buffered = None
+                        if dispatch_guard_ok():
+                            try:
+                                buffered = transport.buffered_stdout_summary()
+                            except IqFailure as exc:
+                                outcome_state = "failed"
+                                outcome_reason = exc.code
+                                error_code = exc.code
+                                error_message = exc.message
+                                buffered = None
+                        if outcome_state is None and dispatch_guard_ok() and buffered is not None and buffered["has_buffered"]:
+                            outcome_state = "failed"
                             outcome_reason = "engine_protocol_error"
                             error_code = "engine_protocol_error"
-                            error_message = str(exc)[:512]
+                            parts: list[str] = []
+                            if buffered["pending_line_count"]:
+                                parts.append(f"{buffered['pending_line_count']} buffered line(s)")
+                            if buffered["partial_bytes"]:
+                                parts.append(
+                                    f"{buffered['partial_bytes']} buffered partial byte(s): {buffered['partial_excerpt']!r}"
+                                )
+                            error_message = ("child emitted buffered output before GEN: " + "; ".join(parts))[:512]
+                        if dispatch_guard_ok():
+                            try:
+                                line = format_gen(self.input_ids, self.max_new_tokens)
+                                transport.send_line(line)
+                                gen_sent = True
+                            except (ValueError, IqFailure) as exc:
+                                outcome_state = "failed"
+                                if isinstance(exc, IqFailure):
+                                    outcome_reason = exc.code
+                                    error_code = exc.code
+                                    error_message = exc.message
+                                else:
+                                    outcome_reason = "engine_protocol_error"
+                                    error_code = "engine_protocol_error"
+                                    error_message = str(exc)[:512]
 
-            while outcome_state is None and not stop_requested:
+            while outcome_state is None and not stop_requested and transport is not None:
                 if self.stop_event.is_set():
                     stop_requested = True
                     break
@@ -368,6 +490,7 @@ class IqStdioWorker:
                         )
                         break
                     observed_ns = self._now_ns()
+                    committed_ids: list[int] = []
                     for token_id in ids:
                         output_index = len(wire_emitted_ids)
                         wire_emitted_ids.append(token_id)
@@ -381,7 +504,13 @@ class IqStdioWorker:
                             burst_index=burst_index,
                             observed_ns=observed_ns,
                         )
-                        self._commit(ev)
+                        if self._commit(ev) is not None:
+                            committed_ids.append(token_id)
+                    if committed_ids and self.observer is not None:
+                        try:
+                            self.observer.on_tokens(committed_ids, observed_ns, burst_index)
+                        except Exception:
+                            pass
                     burst_index += 1
                     continue
                 if isinstance(message, DoneMessage):
@@ -426,6 +555,7 @@ class IqStdioWorker:
 
             if (
                 outcome_state == "succeeded"
+                and transport is not None
                 and transport.proc is not None
                 and not stop_requested
                 and not self.cancel_event.is_set()
@@ -532,7 +662,8 @@ class IqStdioWorker:
             # Generation cancellation/deadline gets a bounded protocol drain before teardown.
             # Cancel during READY has no accepted generation to drain; teardown follows directly.
             if (
-                transport.proc is not None
+                transport is not None
+                and transport.proc is not None
                 and outcome_state in ("cancelled", "timed_out")
                 and not stop_requested
                 and gen_sent
@@ -541,16 +672,17 @@ class IqStdioWorker:
                 drain_info = self._drain_child(transport, cancel_signal=True)
             if not provisional_cleanup_done:
                 if stop_requested:
-                    cleanup_info = transport.stop_and_reap(0.25, send_quit=False)
-                elif transport.proc is not None:
+                    if transport is not None:
+                        cleanup_info = transport.stop_and_reap(0.25, send_quit=False)
+                elif transport is not None and transport.proc is not None:
                     cleanup_info = transport.stop_and_reap(
                         max(0.05, self.limits.cleanup_grace_ms / 1000.0),
                         send_quit=True,
                     )
-                else:
+                elif transport is not None:
                     cleanup_info = transport.cleanup_summary()
 
-            if transport.proc is not None:
+            if transport is not None and transport.proc is not None:
                 cleanup_failed = not bool(cleanup_info.get("reaped")) or bool(cleanup_info.get("stderr_thread_alive"))
                 if cleanup_failed and outcome_state in ("succeeded", "cancelled", "timed_out"):
                     outcome_state = "failed"

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   Capabilities,
+  ChatRunReadResponse,
   EventPage,
   MissingField,
   ResultResponse,
@@ -102,6 +103,76 @@ export interface DiagnosticsPanelProps {
   /** Optional immediate abort hook invoked when the Inspector mount closes. */
   registerAbort?: (handler: () => void) => () => void;
   variant?: 'lab' | 'inspector';
+  /** Exact bound run selected by a shell Inspect action (immutable attempt target). */
+  focusRunId?: string | null;
+  focusNonce?: number;
+  focusMeta?: {
+    chatId?: string;
+    requestId?: string;
+    profileId?: string;
+    profileGeneration?: string;
+    profileSha256?: string;
+    capturePreset?: string;
+    payloadSha256?: string;
+  } | null;
+}
+
+interface ExpectedBindingTarget {
+  runId: string;
+  chatId?: string;
+  requestId?: string;
+  profileId?: string;
+  profileGeneration?: string;
+  profileSha256?: string;
+  capturePreset?: string;
+  payloadSha256?: string;
+}
+
+type BindingGate = 'direct' | 'pending' | 'verified' | 'mismatch';
+
+function expectedBindingComplete(expected: ExpectedBindingTarget): boolean {
+  return Boolean(
+    expected.runId &&
+      expected.chatId &&
+      expected.requestId &&
+      expected.profileId &&
+      expected.profileGeneration &&
+      expected.profileSha256 &&
+      expected.capturePreset &&
+      expected.payloadSha256,
+  );
+}
+
+function bindingMatchesExpected(
+  binding: ChatRunReadResponse['binding'],
+  expected: ExpectedBindingTarget,
+): boolean {
+  if (!expectedBindingComplete(expected)) return false;
+  return (
+    binding.run_id === expected.runId &&
+    binding.chat_completion_id === expected.chatId &&
+    binding.request_id === expected.requestId &&
+    binding.profile_id === expected.profileId &&
+    binding.profile_generation === expected.profileGeneration &&
+    binding.profile_sha256 === expected.profileSha256 &&
+    binding.capture_preset === expected.capturePreset &&
+    binding.payload_sha256 === expected.payloadSha256
+  );
+}
+
+function expectedMatchText(
+  binding: ChatRunReadResponse['binding'],
+  expected: ExpectedBindingTarget,
+): string {
+  return [
+    `request=${String(binding.request_id === expected.requestId)}`,
+    `chat=${String(binding.chat_completion_id === expected.chatId)}`,
+    `profile_generation=${String(binding.profile_generation === expected.profileGeneration)}`,
+    `profile_digest=${String(binding.profile_sha256 === expected.profileSha256)}`,
+    `profile=${String(binding.profile_id === expected.profileId)}`,
+    `preset=${String(binding.capture_preset === expected.capturePreset)}`,
+    `payload=${String(binding.payload_sha256 === expected.payloadSha256)}`,
+  ].join(' · ');
 }
 
 let uiCounter = 0;
@@ -166,6 +237,9 @@ export default function DiagnosticsPanel({
   isActive,
   registerAbort,
   variant = 'lab',
+  focusRunId = null,
+  focusNonce = 0,
+  focusMeta = null,
 }: DiagnosticsPanelProps) {
   const [sessionReady, setSessionReady] = useState(false);
   const [bootInFlight, setBootInFlight] = useState(false);
@@ -186,6 +260,11 @@ export default function DiagnosticsPanel({
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [catchingUp, setCatchingUp] = useState(false);
+  const [chatRead, setChatRead] = useState<ChatRunReadResponse | null>(null);
+  const [chatReadError, setChatReadError] = useState<string | null>(null);
+  const [chatReadMissing, setChatReadMissing] = useState(false);
+  const [inspectTarget, setInspectTarget] = useState<ExpectedBindingTarget | null>(null);
+  const [bindingMismatch, setBindingMismatch] = useState(false);
 
   const activeRef = useRef(active);
   activeRef.current = active;
@@ -200,6 +279,8 @@ export default function DiagnosticsPanel({
   const mountGenRef = useRef(0);
   const bootAbortRef = useRef<AbortController | null>(null);
   const bootGenRef = useRef(0);
+  const focusNonceRef = useRef(-1);
+  const appliedFocusKeyRef = useRef('');
   const liveControllersRef = useRef<Set<AbortController>>(new Set());
   const runsQueueRef = useRef<{ gen: number; tail: Promise<void> }>({
     gen: 0,
@@ -212,6 +293,31 @@ export default function DiagnosticsPanel({
   });
   followRef.current = follow;
   selectedRef.current = selectedRunId;
+
+  const bindingGate: BindingGate = !inspectTarget
+    ? 'direct'
+    : bindingMismatch || !expectedBindingComplete(inspectTarget)
+      ? 'mismatch'
+      : chatRead && bindingMatchesExpected(chatRead.binding, inspectTarget)
+        ? 'verified'
+        : chatRead || chatReadMissing || chatReadError
+          ? 'mismatch'
+          : 'pending';
+  const evidenceLocked = bindingGate === 'pending' || bindingGate === 'mismatch';
+
+  useEffect(() => {
+    if (!evidenceLocked) return;
+    cursorRef.current = '0';
+    snapshotRef.current = null;
+    resultRef.current = null;
+    pageMetaRef.current = null;
+    setEvents([]);
+    setSnapshot(null);
+    setResult(null);
+    setPageMeta(null);
+    setEventGap(null);
+    setCatchingUp(false);
+  }, [evidenceLocked]);
 
   const isAlive = useCallback(
     () => activeRef.current && (isActive ? isActive() : true),
@@ -395,7 +501,7 @@ export default function DiagnosticsPanel({
     };
   }, [active, handleAuthFailure, isCurrentGen, readRuns, releaseController, sessionReady, trackController]);
 
-  const selectRun = useCallback((runId: string) => {
+  const selectRun = useCallback((runId: string, target: ExpectedBindingTarget | null = null) => {
     selectedRef.current = runId;
     selectedEpochRef.current += 1;
     cursorRef.current = '0';
@@ -412,7 +518,33 @@ export default function DiagnosticsPanel({
     setActionError(null);
     setFollow(true);
     setCatchingUp(false);
+    setChatRead(null);
+    setChatReadError(null);
+    setChatReadMissing(false);
+    setInspectTarget(target);
+    setBindingMismatch(false);
   }, []);
+
+  useEffect(() => {
+    if (!active || !sessionReady || !focusRunId) return;
+    const focusKey = `${focusNonce}:${focusRunId}`;
+    if (appliedFocusKeyRef.current === focusKey) return;
+    appliedFocusKeyRef.current = focusKey;
+    focusNonceRef.current = focusNonce;
+    // A saved reply Inspect target must carry the complete immutable binding.
+    // Missing fields remain in the target so the gate fails closed.
+    const target: ExpectedBindingTarget = {
+      runId: focusRunId,
+      chatId: focusMeta?.chatId,
+      requestId: focusMeta?.requestId,
+      profileId: focusMeta?.profileId,
+      profileGeneration: focusMeta?.profileGeneration,
+      profileSha256: focusMeta?.profileSha256,
+      capturePreset: focusMeta?.capturePreset,
+      payloadSha256: focusMeta?.payloadSha256,
+    };
+    selectRun(focusRunId, target);
+  }, [active, focusMeta, focusNonce, focusRunId, selectRun, sessionReady]);
 
   const mergeEvents = useCallback((incoming: AnyEvent[]) => {
     setEvents((prev) => {
@@ -625,6 +757,8 @@ export default function DiagnosticsPanel({
 
   useEffect(() => {
     if (!active || !sessionReady || !selectedRunId) return undefined;
+    // Do not fetch selected-run evidence until a saved-reply target binding is verified.
+    if (bindingGate !== 'direct' && bindingGate !== 'verified') return undefined;
     const effectGen = mountGenRef.current;
     let stopped = false;
     let timer = 0;
@@ -668,8 +802,72 @@ export default function DiagnosticsPanel({
     };
   }, [
     active,
+    bindingGate,
     enqueueSelected,
     follow,
+    handleAuthFailure,
+    isCurrentGen,
+    releaseController,
+    selectedRunId,
+    sessionReady,
+    trackController,
+  ]);
+
+  useEffect(() => {
+    if (!active || !sessionReady || !selectedRunId) {
+      setChatRead(null);
+      setChatReadError(null);
+      setChatReadMissing(false);
+      return undefined;
+    }
+    const effectGen = mountGenRef.current;
+    let stopped = false;
+    let timer = 0;
+    let inFlight: AbortController | null = null;
+    const runId = selectedRunId;
+    const schedule = (delay: number) => {
+      if (!stopped) timer = window.setTimeout(() => void tick(), delay);
+    };
+    const tick = async () => {
+      if (stopped || inFlight || !isCurrentGen(effectGen) || selectedRef.current !== runId) return;
+      inFlight = trackController();
+      try {
+        const binding = await client.chatRead(runId, { after: '0', limit: 64 }, { signal: inFlight.signal });
+        if (!isCurrentGen(effectGen) || selectedRef.current !== runId || inFlight.signal.aborted) return;
+        setChatRead(binding);
+        setChatReadError(null);
+        setChatReadMissing(false);
+      } catch (err) {
+        if (isAbortError(err)) return;
+        if (!isCurrentGen(effectGen) || selectedRef.current !== runId) return;
+        if (err instanceof DiagnosticsApiError && err.status === 404) {
+          setChatRead(null);
+          setChatReadError(null);
+          setChatReadMissing(true);
+        } else if (isAuthError(err)) {
+          handleAuthFailure(err);
+        } else {
+          setChatRead(null);
+          setChatReadError(errorText(err));
+        }
+      } finally {
+        if (inFlight) releaseController(inFlight);
+        inFlight = null;
+        if (!stopped) schedule(400);
+      }
+    };
+    schedule(0);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+      if (inFlight) {
+        inFlight.abort();
+        releaseController(inFlight);
+      }
+    };
+  }, [
+    active,
+    client,
     handleAuthFailure,
     isCurrentGen,
     releaseController,
@@ -769,6 +967,7 @@ export default function DiagnosticsPanel({
   const cancelRun = async () => {
     const targetRunId = selectedRef.current;
     if (!targetRunId) return;
+    if (inspectTarget && bindingGate !== 'verified') return;
     const gen = mountGenRef.current;
     if (!isCurrentGen(gen)) return;
     setBusy(true);
@@ -776,7 +975,22 @@ export default function DiagnosticsPanel({
     const controller = trackController();
     try {
       const body: CancelRequestBody = { request_id: nextUiRequestId('ui-cancel') };
-      const next = await client.runCancel(targetRunId, body, { signal: controller.signal });
+      const expectedBinding =
+        inspectTarget && bindingGate === 'verified'
+          ? {
+              requestId: inspectTarget.requestId,
+              chatId: inspectTarget.chatId,
+              profileId: inspectTarget.profileId,
+              profileGeneration: inspectTarget.profileGeneration,
+              profileSha256: inspectTarget.profileSha256,
+              capturePreset: inspectTarget.capturePreset,
+              payloadSha256: inspectTarget.payloadSha256,
+            }
+          : undefined;
+      const next = await client.runCancel(targetRunId, body, {
+        signal: controller.signal,
+        expectedBinding,
+      });
       if (!isCurrentGen(gen) || controller.signal.aborted) return;
       const fresh = isSnapshotFresh(next);
       recordCancelAck(targetRunId, next);
@@ -794,7 +1008,16 @@ export default function DiagnosticsPanel({
     } catch (err) {
       if (isAbortError(err) || !isCurrentGen(gen)) return;
       if (isAuthError(err)) handleAuthFailure(err);
-      else setActionError(errorText(err));
+      else if (
+        inspectTarget &&
+        err instanceof DiagnosticsApiError &&
+        ((err.status === 409 && err.code === 'binding_mismatch') || err.status === 404)
+      ) {
+        setBindingMismatch(true);
+        setActionError(
+          `Cancellation blocked (${err.code}): the saved reply binding no longer matches this run. Evidence is hidden and actions are disabled; select the run directly to inspect it.`,
+        );
+      } else setActionError(errorText(err));
     } finally {
       releaseController(controller);
       if (isCurrentGen(gen)) setBusy(false);
@@ -855,9 +1078,12 @@ export default function DiagnosticsPanel({
     !snapshot ||
     terminal ||
     cancelling ||
-    showCatchingUp;
+    showCatchingUp ||
+    evidenceLocked;
   const iqRun = snapshot?.descriptor.adapter === 'iq_stdio';
   const iqAdapter = capabilities?.adapters.find((adapter) => adapter.adapter.endsWith('iq_stdio'));
+  const coreOperations = capabilities ? capabilities.operations.filter((op) => !op.name.startsWith('chat_')) : [];
+  const chatOperations = capabilities ? capabilities.operations.filter((op) => op.name.startsWith('chat_')) : [];
 
   return (
     <>
@@ -879,6 +1105,14 @@ export default function DiagnosticsPanel({
         </span>
       </div>
 
+      {!selectedRunId && (
+        <div className="lab-missing" data-testid="inspector-empty-reasons">
+          No run selected. Missing evidence reasons: no bound chat reply selected; native layer/device timing is
+          unsupported for the offline fake CPU fixture; GPU/model weights and prompt text are not applicable or stored;
+          no live model, GPU or timing claim is fabricated. Open Runs or use Inspect on a bound assistant message.
+        </div>
+      )}
+
       {bootError && (
         <div className="lab-error" role="alert" data-testid="boot-error">
           Lab session unavailable: {bootError}{' '}
@@ -897,6 +1131,25 @@ export default function DiagnosticsPanel({
         <div className="lab-error" role="alert" data-testid="action-error">
           {actionError}
         </div>
+      )}
+      {inspectTarget && evidenceLocked && (
+        <section
+          className="lab-panel"
+          data-testid="binding-gate"
+          data-gate-state={bindingGate}
+          aria-labelledby="binding-gate-heading"
+        >
+          <h2 id="binding-gate-heading">Saved reply binding verification</h2>
+          <p
+            className={bindingGate === 'mismatch' ? 'lab-error' : 'lab-sub'}
+            role="status"
+            data-testid="binding-gate-message"
+          >
+            {bindingGate === 'pending'
+              ? `Verifying saved reply run ${inspectTarget.runId} against its exact attempt, chat ID, profile generation and digest before showing diagnostic evidence or enabling actions.`
+              : `Saved reply binding for run ${inspectTarget.runId} could not be verified (stale, missing or mismatched immutable fields). Diagnostic evidence is hidden and actions are disabled. Select the run directly to inspect the current run as a new target.`}
+          </p>
+        </section>
       )}
 
       <section className="lab-panel" id="capabilities" aria-labelledby="cap-heading">
@@ -974,7 +1227,7 @@ export default function DiagnosticsPanel({
                   </tr>
                 </thead>
                 <tbody>
-                  {capabilities.operations.map((op) => (
+                  {coreOperations.map((op) => (
                     <tr key={op.name}>
                       <td>{op.name}</td>
                       <td className="lab-mono">{op.mcp_name}</td>
@@ -988,6 +1241,37 @@ export default function DiagnosticsPanel({
                 </tbody>
               </table>
             </div>
+            {chatOperations.length > 0 && (
+              <>
+                <h3>Bound chat invocation operations</h3>
+                <div className="lab-table-wrap">
+                  <table className="lab-table" data-testid="chat-operations-table">
+                    <thead>
+                      <tr>
+                        <th>Operation</th>
+                        <th>MCP tool</th>
+                        <th>HTTP</th>
+                        <th>Role</th>
+                        <th>Available</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {chatOperations.map((op) => (
+                        <tr key={op.name}>
+                          <td>{op.name}</td>
+                          <td className="lab-mono">{op.mcp_name}</td>
+                          <td className="lab-mono">
+                            {op.http_method} /diag/v1{op.http_path}
+                          </td>
+                          <td>{op.role}</td>
+                          <td>{op.available ? 'yes (separate chat.invoke credential required to start)' : op.unavailable_reason ?? 'no'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
             <p className="lab-sub">
               Unavailable in this slice: {capabilities.unavailable_features.map((f) => f.feature).join(', ')}.
             </p>
@@ -1090,10 +1374,19 @@ export default function DiagnosticsPanel({
             </button>
           </div>
           <p className="lab-sub" data-testid="cursor-label">
-            Selected run: <span className="lab-mono">{selectedRunId || '—'}</span> · cursor after:{' '}
-            <span className="lab-mono">{pageMeta?.next_cursor ?? '0'}</span> · complete:{' '}
-            <span className="lab-mono">{String(pageMeta?.complete ?? false)}</span> · follow:{' '}
-            <span className="lab-mono">{String(follow)}</span>
+            Selected run: <span className="lab-mono">{selectedRunId || '—'}</span>
+            {evidenceLocked ? (
+              <>
+                {' '}· binding <span className="lab-mono">{bindingGate}</span> · evidence locked
+              </>
+            ) : (
+              <>
+                {' '}· cursor after:{' '}
+                <span className="lab-mono">{pageMeta?.next_cursor ?? '0'}</span> · complete:{' '}
+                <span className="lab-mono">{String(pageMeta?.complete ?? false)}</span> · follow:{' '}
+                <span className="lab-mono">{String(follow)}</span>
+              </>
+            )}
           </p>
           {selectedRunId && showCatchingUp && (
             <div className="lab-missing" role="status" data-testid="catching-up">
@@ -1145,7 +1438,11 @@ export default function DiagnosticsPanel({
 
         <section className="lab-panel" aria-labelledby="status-heading">
           <h2 id="status-heading">Selected run snapshot</h2>
-          {snapshot ? (
+          {evidenceLocked ? (
+            <p className="lab-sub" data-testid="snapshot-locked">
+              Snapshot evidence is locked until the saved reply binding is verified.
+            </p>
+          ) : snapshot ? (
             <>
               <div className="lab-kv">
                 <div className="lab-kv-item">
@@ -1228,8 +1525,156 @@ export default function DiagnosticsPanel({
         </section>
       </div>
 
+      <section className="lab-panel" data-testid="chat-binding-panel" aria-labelledby="chat-binding-heading">
+        <h2 id="chat-binding-heading">Bound chat reply &amp; delivery</h2>
+        {evidenceLocked ? (
+          <p className="lab-sub" data-testid="chat-binding-locked">
+            Bound chat evidence is locked until the saved reply binding is verified.
+          </p>
+        ) : chatRead ? (
+          <>
+            <div className="lab-kv">
+              <div className="lab-kv-item">
+                <span className="lab-k">Bound run</span>
+                <span className="lab-v lab-mono" data-testid="chat-binding-run-id">
+                  {chatRead.binding.run_id}
+                </span>
+              </div>
+              <div className="lab-kv-item">
+                <span className="lab-k">Attempt / request ID</span>
+                <span className="lab-v lab-mono" data-testid="chat-binding-request-id">
+                  {chatRead.binding.request_id}
+                </span>
+              </div>
+              <div className="lab-kv-item">
+                <span className="lab-k">Chat completion ID</span>
+                <span className="lab-v lab-mono" data-testid="chat-binding-chat-id">
+                  {chatRead.binding.chat_completion_id}
+                </span>
+              </div>
+              <div className="lab-kv-item">
+                <span className="lab-k">Adapter / profile generation</span>
+                <span className="lab-v">
+                  {chatRead.binding.binding_adapter} · {chatRead.binding.profile_id} ·{' '}
+                  {chatRead.binding.profile_generation} · preset {chatRead.binding.capture_preset}
+                </span>
+              </div>
+              <div className="lab-kv-item">
+                <span className="lab-k">Profile digest</span>
+                <span className="lab-v lab-mono" data-testid="chat-binding-profile-sha">
+                  {chatRead.binding.profile_sha256}
+                </span>
+              </div>
+              <div className="lab-kv-item">
+                <span className="lab-k">Payload digest</span>
+                <span className="lab-v lab-mono">
+                  {chatRead.binding.payload_sha256}
+                </span>
+              </div>
+              <div className="lab-kv-item">
+                <span className="lab-k">Worker generation / invocation / incarnation</span>
+                <span className="lab-v lab-mono">
+                  {chatRead.binding.worker_generation} / {chatRead.binding.invocation_ordinal} /{' '}
+                  {chatRead.binding.worker_incarnation}
+                </span>
+              </div>
+              <div className="lab-kv-item">
+                <span className="lab-k">Effective options</span>
+                <span className="lab-v lab-mono">
+                  max_tokens={chatRead.binding.effective_options.max_tokens} · decode=
+                  {chatRead.binding.effective_options.decode_mode} · greedy=
+                  {String(chatRead.binding.effective_options.greedy)} · deadline_ms=
+                  {chatRead.binding.effective_options.deadline_ms}
+                </span>
+              </div>
+              <div className="lab-kv-item">
+                <span className="lab-k">Generation outcome</span>
+                <span className="lab-v lab-mono" data-testid="chat-generation-state">
+                  {chatRead.generation_state ?? chatRead.state} · terminal={String(chatRead.generation_terminal)}
+                </span>
+              </div>
+              <div className="lab-kv-item">
+                <span className="lab-k">Assistant delivery</span>
+                <span className="lab-v lab-mono" data-testid="chat-delivery-status">
+                  {chatRead.delivery_status} · complete={String(chatRead.delivery_complete)} · finish=
+                  {chatRead.finish_reason ?? '—'}
+                  {chatRead.delivery_reason ? ` · reason=${chatRead.delivery_reason}` : ''}
+                </span>
+              </div>
+              <div className="lab-kv-item">
+                <span className="lab-k">Reply started / finished</span>
+                <span className="lab-v lab-mono">
+                  {String(chatRead.reply_started)} / {String(chatRead.reply_finished)} · cursor{' '}
+                  {chatRead.next_cursor} · complete={String(chatRead.complete)}
+                </span>
+              </div>
+              {inspectTarget && bindingGate === 'verified' && (
+                <div className="lab-kv-item">
+                  <span className="lab-k">Inspect target match</span>
+                  <span className="lab-v lab-mono" data-testid="chat-inspect-target-match">
+                    {expectedMatchText(chatRead.binding, inspectTarget)}
+                  </span>
+                </div>
+              )}
+            </div>
+            <h3>Reply deltas (bounded cursor replay)</h3>
+            <div className="lab-table-wrap">
+              <table className="lab-table" data-testid="chat-deltas-table">
+                <thead>
+                  <tr>
+                    <th>Seq</th>
+                    <th>Channel</th>
+                    <th>Token IDs</th>
+                    <th>Observed ns</th>
+                    <th>Burst</th>
+                    <th>Text</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(chatRead.deltas ?? []).map((delta) => (
+                    <tr key={delta.seq} data-testid={`chat-delta-${delta.seq}`}>
+                      <td className="lab-mono">{delta.seq}</td>
+                      <td>{delta.channel}</td>
+                      <td className="lab-mono">{(delta.token_ids ?? []).join(', ')}</td>
+                      <td className="lab-mono">{delta.observed_ns ?? '—'}</td>
+                      <td className="lab-mono">{delta.burst_index ?? '—'}</td>
+                      <td>{delta.text}</td>
+                    </tr>
+                  ))}
+                  {(chatRead.deltas ?? []).length === 0 && (
+                    <tr>
+                      <td colSpan={6} className="lab-sub">
+                        No reply deltas persisted yet for this bound run.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+            <p className="lab-missing" data-testid="chat-evidence-limits">
+              Synthetic offline CPU fixture reply only: observed_ns is service monotonic host observation per worker burst,
+              not device/GPU time; layer and device timing are unsupported and no prompt text or credentials are stored.
+            </p>
+          </>
+        ) : (
+          <p className="lab-sub" data-testid="chat-binding-missing">
+            {chatReadError
+              ? `Bound chat read failed: ${chatReadError}`
+              : selectedRunId
+                ? 'No chat binding exists for this selected run. Independent diagnostic runs are read-only and never attach to a chat reply.'
+                : 'No bound chat reply selected. Open Inspect on a bound assistant message or choose a chat run.'}
+          </p>
+        )}
+      </section>
+
       <section className="lab-panel" aria-labelledby="tokens-heading">
         <h2 id="tokens-heading">Bounded token strip</h2>
+        {evidenceLocked ? (
+          <p className="lab-sub" data-testid="token-strip-locked">
+            Token evidence is locked until the saved reply binding is verified.
+          </p>
+        ) : (
+          <>
         <p className="lab-sub">Input IDs come from the run descriptor; output IDs appear only from committed token events.</p>
         <div className="lab-token-strip" data-testid="token-strip">
           {outputPositions.map((position) => {
@@ -1256,15 +1701,25 @@ export default function DiagnosticsPanel({
             );
           })}
         </div>
+          </>
+        )}
       </section>
 
       <section className="lab-panel" id="events" aria-labelledby="events-heading">
         <div className="lab-row" style={{ justifyContent: 'space-between' }}>
           <h2 id="events-heading">Ordered events</h2>
-          <span className="lab-badge">
-            {visibleEvents.length} visible / {events.length} received
-          </span>
+          {!evidenceLocked && (
+            <span className="lab-badge">
+              {visibleEvents.length} visible / {events.length} received
+            </span>
+          )}
         </div>
+        {evidenceLocked ? (
+          <p className="lab-sub" data-testid="events-locked">
+            Event evidence is locked until the saved reply binding is verified.
+          </p>
+        ) : (
+          <>
         {events.length > 200 && (
           <p className="lab-sub">Showing the most recent 200 rows; the DOM is bounded while the service keeps the journal.</p>
         )}
@@ -1314,12 +1769,18 @@ export default function DiagnosticsPanel({
             </tbody>
           </table>
         </div>
+          </>
+        )}
       </section>
 
       <section className="lab-panel" id="result" aria-labelledby="result-heading">
         <h2 id="result-heading">Result</h2>
         <div data-testid="result-panel">
-          {result ? (
+          {evidenceLocked ? (
+            <p className="lab-sub" data-testid="result-locked">
+              Result evidence is locked until the saved reply binding is verified.
+            </p>
+          ) : result ? (
             result.status === 'ready' && 'result' in result ? (
               <>
                 <div className="lab-kv">
@@ -1375,8 +1836,9 @@ export default function DiagnosticsPanel({
         and event journal as the CLI and stdio MCP server. Unsupported import/compare/profile/reload controls are not present
         in this slice.{' '}
         <span data-testid="transport-note">
-          Actual transport: bounded cursor reads over same-origin HTTP (runs list 500 ms, selected run 250 ms); SSE exists
-          separately and is not used by this UI. Simulated/fake-child only — never a trace or correlation of the open chat.
+          Actual transport: bounded cursor reads over same-origin HTTP (runs list 500 ms, selected run 250 ms, chat binding
+          400 ms); SSE exists separately and is not used by this UI. Simulated/fake-child only; unbound diagnostics are
+          never a trace or correlation of the open chat — bound runs link only through the immutable attempt binding.
         </span>
       </p>
     </>

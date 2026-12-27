@@ -149,10 +149,12 @@ class LabSecurityMiddleware:
         if path.startswith("/diag/v1/") and path != "/diag/v1/session":
             capability = headers.get("x-q4sm-diag-capability")
             if capability is not None:
-                if not self.auth.capability_matches(capability):
+                grant = self.auth.resolve_capability(capability)
+                if grant is None:
                     await self._error(send, 401, "invalid_capability", "operator capability is invalid")
                     return
-                state["principal"] = "operator"
+                state["principal"] = grant.name
+                state["scopes"] = sorted(grant.scopes)
             else:
                 session = self.auth.get_session(
                     _cookie_from_header(headers, "q4sm_diag_session")
@@ -160,7 +162,8 @@ class LabSecurityMiddleware:
                 if session is None:
                     await self._error(send, 401, "unauthenticated", "operator capability or lab session is required")
                     return
-                state["principal"] = "operator"
+                state["principal"] = session.principal
+                state["scopes"] = sorted(session.scopes)
                 state["session"] = session
                 if method not in ("GET", "HEAD"):
                     csrf = headers.get("x-q4sm-csrf")
@@ -314,9 +317,11 @@ class SSEStreamResponse:
         service_limits: m.ServiceLimits,
         registry: StreamRegistry,
         test_before_refill: Any | None = None,
+        principal: str | None = None,
     ):
         self.store = store
         self.run_id = run_id
+        self.principal = principal
         self.after = after
         self.filters = filters
         self.limits = limits
@@ -376,7 +381,7 @@ class SSEStreamResponse:
                     if self.test_before_refill is not None:
                         await self.test_before_refill(cursor)
                     try:
-                        window = self.store.get_cursor_window(self.run_id, cursor)
+                        window = self.store.get_cursor_window(self.run_id, cursor, principal=self.principal)
                     except ServiceError as exc:
                         if exc.code != "stale_cursor":
                             raise
@@ -530,11 +535,29 @@ def create_app(
     lab_dist: Path,
     service_limits: m.ServiceLimits | None = None,
     shutdown_callback: Any = None,
+    chat_service: Any | None = None,
 ) -> Starlette:
     limits = service_limits or m.ServiceLimits()
     stream_registry = StreamRegistry(limits.max_stream_clients)
     lab_dist = Path(lab_dist)
     assets_dir = lab_dist / "assets"
+
+    def route_principal(request: Request) -> str:
+        state = request.scope.get("state") or {}
+        return str(state.get("principal") or "operator")
+
+    def require_scopes(request: Request, *needed: str) -> str:
+        state = request.scope.get("state") or {}
+        scopes = set(state.get("scopes") or [])
+        missing = [scope for scope in needed if scope not in scopes]
+        if missing:
+            raise ServiceError(
+                403,
+                "forbidden_scope",
+                "authenticated principal lacks required scope(s): " + ", ".join(missing),
+                details={"missing_scopes": ",".join(missing)},
+            )
+        return str(state.get("principal") or "operator")
 
     async def send_error(request: Request, exc: ServiceError) -> Response:
         return _canonical_response(
@@ -545,24 +568,33 @@ def create_app(
     async def capabilities_route(request: Request) -> Response:
         if request.query_params:
             raise ServiceError(400, "invalid_request", "capabilities accepts no query parameters")
+        require_scopes(request, "diag.read")
         data = _validate_model(m.EmptyRequest, {})
         del data
-        return _canonical_response(200, build_capabilities(iq_profile=manager.iq_profile))
+        return _canonical_response(
+            200,
+            build_capabilities(
+                iq_profile=manager.iq_profile,
+                chat_profile=chat_service.profile if chat_service is not None else None,
+            ),
+        )
 
     async def runs_route(request: Request) -> Response:
         if request.method == "GET":
+            principal = require_scopes(request, "diag.read")
             query = _parse_query(
                 request,
                 {"source", "state", "cursor", "limit"},
                 {"limit"},
             )
             req = _validate_model(m.RunsListRequest, query)
-            return _canonical_response(200, store.list_runs(req))
+            return _canonical_response(200, store.list_runs(req, principal=principal))
+        principal = require_scopes(request, "diag.capture")
         body = await _read_strict_json(request, limits.max_request_bytes)
         rid = _rid_from_dict(body)
         req = _validate_model(m.RunStartRequest, body, request_id=rid)
         try:
-            ref, _created = manager.start_run(req)
+            ref, _created = manager.start_run(req, principal=principal)
         except ServiceError as exc:
             if exc.request_id is None:
                 exc.request_id = req.request_id
@@ -570,12 +602,14 @@ def create_app(
         return _canonical_response(202, ref)
 
     async def run_status_route(request: Request) -> Response:
+        principal = require_scopes(request, "diag.read")
         if request.query_params:
             raise ServiceError(400, "invalid_request", "run_status accepts no query parameters")
         req = _validate_model(m.RunStatusRequest, {"run_id": request.path_params["run_id"]})
-        return _canonical_response(200, store.get_snapshot(req.run_id))
+        return _canonical_response(200, store.get_snapshot(req.run_id, principal=principal))
 
     async def cancel_route(request: Request) -> Response:
+        principal = require_scopes(request, "diag.control")
         if request.query_params:
             raise ServiceError(400, "invalid_request", "run_cancel accepts no query parameters")
         body = await _read_strict_json(request, limits.max_request_bytes)
@@ -585,10 +619,35 @@ def create_app(
         body_model = _validate_model(m.CancelRequestBody, body, request_id=rid)
         data = {"run_id": request.path_params["run_id"], "request_id": body_model.request_id}
         req = _validate_model(m.RunCancelRequest, data, request_id=rid)
-        snapshot = manager.cancel_run(req)
+        header_pairs = [
+            (key.decode("latin1").lower(), value.decode("latin1"))
+            for key, value in (request.scope.get("headers") or [])
+        ]
+        expected_headers = {
+            "x-q4sm-expected-chat-id": "chat_completion_id",
+            "x-q4sm-expected-request-id": "request_id",
+            "x-q4sm-expected-profile-id": "profile_id",
+            "x-q4sm-expected-profile-generation": "profile_generation",
+            "x-q4sm-expected-profile-sha256": "profile_sha256",
+            "x-q4sm-expected-capture-preset": "capture_preset",
+            "x-q4sm-expected-payload-sha256": "payload_sha256",
+        }
+        expected_binding: dict[str, str] = {}
+        for header, field in expected_headers.items():
+            values = [value for key, value in header_pairs if key == header]
+            if len(values) > 1:
+                raise ServiceError(400, "invalid_request", f"duplicate {header} header is not allowed", request_id=rid)
+            if not values:
+                continue
+            value = values[0].strip()
+            if not value or len(value) > 256:
+                raise ServiceError(400, "invalid_request", f"{header} must be a non-empty bounded value", request_id=rid)
+            expected_binding[field] = value
+        snapshot = manager.cancel_run(req, principal=principal, expected_binding=expected_binding or None)
         return _canonical_response(200, snapshot)
 
     async def events_route(request: Request) -> Response:
+        principal = require_scopes(request, "diag.read")
         query = _parse_query(
             request,
             {"after", "limit", "wait_ms", "phase", "position", "layer", "rank", "kind"},
@@ -598,7 +657,7 @@ def create_app(
         req = _validate_model(m.EventsReadRequest, data)
         deadline = asyncio.get_running_loop().time() + req.wait_ms / 1000.0
         while True:
-            page = store.get_events(req)
+            page = store.get_events(req, principal=principal)
             if page.items or page.complete or page.scanned_through != req.after or req.wait_ms == 0:
                 return _canonical_response(200, page)
             now = asyncio.get_running_loop().time()
@@ -607,12 +666,66 @@ def create_app(
             await asyncio.sleep(0.02)
 
     async def result_route(request: Request) -> Response:
+        principal = require_scopes(request, "diag.read")
         if request.query_params:
             raise ServiceError(400, "invalid_request", "result_read accepts no query parameters")
         req = _validate_model(m.ResultReadRequest, {"run_id": request.path_params["run_id"]})
-        return _canonical_response(200, store.get_result(req.run_id))
+        return _canonical_response(200, store.get_result(req.run_id, principal=principal))
+
+    async def chat_arms_route(request: Request) -> Response:
+        principal = require_scopes(request, "diag.capture")
+        if chat_service is None:
+            raise ServiceError(503, "chat_binding_unavailable", "fixture chat binding service is not configured")
+        if request.query_params:
+            raise ServiceError(400, "invalid_request", "chat_arm accepts no query parameters")
+        body = await _read_strict_json(request, limits.max_request_bytes)
+        rid = _rid_from_dict(body)
+        req = _validate_model(m.ChatArmRequest, body, request_id=rid)
+        try:
+            response = chat_service.issue_arm(principal, req)
+        except ServiceError as exc:
+            if exc.request_id is None:
+                exc.request_id = req.request_id
+            raise
+        return _canonical_response(200, response)
+
+    async def chat_runs_route(request: Request) -> Response:
+        principal = require_scopes(request, "diag.capture")
+        if chat_service is None:
+            raise ServiceError(503, "chat_binding_unavailable", "fixture chat binding service is not configured")
+        if request.query_params:
+            raise ServiceError(400, "invalid_request", "chat_start accepts no query parameters")
+        header_pairs = [
+            (key.decode("latin1").lower(), value.decode("latin1"))
+            for key, value in (request.scope.get("headers") or [])
+        ]
+        for name in ("authorization", "x-q4sm-chat-authorization", "x-api-key"):
+            if sum(1 for k, _ in header_pairs if k == name) > 1:
+                raise ServiceError(400, "chat_auth_ambiguous", f"duplicate {name} header is not allowed")
+        headers = {k: v for k, v in header_pairs}
+        chat_service.resolve_typed_chat_principal(headers, principal)
+        body = await _read_strict_json(request, limits.max_request_bytes)
+        rid = _rid_from_dict(body)
+        req = _validate_model(m.ChatStartRequest, body, request_id=rid)
+        try:
+            response = chat_service.start_typed_chat(principal, req)
+        except ServiceError as exc:
+            if exc.request_id is None:
+                exc.request_id = req.request_id
+            raise
+        return _canonical_response(202, response)
+
+    async def chat_run_read_route(request: Request) -> Response:
+        principal = require_scopes(request, "diag.read")
+        if chat_service is None:
+            raise ServiceError(503, "chat_binding_unavailable", "fixture chat binding service is not configured")
+        query = _parse_query(request, {"after", "limit"}, {"limit"})
+        data = {"run_id": request.path_params["run_id"], **query}
+        req = _validate_model(m.ChatRunReadRequest, data)
+        return _canonical_response(200, chat_service.read_chat_run(principal, req))
 
     async def stream_route(request: Request) -> Response:
+        principal = require_scopes(request, "diag.read")
         query = _parse_query(
             request,
             {"after", "phase", "position", "layer", "rank", "kind"},
@@ -642,8 +755,8 @@ def create_app(
             rank=req.rank,
             kind=req.kind,
         )
-        store.get_events(initial_probe)
-        snapshot = store.get_snapshot(req.run_id)
+        store.get_events(initial_probe, principal=principal)
+        snapshot = store.get_snapshot(req.run_id, principal=principal)
         run_limits = snapshot.descriptor.limits
         if not stream_registry.acquire(req.run_id):
             raise ServiceError(429, "stream_limit", "at most four SSE clients are allowed per run")
@@ -662,6 +775,7 @@ def create_app(
                 limits=run_limits,
                 service_limits=limits,
                 registry=stream_registry,
+                principal=principal,
             )
         except Exception:
             stream_registry.release(req.run_id)
@@ -674,7 +788,10 @@ def create_app(
         cookie_header = request.headers.get("cookie")
         headers_dict = {"cookie": cookie_header} if cookie_header else {}
         bootstrap = _cookie_from_header(headers_dict, "q4sm_diag_bootstrap")
-        session = auth.consume_bootstrap(bootstrap)
+        existing_session = auth.get_session(
+            _cookie_from_header(headers_dict, "q4sm_diag_session")
+        )
+        session = auth.consume_bootstrap(bootstrap, existing_session=existing_session)
         if session is None:
             raise ServiceError(401, "bootstrap_invalid", "one-use lab bootstrap cookie is missing, used or expired")
         payload = {
@@ -745,6 +862,9 @@ def create_app(
         Route("/diag/v1/session", session_route, methods=["POST"]),
         Route("/diag/v1/capabilities", capabilities_route, methods=["GET"]),
         Route("/diag/v1/runs", runs_route, methods=["GET", "POST"]),
+        Route("/diag/v1/chat/arms", chat_arms_route, methods=["POST"]),
+        Route("/diag/v1/chat/runs", chat_runs_route, methods=["POST"]),
+        Route("/diag/v1/chat/runs/{run_id}", chat_run_read_route, methods=["GET"]),
         Route("/diag/v1/runs/{run_id}", run_status_route, methods=["GET"]),
         Route("/diag/v1/runs/{run_id}/cancel", cancel_route, methods=["POST"]),
         Route("/diag/v1/runs/{run_id}/events", events_route, methods=["GET"]),
@@ -757,6 +877,11 @@ def create_app(
         try:
             yield
         finally:
+            if chat_service is not None:
+                try:
+                    chat_service.shutdown()
+                except Exception:
+                    pass
             if shutdown_callback is not None:
                 shutdown_callback()
 
@@ -782,4 +907,5 @@ def create_app(
     app.state.lab_dist = lab_dist
     app.state.service_limits = limits
     app.state.stream_registry = stream_registry
+    app.state.chat_service = chat_service
     return app

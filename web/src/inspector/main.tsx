@@ -1,6 +1,6 @@
 import { createRoot } from 'react-dom/client';
 import InspectorApp from './InspectorApp';
-import type { InspectorMount, InspectorMountOptions } from './mount';
+import type { InspectorFocusMeta, InspectorFocusTarget, InspectorMount, InspectorMountOptions } from './mount';
 import { DiagnosticClient } from '../diagnostics/client';
 import panelCss from '../diagnostics/lab.css?inline';
 import inspectorCss from './inspector.css?inline';
@@ -25,7 +25,10 @@ export function mountInspector(
 
   const listeners = new Set<() => void>();
   const abortHandlers = new Set<() => void>();
+  const focusListeners = new Set<(target: InspectorFocusTarget) => void>();
   let active = false;
+  let focusNonce = 0;
+  let focusTarget: InspectorFocusTarget | null = null;
 
   const emit = () => {
     for (const listener of listeners) listener();
@@ -68,6 +71,30 @@ export function mountInspector(
     registerAbort(handler: () => void) {
       abortHandlers.add(handler);
       return () => abortHandlers.delete(handler);
+    },
+    inspectRun(runId: string, meta?: InspectorFocusMeta) {
+      focusNonce += 1;
+      focusTarget = {
+        runId,
+        chatId: meta?.chatId,
+        requestId: meta?.requestId,
+        profileId: meta?.profileId,
+        profileGeneration: meta?.profileGeneration,
+        profileSha256: meta?.profileSha256,
+        capturePreset: meta?.capturePreset,
+        payloadSha256: meta?.payloadSha256,
+        nonce: focusNonce,
+      };
+      for (const listener of focusListeners) listener(focusTarget);
+      emit();
+    },
+    subscribeFocus(listener: (target: InspectorFocusTarget) => void) {
+      focusListeners.add(listener);
+      if (focusTarget) listener(focusTarget);
+      return () => focusListeners.delete(listener);
+    },
+    getFocusTarget() {
+      return focusTarget;
     },
   };
 

@@ -67,6 +67,7 @@ class FixtureHarnessConfig:
     chat_barrier_file: Path | None = None
     request_log_path: Path | None = None
     fixture_chat_token: str = FIXTURE_CHAT_TOKEN_DEFAULT
+    chat_fixture: dict[str, Any] | None = None
 
 
 def load_inspector_assets(
@@ -469,7 +470,7 @@ class FixtureHarnessApp:
 
     # -------------------------------------------------------------- helpers
     def _health_payload(self) -> dict[str, Any]:
-        return {
+        payload = {
             "status": "ok",
             "service": "qwen4_fast",
             "model": "qwen4-35b-a3b",
@@ -481,6 +482,9 @@ class FixtureHarnessApp:
             "features": ["search"],
             "pid": 4242,
         }
+        if self.config.chat_fixture is not None:
+            payload["chat_fixture"] = self.config.chat_fixture
+        return payload
 
     def _telemetry_payload(self) -> dict[str, Any]:
         with self._state_lock:

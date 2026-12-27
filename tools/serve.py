@@ -2317,7 +2317,7 @@ def is_loopback_ip(value: str) -> bool:
     return address.is_loopback
 
 
-def make_handler(ctx: ServerContext):
+def make_handler(ctx: ServerContext, binding_seam: Any | None = None):
     model_ids = tuple(dict.fromkeys((ctx.model_id, LEGACY_MODEL_ID)))
 
     def _extra_reply_kw(body: Dict[str, Any], starts_in_think: bool) -> Dict[str, Any]:
@@ -2371,7 +2371,7 @@ def make_handler(ctx: ServerContext):
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header(
                 "Access-Control-Allow-Headers",
-                "Authorization, Content-Type, X-Requested-With, x-api-key, anthropic-version",
+                "Authorization, Content-Type, X-Requested-With, x-api-key, anthropic-version, X-Q4SM-Chat-Arm",
             )
 
         def setup(self) -> None:
@@ -2428,6 +2428,12 @@ def make_handler(ctx: ServerContext):
                 return True
             self._send_json(401, {"error": {"message": "Unauthorized — include Authorization: Bearer <token>", "type": "authentication_error"}})
             return False
+
+        def _send_binding_error(self, exc: Exception) -> None:
+            status = int(getattr(exc, "status", 400) or 400)
+            code = str(getattr(exc, "code", "chat_binding_error") or "chat_binding_error")
+            message = str(getattr(exc, "message", None) or str(exc) or "chat binding error")
+            self._send_json(status, {"error": {"message": message, "type": "invalid_request_error", "code": code}})
 
         def _send_json(self, code: int, payload: Dict[str, Any]) -> None:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -2670,6 +2676,20 @@ def make_handler(ctx: ServerContext):
                 self._send_json(400, payload)
                 return
 
+            arm_headers = self.headers.get_all("X-Q4SM-Chat-Arm") or []
+            arm_handle: Optional[str] = None
+            if arm_headers:
+                if kind != "chat" or path not in ("/v1/chat/completions", "/chat/completions"):
+                    self._send_json(403, {"error": {"message": "chat arm is only accepted on /v1/chat/completions", "type": "invalid_request_error", "code": "chat_arm_route_invalid"}})
+                    return
+                if len(arm_headers) != 1 or not arm_headers[0].strip():
+                    self._send_json(400, {"error": {"message": "exactly one non-empty X-Q4SM-Chat-Arm header is required", "type": "invalid_request_error", "code": "chat_arm_header_invalid"}})
+                    return
+                if binding_seam is None:
+                    self._send_json(403, {"error": {"message": "chat binding seam is disabled", "type": "invalid_request_error", "code": "chat_binding_unavailable"}})
+                    return
+                arm_handle = arm_headers[0].strip()
+
             if path in ("/v1/messages/count_tokens", "/messages/count_tokens"):
                 self._handle_anthropic_count_tokens(body)
                 return
@@ -2719,15 +2739,53 @@ def make_handler(ctx: ServerContext):
             think_budget = ctx.extract_thinking_budget(body, starts_in_think)
             req_mode = ctx.extract_mode(body)
             extra_kw = _extra_reply_kw(body, starts_in_think)
+            prepared = None
+            if arm_handle is not None:
+                if not stream:
+                    self._send_json(400, {"error": {"message": "profiled chat requires streaming", "type": "invalid_request_error", "code": "stream_required"}})
+                    return
+                try:
+                    prepared = binding_seam.bind_http_chat(
+                        headers={k.lower(): v for k, v in self.headers.items()},
+                        raw_body=raw_body,
+                        body=body,
+                        req_id=req_id,
+                        model_name=model_name,
+                        prompt_ids=prompt_ids,
+                        prompt_tok_count=prompt_tok_count,
+                        max_tokens=max_tokens,
+                        starts_in_think=starts_in_think,
+                        tools=tools,
+                        stop_strings=stop_strings,
+                        sampling=sampling,
+                        req_mode=req_mode,
+                        think_budget=think_budget,
+                        extra_reply_kw=extra_kw or {},
+                        stream=stream,
+                        include_usage=include_usage,
+                        arm_handle=arm_handle,
+                    )
+                except Exception as exc:
+                    self._send_binding_error(exc)
+                    return
             if stream:
-                self._handle_stream(
-                    req_id, created, model_name, prompt_ids, prompt_tok_count,
-                    max_tokens, starts_in_think, tools, stop_strings, include_usage,
-                    sampling=sampling,
-                    req_mode=req_mode,
-                    think_budget=think_budget,
-                    extra_reply_kw=extra_kw,
-                )
+                try:
+                    self._handle_stream(
+                        req_id, created, model_name, prompt_ids, prompt_tok_count,
+                        max_tokens, starts_in_think, tools, stop_strings, include_usage,
+                        sampling=sampling,
+                        req_mode=req_mode,
+                        think_budget=think_budget,
+                        extra_reply_kw=extra_kw,
+                        binding=prepared,
+                    )
+                except Exception as exc:
+                    if prepared is not None:
+                        try:
+                            prepared.on_stream_failure(f"http_handler_exception:{type(exc).__name__}")
+                        except Exception:
+                            pass
+                    raise
             else:
                 self._handle_non_stream(
                     req_id, created, model_name, prompt_ids, prompt_tok_count,
@@ -3490,13 +3548,25 @@ def make_handler(ctx: ServerContext):
             req_mode: Optional[str] = None,
             think_budget: Optional[Tuple[int, float]] = None,
             extra_reply_kw: Optional[Dict[str, Any]] = None,
+            binding: Any | None = None,
         ) -> None:
-            self.send_response(200)
-            self._send_cors()
-            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "close")
-            self.end_headers()
+            try:
+                self.send_response(200)
+                self._send_cors()
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                if binding is not None:
+                    for name, value in binding.response_headers:
+                        self.send_header(name, value)
+                self.end_headers()
+            except OSError:
+                if binding is not None:
+                    try:
+                        binding.on_headers_sent(False)
+                    except Exception:
+                        pass
+                return
             self.close_connection = True
 
             # Initial role chunk
@@ -3507,6 +3577,11 @@ def make_handler(ctx: ServerContext):
                 "model": model_name,
                 "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
             })
+            if binding is not None:
+                binding.on_headers_sent(client_alive)
+                if not client_alive:
+                    return
+                binding.mark_streaming()
 
             in_think = starts_in_think
             in_tool = False
@@ -3532,6 +3607,11 @@ def make_handler(ctx: ServerContext):
                     "model": model_name,
                     "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
                 })
+                if binding is not None:
+                    if client_alive:
+                        binding.on_sent_delta()
+                    else:
+                        binding.on_transport_failure("sse_write_failed")
 
             def emit_content(piece: str, final: bool = False) -> None:
                 nonlocal held_stop_tail, hit_stop_string
@@ -3560,16 +3640,23 @@ def make_handler(ctx: ServerContext):
             ctx.begin_request()
             try:
                 s_temp, s_top_p, s_top_k, s_seed = sampling
-                for ev_type, payload in ctx.stream_reply(
-                    prompt_ids, max_tokens, think_budget,
-                    mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
-                    **(extra_reply_kw or {}),
-                ):
+                if binding is not None:
+                    reply_stream = binding.stream_reply(peer_closed=self._peer_closed)
+                else:
+                    reply_stream = ctx.stream_reply(
+                        prompt_ids, max_tokens, think_budget,
+                        mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
+                        **(extra_reply_kw or {}),
+                    )
+                for ev_type, payload in reply_stream:
                     if ev_type == "done":
                         stats = payload
                         break
-                    if not client_alive or self._peer_closed():
+                    if (binding is not None and binding.aborted) or not client_alive or self._peer_closed():
                         # Client is gone: stop decoding instead of burning the rest of max_tokens.
+                        if binding is not None and not binding.aborted:
+                            binding.on_peer_closed()
+                        client_alive = False
                         break
                     if hit_stop_string:
                         # Drain remaining engine tokens cleanly so pipe stays synced
@@ -3682,6 +3769,11 @@ def make_handler(ctx: ServerContext):
                 else:
                     finish_reason = "length"
 
+                skip_final = binding is not None and binding.aborted
+                if skip_final:
+                    client_alive = False
+                final_sent = False
+                done_written = False
                 if client_alive:
                     final_chunk: Dict[str, Any] = {
                         "id": req_id,
@@ -3703,13 +3795,19 @@ def make_handler(ctx: ServerContext):
                             "completion_tokens": comp_tokens,
                             "total_tokens": prompt_tok_count + comp_tokens,
                         }
-                    self._send_sse(final_chunk)
-                    try:
-                        self.wfile.write(b"data: [DONE]\n\n")
-                        self.wfile.flush()
-                    except (BrokenPipeError, ConnectionResetError):
-                        pass
-
+                    final_sent = self._send_sse(final_chunk)
+                    if final_sent:
+                        try:
+                            self.wfile.write(b"data: [DONE]\n\n")
+                            self.wfile.flush()
+                            done_written = True
+                        except (BrokenPipeError, ConnectionResetError):
+                            done_written = False
+                if binding is not None:
+                    if client_alive and final_sent and done_written:
+                        binding.delivery_complete(finish_reason)
+                    elif not skip_final:
+                        binding.on_transport_failure("sse_done_write_failed")
                 sys.stderr.write(
                     f"[gen] stream prompt={prompt_tok_count} comp={comp_tokens} "
                     f"prefill={stats.get('prefill_tps', 0):.0f} tok/s decode={stats.get('decode_tps', 0):.1f} tok/s "
@@ -3717,9 +3815,16 @@ def make_handler(ctx: ServerContext):
                 )
             except Exception as e:
                 sys.stderr.write(f"[error] stream failed: {e}\n")
+                if binding is not None:
+                    try:
+                        binding.on_stream_failure(f"stream_error:{type(e).__name__}")
+                    except Exception:
+                        pass
                 if client_alive:
                     self._send_sse({"error": {"message": str(e), "type": "server_error"}})
             finally:
+                if binding is not None and binding.aborted and client_alive:
+                    client_alive = False
                 ctx.end_request(prompt_tok_count, stats, finish_reason)
 
         def _handle_non_stream(

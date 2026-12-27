@@ -165,6 +165,8 @@ export function tracerScript(expectedToken) {
           out.authorization_matches_fixture_token = value === ('Bearer ' + expected);
         } else if (key === 'x-q4sm-csrf') {
           out.csrf_present = Boolean(value);
+        } else if (key === 'x-q4sm-chat-arm') {
+          out.chat_arm_present = Boolean(value);
         } else if (key === 'cookie') {
           out.cookie_header_present = Boolean(value);
         } else if (key === 'content-type') {
@@ -206,7 +208,13 @@ export function tracerScript(expectedToken) {
         const res = await origFetch(input, init);
         req.status = res.status;
         req.responseHeaders = {};
-        for (const name of ['x-q4sm-inspector-fixture', 'content-type', 'cache-control']) {
+        for (const name of [
+          'x-q4sm-inspector-fixture',
+          'content-type',
+          'cache-control',
+          'x-q4sm-run-id',
+          'x-q4sm-chat-id',
+        ]) {
           const v = res.headers.get(name);
           if (v !== null) req.responseHeaders[name] = v;
         }
