@@ -11,11 +11,20 @@
  *   chatArm()      -> diag_v1_chat_arm
  *   chatStart()    -> diag_v1_chat_start
  *   chatRead()     -> diag_v1_chat_read
+ *   artifactsList()  -> diag_v1_artifacts_list
+ *   artifactImport() -> diag_v1_artifact_import
+ *   artifactRead()   -> diag_v1_artifact_read
  * No storage, chat credentials, operator capability, absolute destination,
  * proxy or automatic mutation retry lives here.  The CSRF token returned by
  * the session exchange stays in React/client memory only.
  */
 import type {
+  ArtifactImportRequest,
+  ArtifactPage,
+  ArtifactReadRequest,
+  ArtifactReadResponse,
+  ArtifactRecord,
+  ArtifactsListRequest,
   CancelRequestBody,
   Capabilities,
   ChatArmRequest,
@@ -357,6 +366,36 @@ export class DiagnosticClient {
     const suffix = params.length ? `?${params.join('&')}` : '';
     return this.request<ChatRunReadResponse>(
       `/diag/v1/chat/runs/${encodeURIComponent(runId)}${suffix}`,
+      'GET',
+      undefined,
+      options,
+    );
+  }
+
+  artifactsList(
+    args: Partial<Omit<ArtifactsListRequest, 'format'>> & { format?: ArtifactsListRequest['format'] | null } = { limit: 20 },
+    options: RequestOptions = {},
+  ): Promise<ArtifactPage> {
+    const params: string[] = [];
+    if (args.format !== undefined && args.format !== null) params.push(`format=${encodeURIComponent(args.format)}`);
+    if (args.cursor !== undefined) params.push(`cursor=${encodeURIComponent(args.cursor)}`);
+    if (args.limit !== undefined) params.push(`limit=${encodeURIComponent(String(args.limit))}`);
+    const suffix = params.length ? `?${params.join('&')}` : '';
+    return this.request<ArtifactPage>(`/diag/v1/artifacts${suffix}`, 'GET', undefined, options);
+  }
+
+  artifactImport(body: ArtifactImportRequest, options: RequestOptions = {}): Promise<ArtifactRecord> {
+    return this.request<ArtifactRecord>('/diag/v1/artifacts', 'POST', body, options);
+  }
+
+  artifactRead(args: ArtifactReadRequest, options: RequestOptions = {}): Promise<ArtifactReadResponse> {
+    const params: string[] = [];
+    if (args.part !== undefined && args.part !== null) params.push(`part=${encodeURIComponent(args.part)}`);
+    if (args.offset !== undefined && args.offset !== null) params.push(`offset=${encodeURIComponent(args.offset)}`);
+    if (args.length !== undefined && args.length !== null) params.push(`length=${encodeURIComponent(String(args.length))}`);
+    const suffix = params.length ? `?${params.join('&')}` : '';
+    return this.request<ArtifactReadResponse>(
+      `/diag/v1/artifacts/${encodeURIComponent(args.artifact_id)}${suffix}`,
       'GET',
       undefined,
       options,

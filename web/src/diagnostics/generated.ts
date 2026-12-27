@@ -1,6 +1,6 @@
 // Generated from diagnostics/registry.py. Do not edit by hand.
 export const SCHEMA_VERSION = "diag.v1" as const;
-export const SCHEMA_DIGEST = "b9cb4564b8edbbe57b54b26556fd246369a80b8769f7a253319e6f38c654223a" as const;
+export const SCHEMA_DIGEST = "9ecb11bd43cd28d75c219b9b3cc7de80a97ee02c047dc77457ac5d67c810eb1a" as const;
 
 export type AdapterInfo = {
   adapter: string;
@@ -8,6 +8,202 @@ export type AdapterInfo = {
   presets?: string[];
   reason?: string | null;
   version: string;
+};
+
+export type ArtifactByteRange = {
+  data_base64: string;
+  encoding?: "base64";
+  length: string;
+  offset: string;
+  original_sha256: string;
+  part_role: string;
+  part_sha256: string;
+  range_sha256: string;
+  total_bytes: string;
+};
+
+export type ArtifactCoverage = {
+  events?: number;
+  fields?: string[];
+  output_ids?: number[];
+  positions?: number[];
+  rows?: number;
+  summary: string;
+  tokens?: number;
+};
+
+export type ArtifactExcerpt = {
+  end_offset: string;
+  parent_sha256: string;
+  parent_total_bytes: string;
+  start_offset: string;
+};
+
+export type ArtifactLogRow = {
+  accept: string;
+  completion_tokens: number;
+  decode_tok_s: string;
+  finish_reason: string;
+  line_index: number;
+  prefill_tok_s: string;
+  prompt_tokens: number;
+};
+
+export type ArtifactMapping = {
+  includes_last_layer_gather: boolean;
+  layer: number;
+  mode: string;
+  positions: number[];
+  row_count: number;
+  semantic: string;
+};
+
+export type ArtifactMetadata = {
+  notes?: string[];
+  public_log?: ArtifactPublicLog | null;
+  q4lg?: ArtifactQ4lg | null;
+  q92_fp32_rows?: ArtifactRawFp32Rows | null;
+  q92_records?: ArtifactQ92Records | null;
+  replay?: ArtifactReplay | null;
+};
+
+export type ArtifactPartInput = {
+  base64: string;
+  dtype?: "float32" | "float16" | "uint32" | "json" | "utf8" | "bytes" | null;
+  endian?: "little" | "big" | null;
+  excerpt?: ArtifactExcerpt | null;
+  format: string;
+  history?: number[] | null;
+  length: number;
+  mapping?: ArtifactMapping | null;
+  position?: number | null;
+  role: string;
+  sha256: string;
+  shape?: number[] | null;
+  source?: ArtifactSource | null;
+};
+
+export type ArtifactPartSummary = {
+  dtype?: "float32" | "float16" | "uint32" | "json" | "utf8" | "bytes" | null;
+  endian?: "little" | "big" | null;
+  excerpt?: ArtifactExcerpt | null;
+  format: string;
+  history?: number[] | null;
+  length: string;
+  mapping?: ArtifactMapping | null;
+  position?: number | null;
+  role: string;
+  sha256: string;
+  shape?: number[] | null;
+  source?: ArtifactSource | null;
+};
+
+export type ArtifactPromptBinding = {
+  identity_verified?: false;
+  input_ids: number[];
+  mode: "A" | "B";
+  provenance?: "declared by sidecar, identity unverified";
+};
+
+export type ArtifactPublicLog = {
+  excerpt_sha256: string;
+  label: string;
+  notes: string[];
+  parent_log_sha256: string;
+  provenance_kind: "offline-fixture";
+  rows: ArtifactLogRow[];
+  schema_name: "qwen4_fast.log_excerpt.v1";
+  source_file: string;
+};
+
+export type ArtifactQ4lg = {
+  exact_length: string;
+  magic: "Q4LG";
+  magic_uint32: number;
+  rows: number;
+  values: ArtifactQ4lgValue[];
+  vocab_size: number;
+  width: 16;
+};
+
+export type ArtifactQ4lgValue = {
+  bits_hex: string;
+  column_index: number;
+  row_index: number;
+  signed_zero: boolean;
+  value: number;
+};
+
+export type ArtifactQ92Records = {
+  cold_first_ns: string;
+  cold_wall_ns: string;
+  init_ns: string;
+  kind: string;
+  model_ns: string;
+  n: string;
+  order: string;
+  process_ns: string;
+  prompt_input_ids_provenance?: "declared by sidecar, identity unverified" | null;
+  prompts?: ArtifactPromptBinding[];
+  rows: ArtifactRecordRow[];
+  sidecar_bound: boolean;
+};
+
+export type ArtifactRawFp32Row = {
+  length: string;
+  offset: string;
+  position: number;
+  row_index: number;
+  sha256: string;
+};
+
+export type ArtifactRawFp32Rows = {
+  dtype: "float32";
+  endian: "little";
+  history?: number[] | null;
+  mapping: ArtifactMapping;
+  row_bytes: string;
+  row_count: number;
+  rows: ArtifactRawFp32Row[];
+  shape: number[];
+  width: number;
+};
+
+export type ArtifactRecordRow = {
+  after: number[];
+  before: number[];
+  breakdown?: Record<string, unknown> | null;
+  decode_ns: string;
+  decode_tps?: number | null;
+  index: number;
+  input_count: number;
+  input_ids?: number[] | null;
+  input_ids_provenance?: "declared by sidecar, identity unverified" | null;
+  mode: "A" | "B";
+  output_count: number;
+  output_ids: number[];
+  phase: "cold" | "gate" | "warmup" | "measure";
+  prefill_tps?: number | null;
+  ttft_ns: string;
+  wall_ns: string;
+};
+
+export type ArtifactReplay = {
+  event_count: number;
+  events: (StateEvent | TokenEvent | LayerBeginEvent | LayerEndEvent | CpuEvent | KernelEvent | CopyEvent | WaitEvent | CounterEvent | TensorEvent | ErrorEvent | GapEvent | ResultEvent)[];
+  evidence_source?: "simulated";
+  output_ids: number[];
+  request_id: string;
+  result: ReadyResult;
+  run_id: string;
+  state: "succeeded" | "failed" | "timed_out" | "cancelled" | "interrupted";
+  synthetic?: true;
+  token_ids: number[];
+};
+
+export type ArtifactSource = {
+  kind: "measured" | "synthetic" | "public_fixture" | "replay" | "declared" | "unknown";
+  label?: string | null;
 };
 
 export type BuildInfo = {
@@ -562,8 +758,15 @@ export type RunSummary = {
 export type ServiceLimits = {
   heartbeat_ms?: number;
   max_active_runs?: number;
+  max_artifact_bytes_per_principal?: number;
+  max_artifacts_per_principal?: number;
   max_event_bytes?: number;
   max_events_per_run?: number;
+  max_import_decoded_bytes?: number;
+  max_import_metadata_bytes?: number;
+  max_import_parts?: number;
+  max_import_range_bytes?: number;
+  max_import_request_bytes?: number;
   max_page_bytes?: number;
   max_page_events?: number;
   max_queued_runs?: number;
@@ -739,6 +942,56 @@ export type WaitPayload = {
   method?: "simulated" | "measured" | "derived" | "estimated";
   primitive: string;
   target: string;
+};
+
+export type ArtifactImportRequest = {
+  format: "q92.records.v1" | "q92.fp32_rows.v1" | "q4lg.v1" | "replay.v1" | "public_log.v1";
+  manifest_version?: "q4sm.import.v1";
+  parts: ArtifactPartInput[];
+  request_id: string;
+  source: ArtifactSource;
+};
+
+export type ArtifactPage = {
+  items: ArtifactRecord[];
+  next_cursor?: string | null;
+  total: number;
+};
+
+export type ArtifactReadRequest = {
+  artifact_id: string;
+  length?: number | null;
+  offset?: string;
+  part?: string | null;
+};
+
+export type ArtifactReadResponse = {
+  artifact: ArtifactRecord;
+  range?: ArtifactByteRange | null;
+};
+
+export type ArtifactRecord = {
+  artifact_id: string;
+  artifact_type?: "imported_evidence";
+  coverage: ArtifactCoverage;
+  created_at: string;
+  format: "q92.records.v1" | "q92.fp32_rows.v1" | "q4lg.v1" | "replay.v1" | "public_log.v1";
+  manifest_sha256: string;
+  manifest_version?: "q4sm.import.v1";
+  metadata: ArtifactMetadata;
+  missing: MissingField[];
+  original_sha256: string;
+  parts: ArtifactPartSummary[];
+  request_id: string;
+  schema_version?: "diag.v1";
+  source: ArtifactSource;
+  total_bytes: string;
+};
+
+export type ArtifactsListRequest = {
+  cursor?: string;
+  format?: "q92.records.v1" | "q92.fp32_rows.v1" | "q4lg.v1" | "replay.v1" | "public_log.v1" | null;
+  limit?: number;
 };
 
 export type CancelRequestBody = {

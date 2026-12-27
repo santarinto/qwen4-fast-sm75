@@ -37,7 +37,7 @@ class ChatBindingBrowserMcpTests(unittest.TestCase):
         ):
             self.assertIn(marker, result["stdout"], f"missing browser evidence marker: {marker}")
         transcript = result["transcript"]
-        self.assertEqual(len(transcript["tools"]), 10)
+        self.assertEqual(len(transcript["tools"]), 13)
         self.assertFalse(transcript["mcp_before_done"]["terminal"])
         self.assertFalse(transcript["mcp_before_done"]["delivery_complete"])
         self.assertEqual(transcript["mcp_before_done"]["token_ids_before_done"], [201])

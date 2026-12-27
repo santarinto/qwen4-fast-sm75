@@ -26,6 +26,7 @@ from starlette.routing import Route
 from . import SCHEMA_VERSION, models as m
 from .auth import AuthState, Session
 from .errors import ServiceError
+from .importers import prepare_artifact_import
 from .jsonutil import StrictJsonError, canonical_json_bytes, canonical_json_dumps, strict_json_loads
 from .registry import OPERATIONS, OPERATION_BY_NAME, capabilities as build_capabilities
 from .simulator import RunManager
@@ -228,6 +229,8 @@ async def _read_strict_json(request: Request, max_bytes: int, *, allow_empty: bo
         return strict_json_loads(raw)
     except StrictJsonError as exc:
         raise ServiceError(400, "invalid_json", f"strict JSON parse failed: {exc}") from exc
+    except RecursionError as exc:
+        raise ServiceError(400, "invalid_json", "JSON nesting exceeds bounded parser depth") from exc
 
 
 def _rid_from_dict(data: Any) -> str | None:
@@ -724,6 +727,34 @@ def create_app(
         req = _validate_model(m.ChatRunReadRequest, data)
         return _canonical_response(200, chat_service.read_chat_run(principal, req))
 
+    async def artifacts_route(request: Request) -> Response:
+        if request.method == "GET":
+            principal = require_scopes(request, "diag.read")
+            query = _parse_query(request, {"format", "cursor", "limit"}, {"limit"})
+            req = _validate_model(m.ArtifactsListRequest, query)
+            return _canonical_response(200, store.list_artifacts(req, principal))
+        principal = require_scopes(request, "diag.capture")
+        if request.query_params:
+            raise ServiceError(400, "invalid_request", "artifact_import accepts no query parameters")
+        body = await _read_strict_json(request, limits.max_import_request_bytes)
+        rid = _rid_from_dict(body)
+        req = _validate_model(m.ArtifactImportRequest, body, request_id=rid)
+        try:
+            prepared = prepare_artifact_import(req, limits)
+        except ServiceError as exc:
+            if exc.request_id is None:
+                exc.request_id = req.request_id
+            raise
+        record = store.create_artifact(principal, prepared)
+        return _canonical_response(201, record)
+
+    async def artifact_read_route(request: Request) -> Response:
+        principal = require_scopes(request, "diag.read")
+        query = _parse_query(request, {"part", "offset", "length"}, {"length"})
+        data = {"artifact_id": request.path_params["artifact_id"], **query}
+        req = _validate_model(m.ArtifactReadRequest, data)
+        return _canonical_response(200, store.read_artifact(req, principal))
+
     async def stream_route(request: Request) -> Response:
         principal = require_scopes(request, "diag.read")
         query = _parse_query(
@@ -865,6 +896,8 @@ def create_app(
         Route("/diag/v1/chat/arms", chat_arms_route, methods=["POST"]),
         Route("/diag/v1/chat/runs", chat_runs_route, methods=["POST"]),
         Route("/diag/v1/chat/runs/{run_id}", chat_run_read_route, methods=["GET"]),
+        Route("/diag/v1/artifacts", artifacts_route, methods=["GET", "POST"]),
+        Route("/diag/v1/artifacts/{artifact_id}", artifact_read_route, methods=["GET"]),
         Route("/diag/v1/runs/{run_id}", run_status_route, methods=["GET"]),
         Route("/diag/v1/runs/{run_id}/cancel", cancel_route, methods=["POST"]),
         Route("/diag/v1/runs/{run_id}/events", events_route, methods=["GET"]),

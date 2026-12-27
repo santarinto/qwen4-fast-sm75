@@ -24,7 +24,7 @@ test('lab.css global selectors are scoped to component/page roots', () => {
   assert.ok(top.includes('.diag-page') && top.includes('.diag-page #root'), 'lab page chrome scoped to lab page class');
 });
 
-test('shared client maps all ten registry operations one-to-one with no storage/chat credentials/destinations', () => {
+test('shared client maps all thirteen registry operations one-to-one with no storage/chat credentials/destinations', () => {
   const client = read('web/src/diagnostics/client.ts');
   const panel = read('web/src/diagnostics/DiagnosticsPanel.tsx');
   const lab = read('web/src/diagnostics/LabApp.tsx');
@@ -41,6 +41,9 @@ test('shared client maps all ten registry operations one-to-one with no storage/
     'chatArm',
     'chatStart',
     'chatRead',
+    'artifactsList',
+    'artifactImport',
+    'artifactRead',
   ]) {
     assert.ok(client.includes(`${method}(`), `client missing ${method}`);
   }
@@ -55,6 +58,9 @@ test('shared client maps all ten registry operations one-to-one with no storage/
     'diag_v1_chat_arm',
     'diag_v1_chat_start',
     'diag_v1_chat_read',
+    'diag_v1_artifact_import',
+    'diag_v1_artifacts_list',
+    'diag_v1_artifact_read',
   ]) {
     assert.ok(client.includes(mcpName), `client missing registry mapping ${mcpName}`);
   }
@@ -67,6 +73,7 @@ test('shared client maps all ten registry operations one-to-one with no storage/
     '/cancel',
     '/diag/v1/chat/arms',
     '/diag/v1/chat/runs',
+    '/diag/v1/artifacts',
   ]) {
     assert.ok(client.includes(endpoint), `client missing endpoint ${endpoint}`);
   }

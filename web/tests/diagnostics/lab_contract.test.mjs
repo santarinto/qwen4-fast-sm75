@@ -16,7 +16,7 @@ test('generated TypeScript bindings and MCP tools match the checked registry man
   assert.equal(mcp.schema_digest, manifest.schema_digest);
   assert.equal(openapi.info['x-schema-digest'], manifest.schema_digest);
   assert.ok(ts.includes(`export const SCHEMA_DIGEST = "${manifest.schema_digest}" as const;`));
-  assert.equal(mcp.tools.length, 10);
+  assert.equal(mcp.tools.length, 13);
   for (const op of manifest.operations) {
     assert.ok(ts.includes(`export type ${op.input_schema.title} =`) || op.input_schema.title === 'EmptyRequest');
     assert.ok(openapi.paths[op.http_path]?.[op.http_method.toLowerCase()]);
@@ -35,6 +35,11 @@ test('generated TypeScript bindings and MCP tools match the checked registry man
     'ChatStartResponse',
     'ChatRunReadRequest',
     'ChatRunReadResponse',
+    'ArtifactImportRequest',
+    'ArtifactRecord',
+    'ArtifactReadRequest',
+    'ArtifactReadResponse',
+    'ArtifactPage',
   ]) {
     assert.ok(ts.includes(`export type ${name} =`), `missing TS type ${name}`);
   }

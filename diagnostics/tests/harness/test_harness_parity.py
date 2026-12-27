@@ -243,6 +243,9 @@ class FixtureWireParityTests(unittest.TestCase):
                                     "diag_v1_chat_arm",
                                     "diag_v1_chat_start",
                                     "diag_v1_chat_read",
+                                    "diag_v1_artifact_import",
+                                    "diag_v1_artifacts_list",
+                                    "diag_v1_artifact_read",
                                 ])
                                 # 1 capabilities: HTTP session == MCP == CLI canonical bytes.
                                 http_caps = session_get("/capabilities")

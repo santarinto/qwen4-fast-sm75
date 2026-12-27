@@ -158,7 +158,7 @@ def run_harness_main(evidence_dir: Path | None = None) -> dict[str, Any]:
                             transcript["initialize"] = init.model_dump(mode="json", by_alias=True)
                             listed = await session.list_tools()
                             transcript["tools"] = [t.name for t in listed.tools]
-                            assert len(listed.tools) == 10
+                            assert len(listed.tools) == 13
                             caps_args: dict[str, Any] = {}
                             caps = await session.call_tool("diag_v1_capabilities", caps_args)
                             transcript["calls"].append(_call_record("diag_v1_capabilities", caps_args, caps))
@@ -595,7 +595,7 @@ def run_harness_refresh_hold(evidence_dir: Path | None = None) -> dict[str, Any]
                             transcript["initialize"] = init.model_dump(mode="json", by_alias=True)
                             listed = await session.list_tools()
                             transcript["tools"] = [tool.name for tool in listed.tools]
-                            assert len(transcript["tools"]) == 10
+                            assert len(transcript["tools"]) == 13
                             await _wait_json(sync_dir / "manual_closed.json", 30.0)
                             body1 = {
                                 "request_id": f"mcp-manual-{int(time.time() * 1000)}",

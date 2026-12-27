@@ -7,6 +7,7 @@ and their SHA-256 so HTTP, CLI and MCP clients read identical records.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -216,6 +217,26 @@ class JournalStore:
                     PRIMARY KEY (run_id, seq),
                     FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
                 );
+                CREATE TABLE IF NOT EXISTS artifacts (
+                    artifact_id TEXT PRIMARY KEY,
+                    principal TEXT NOT NULL,
+                    format TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    total_bytes INTEGER NOT NULL,
+                    record_json TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS artifact_parts (
+                    artifact_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    part_format TEXT NOT NULL,
+                    length INTEGER NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    content BLOB NOT NULL,
+                    PRIMARY KEY (artifact_id, role),
+                    FOREIGN KEY (artifact_id) REFERENCES artifacts(artifact_id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_artifacts_principal
+                    ON artifacts(principal, created_at, artifact_id);
                 """
             )
             cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
@@ -225,6 +246,7 @@ class JournalStore:
                 self._conn.execute("ALTER TABLE runs ADD COLUMN principal TEXT NOT NULL DEFAULT 'operator'")
             self._conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('next_run_counter', '1')")
             self._conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('next_worker_generation', '1')")
+            self._conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('next_artifact_counter', '1')")
 
     # ------------------------------------------------------------------
     # Internal row helpers (caller holds the lock)
@@ -500,6 +522,196 @@ class JournalStore:
                 raise
             self._cond.notify_all()
         return interrupted
+
+    # ------------------------------------------------------------------
+    # Q4SM-158 immutable imported evidence artifacts (separate namespace)
+    # ------------------------------------------------------------------
+    def create_artifact(self, principal: str, prepared: Any) -> m.ArtifactRecord:
+        """Atomically store a fully validated import in private journal tables.
+
+        Capacity is enforced before allocating the artifact ID; either all
+        parts and metadata become visible together or nothing does.
+        """
+        with self._lock:
+            self._raise_if_quarantined()
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                count = int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) FROM artifacts WHERE principal = ?", (principal,)
+                    ).fetchone()[0]
+                )
+                used = int(
+                    self._conn.execute(
+                        "SELECT COALESCE(SUM(total_bytes), 0) FROM artifacts WHERE principal = ?",
+                        (principal,),
+                    ).fetchone()[0]
+                )
+                max_count = self.service_limits.max_artifacts_per_principal
+                max_bytes = self.service_limits.max_artifact_bytes_per_principal
+                if count >= max_count or used + int(prepared.total_bytes) > max_bytes:
+                    raise ServiceError(
+                        409,
+                        "artifact_capacity",
+                        "imported artifact capacity is full for this principal",
+                        details={
+                            "artifacts": count,
+                            "max_artifacts": max_count,
+                            "bytes": used,
+                            "max_bytes": max_bytes,
+                            "incoming_bytes": int(prepared.total_bytes),
+                        },
+                    )
+                counter = int(
+                    self._conn.execute(
+                        "SELECT value FROM meta WHERE key = 'next_artifact_counter'"
+                    ).fetchone()["value"]
+                )
+                self._conn.execute(
+                    "UPDATE meta SET value = ? WHERE key = 'next_artifact_counter'",
+                    (str(counter + 1),),
+                )
+                artifact_id = f"art_{counter:016x}"
+                created_at = _utc_now()
+                record = m.ArtifactRecord(
+                    artifact_id=artifact_id,
+                    format=prepared.format,
+                    manifest_version=prepared.manifest_version,
+                    request_id=prepared.request_id,
+                    created_at=created_at,
+                    original_sha256=prepared.original_sha256,
+                    manifest_sha256=prepared.manifest_sha256,
+                    total_bytes=str(prepared.total_bytes),
+                    source=prepared.source,
+                    parts=[part.summary for part in prepared.parts],
+                    coverage=prepared.coverage,
+                    missing=list(prepared.missing),
+                    metadata=prepared.metadata,
+                )
+                self._conn.execute(
+                    "INSERT INTO artifacts(artifact_id, principal, format, created_at, total_bytes, record_json) "
+                    "VALUES(?, ?, ?, ?, ?, ?)",
+                    (
+                        artifact_id,
+                        principal,
+                        record.format,
+                        created_at,
+                        int(prepared.total_bytes),
+                        canonical_json_dumps(record.model_dump(mode="json")),
+                    ),
+                )
+                for part in prepared.parts:
+                    self._conn.execute(
+                        "INSERT INTO artifact_parts(artifact_id, role, part_format, length, sha256, content) "
+                        "VALUES(?, ?, ?, ?, ?, ?)",
+                        (
+                            artifact_id,
+                            part.role,
+                            part.part_format,
+                            int(part.length),
+                            part.sha256,
+                            sqlite3.Binary(part.content),
+                        ),
+                    )
+                self._conn.execute("COMMIT")
+                return record
+            except Exception:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+
+    def list_artifacts(
+        self, request: m.ArtifactsListRequest, principal: str
+    ) -> m.ArtifactPage:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT artifact_id, format, created_at, record_json FROM artifacts "
+                "WHERE principal = ? ORDER BY created_at ASC, artifact_id ASC",
+                (principal,),
+            ).fetchall()
+            items: list[m.ArtifactRecord] = []
+            for row in rows:
+                if request.format is not None and row["format"] != request.format:
+                    continue
+                items.append(m.ArtifactRecord.model_validate(json.loads(row["record_json"])))
+            offset = int(request.cursor)
+            total = len(items)
+            page_items = items[offset : offset + request.limit]
+            next_offset = offset + request.limit
+            next_cursor = str(next_offset) if next_offset < total else None
+            return m.ArtifactPage(items=page_items, total=total, next_cursor=next_cursor)
+
+    def read_artifact(
+        self, request: m.ArtifactReadRequest, principal: str
+    ) -> m.ArtifactReadResponse:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT record_json FROM artifacts WHERE artifact_id = ? AND principal = ?",
+                (request.artifact_id, principal),
+            ).fetchone()
+            if row is None:
+                raise ServiceError(
+                    404,
+                    "artifact_not_found",
+                    f"Artifact {request.artifact_id} does not exist",
+                )
+            record = m.ArtifactRecord.model_validate(json.loads(row["record_json"]))
+            if request.length is None:
+                return m.ArtifactReadResponse(artifact=record, range=None)
+            if request.length > self.service_limits.max_import_range_bytes:
+                raise ServiceError(
+                    400,
+                    "range_too_large",
+                    f"artifact range exceeds {self.service_limits.max_import_range_bytes} bytes",
+                    details={
+                        "length": request.length,
+                        "max_import_range_bytes": self.service_limits.max_import_range_bytes,
+                    },
+                )
+            role = request.part or record.parts[0].role
+            part = self._conn.execute(
+                "SELECT length, sha256, content FROM artifact_parts "
+                "WHERE artifact_id = ? AND role = ?",
+                (request.artifact_id, role),
+            ).fetchone()
+            if part is None:
+                raise ServiceError(
+                    404,
+                    "part_not_found",
+                    f"Artifact part {role} does not exist",
+                    details={"role": role},
+                )
+            offset = int(request.offset)
+            length = int(request.length)
+            total = int(part["length"])
+            if offset > total or offset + length > total:
+                raise ServiceError(
+                    400,
+                    "range_out_of_bounds",
+                    "requested byte range is outside the part",
+                    details={
+                        "offset": offset,
+                        "length": length,
+                        "total_bytes": total,
+                    },
+                )
+            content = bytes(part["content"])
+            data = content[offset : offset + length]
+            if len(data) != length:
+                raise ServiceError(500, "artifact_corrupt", "stored artifact range length mismatch")
+            byte_range = m.ArtifactByteRange(
+                part_role=role,
+                offset=str(offset),
+                length=str(length),
+                total_bytes=str(total),
+                original_sha256=record.original_sha256,
+                part_sha256=part["sha256"],
+                range_sha256=hashlib.sha256(data).hexdigest(),
+                data_base64=base64.b64encode(data).decode("ascii"),
+            )
+            return m.ArtifactReadResponse(artifact=record, range=byte_range)
 
     def create_run(
         self,
