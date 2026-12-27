@@ -519,6 +519,19 @@ class RunManager:
         self._lock = threading.Lock()
         self._workers: dict[str, Any] = {}
 
+    def register_worker(self, run_id: str, worker: Any) -> None:
+        with self._lock:
+            self._workers[run_id] = worker
+
+    def get_worker_observations(self, run_id: str) -> dict[str, Any]:
+        with self._lock:
+            worker = self._workers.get(run_id)
+        if worker is None:
+            return {}
+        inner = getattr(worker, "worker", worker)
+        obs = getattr(inner, "observations", {})
+        return dict(obs) if isinstance(obs, dict) else {}
+
     def _reap_finished_workers(self) -> None:
         with self._lock:
             workers = list(self._workers.values())
@@ -532,7 +545,7 @@ class RunManager:
             if snap.terminal:
                 worker.join(timeout=2.0)
 
-    def start_run(self, request: m.RunStartRequest) -> tuple[m.RunRef, bool]:
+    def start_run(self, request: m.RunStartRequest, principal: str = "operator") -> tuple[m.RunRef, bool]:
         iq_input_ids: list[int] | None = None
         iq_max_new: int | None = None
         if request.source.kind == "engine":
@@ -587,7 +600,7 @@ class RunManager:
         body_sha = hashlib.sha256(canonical_json_bytes(request.model_dump(mode="json"))).hexdigest()
         created_monotonic = time.monotonic()
         self._reap_finished_workers()
-        ref, created = self.store.create_run(request, descriptor, body_sha)
+        ref, created = self.store.create_run(request, descriptor, body_sha, principal=principal)
         if created:
             if request.source.kind == "engine":
                 assert self.iq_profile is not None and iq_input_ids is not None and iq_max_new is not None
@@ -626,8 +639,8 @@ class RunManager:
             worker.start()
         return ref, created
 
-    def cancel_run(self, request: m.RunCancelRequest) -> m.RunSnapshot:
-        snapshot, signal_worker = self.store.cancel_run(request)
+    def cancel_run(self, request: m.RunCancelRequest, principal: str = "operator") -> m.RunSnapshot:
+        snapshot, signal_worker = self.store.cancel_run(request, principal=principal)
         if signal_worker:
             with self._lock:
                 worker = self._workers.get(request.run_id)

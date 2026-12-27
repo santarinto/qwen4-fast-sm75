@@ -24,13 +24,24 @@ test('lab.css global selectors are scoped to component/page roots', () => {
   assert.ok(top.includes('.diag-page') && top.includes('.diag-page #root'), 'lab page chrome scoped to lab page class');
 });
 
-test('shared client maps seven operations one-to-one with no storage/chat credentials/destinations', () => {
+test('shared client maps all ten registry operations one-to-one with no storage/chat credentials/destinations', () => {
   const client = read('web/src/diagnostics/client.ts');
   const panel = read('web/src/diagnostics/DiagnosticsPanel.tsx');
   const lab = read('web/src/diagnostics/LabApp.tsx');
   assert.ok(lab.includes("from './DiagnosticsPanel'"));
   assert.ok(lab.includes("from './client'"));
-  for (const method of ['capabilities', 'runsList', 'runStart', 'runStatus', 'runCancel', 'eventsRead', 'resultRead']) {
+  for (const method of [
+    'capabilities',
+    'runsList',
+    'runStart',
+    'runStatus',
+    'runCancel',
+    'eventsRead',
+    'resultRead',
+    'chatArm',
+    'chatStart',
+    'chatRead',
+  ]) {
     assert.ok(client.includes(`${method}(`), `client missing ${method}`);
   }
   for (const mcpName of [
@@ -41,6 +52,9 @@ test('shared client maps seven operations one-to-one with no storage/chat creden
     'diag_v1_run_cancel',
     'diag_v1_events_read',
     'diag_v1_result_read',
+    'diag_v1_chat_arm',
+    'diag_v1_chat_start',
+    'diag_v1_chat_read',
   ]) {
     assert.ok(client.includes(mcpName), `client missing registry mapping ${mcpName}`);
   }
@@ -51,6 +65,8 @@ test('shared client maps seven operations one-to-one with no storage/chat creden
     '/events',
     '/result',
     '/cancel',
+    '/diag/v1/chat/arms',
+    '/diag/v1/chat/runs',
   ]) {
     assert.ok(client.includes(endpoint), `client missing endpoint ${endpoint}`);
   }
@@ -156,11 +172,23 @@ test('fixture-only Inspector entry has fixed URL, shadow-scoped styles and lab b
   assert.ok(shell.includes("input.placeholder = busy ? 'Type to queue a follow-up…' : (state.backendModel ? `Message ${state.backendModel}…` : 'Message…')"));
   assert.ok(!shell.includes('/q4sm/'));
   assert.ok(!shell.includes('<base'));
-  assert.ok(!shell.includes('/diag/v1'));
+  // Q4SM-166 shell arms one explicit foreground send via the bounded diagnostics
+  // session + CSRF, but never holds the operator capability or reads the cookie.
+  assert.ok(shell.includes("const DIAG_SESSION_ENDPOINT = '/diag/v1/session'"));
+  assert.ok(shell.includes("const DIAG_CHAT_ARMS_ENDPOINT = '/diag/v1/chat/arms'"));
+  assert.ok(shell.includes("const DIAG_CHAT_RUNS_PREFIX = '/diag/v1/chat/runs/'"));
+  assert.ok(shell.includes("'X-Q4SM-CSRF'"));
+  assert.ok(shell.includes('function diagEnsureSession'));
+  assert.ok(shell.includes('function requestChatArm'));
+  assert.ok(!shell.includes("'/diag/v1/runs'"));
+  assert.ok(!shell.includes("'/diag/v1/runs/"));
+  assert.ok(!shell.includes("'/diag/v1/capabilities'"));
   assert.ok(!shell.includes('X-Q4SM-Diag-Capability'));
   assert.ok(!shell.includes('q4sm_diag_session'));
-  assert.ok(!shell.includes('X-Q4SM-CSRF'));
   assert.ok(!shell.includes('allow-same-origin'));
+  assert.ok(shell.includes('id="profileToggle"') && shell.includes('Profile this reply'));
+  assert.ok(shell.includes('id="stopBtn"') && shell.includes('id="testOutputLimit"'));
+  assert.ok(shell.includes('id="navTest"') && shell.includes('id="navModels"') && shell.includes('id="navRuns"') && shell.includes('id="navAgents"'));
   // Bootstrap and lab entries remain independent.
   assert.ok(read('web/lab.html').includes('/src/diagnostics/main.tsx'));
   assert.ok(read('web/index.html').includes('/src/main.tsx'));

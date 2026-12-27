@@ -1,6 +1,6 @@
 // Generated from diagnostics/registry.py. Do not edit by hand.
 export const SCHEMA_VERSION = "diag.v1" as const;
-export const SCHEMA_DIGEST = "a1aa8707c1af3c65b38be21c63ab6c6eb9e2e7c97399063aac6fe4ce0b5b2913" as const;
+export const SCHEMA_DIGEST = "b9cb4564b8edbbe57b54b26556fd246369a80b8769f7a253319e6f38c654223a" as const;
 
 export type AdapterInfo = {
   adapter: string;
@@ -17,6 +17,62 @@ export type BuildInfo = {
   service?: string;
   service_version?: string;
   slice_id?: string;
+};
+
+export type ChatBinding = {
+  binding_adapter: "http_chat" | "typed_start";
+  capture_preset: string;
+  chat_completion_id: string;
+  created_at: string;
+  effective_options: ChatEffectiveOptions;
+  history_digest_sha256: string;
+  invocation_ordinal: number;
+  model_id: string;
+  payload_sha256: string;
+  profile_generation: string;
+  profile_id: string;
+  profile_sha256: string;
+  request_id: string;
+  run_id: string;
+  schema_version?: "diag.v1";
+  worker_generation: number;
+  worker_incarnation: string;
+};
+
+export type ChatCaptureLimits = {
+  arm_ttl_ms?: number;
+  deadline_ms?: number;
+  max_input_ids?: number;
+  max_output_ids?: number;
+  max_text_turns?: 1;
+};
+
+export type ChatEffectiveOptions = {
+  deadline_ms?: number;
+  decode_mode?: "nospec";
+  greedy?: true;
+  max_input_ids?: number;
+  max_output_ids?: number;
+  max_tokens: number;
+  reasoning_effort?: string | null;
+};
+
+export type ChatMessage = {
+  content: string;
+  role?: "user";
+};
+
+export type ChatReplyDelta = {
+  burst_index?: number | null;
+  channel?: "content" | "reasoning";
+  observed_ns?: string | null;
+  seq: string;
+  text: string;
+  token_ids?: number[];
+};
+
+export type ChatStreamOptions = {
+  include_usage?: boolean;
 };
 
 export type ClockDescriptor = {
@@ -699,6 +755,74 @@ export type Capabilities = {
   schema_digest: string;
   schema_version?: "diag.v1";
   unavailable_features: UnavailableFeature[];
+};
+
+export type ChatArmRequest = {
+  capture_preset: string;
+  payload_sha256: string;
+  profile_generation: string;
+  profile_id: string;
+  request_id: string;
+};
+
+export type ChatArmResponse = {
+  arm_handle: string;
+  capture_preset: string;
+  expires_in_ms: number;
+  limits: ChatCaptureLimits;
+  model_id: string;
+  payload_sha256: string;
+  profile_generation: string;
+  profile_id: string;
+  profile_sha256: string;
+  request_id: string;
+};
+
+export type ChatRunReadRequest = {
+  after?: string;
+  limit?: number;
+  run_id: string;
+};
+
+export type ChatRunReadResponse = {
+  binding: ChatBinding;
+  complete: boolean;
+  delivery_complete: boolean;
+  delivery_reason?: string | null;
+  delivery_status: "pending" | "streaming" | "complete" | "incomplete" | "cancelled" | "failed";
+  deltas?: ChatReplyDelta[];
+  finish_reason?: string | null;
+  generation_state?: "succeeded" | "failed" | "timed_out" | "cancelled" | "interrupted" | null;
+  generation_terminal: boolean;
+  next_cursor: string;
+  reply_finished: boolean;
+  reply_started: boolean;
+  result_ready: boolean;
+  run_id: string;
+  schema_version?: "diag.v1";
+  state: "accepted" | "running" | "succeeded" | "failed" | "timed_out" | "cancelling" | "cancelled" | "interrupted";
+  terminal: boolean;
+};
+
+export type ChatStartRequest = {
+  arm_handle: string;
+  max_tokens?: number | null;
+  messages: ChatMessage[];
+  mode?: string | null;
+  model: string;
+  reasoning_effort?: string | null;
+  request_id: string;
+  seed?: number | null;
+  stream?: boolean;
+  stream_options?: ChatStreamOptions | null;
+  temperature?: number | null;
+  top_k?: number | null;
+  top_p?: number | null;
+};
+
+export type ChatStartResponse = {
+  binding: ChatBinding;
+  run: RunRef;
 };
 
 export type EmptyRequest = Record<string, unknown>;

@@ -49,8 +49,10 @@ class IqStdioWorker:
         profile: IqStdioProfile,
         stop_event: threading.Event | None = None,
         created_monotonic: float | None = None,
+        observer: Any | None = None,
     ):
         self.store = store
+        self.observer = observer
         self.run_id = run_id
         self.request_id = request_id
         self.limits = limits
@@ -368,6 +370,7 @@ class IqStdioWorker:
                         )
                         break
                     observed_ns = self._now_ns()
+                    committed_ids: list[int] = []
                     for token_id in ids:
                         output_index = len(wire_emitted_ids)
                         wire_emitted_ids.append(token_id)
@@ -381,7 +384,13 @@ class IqStdioWorker:
                             burst_index=burst_index,
                             observed_ns=observed_ns,
                         )
-                        self._commit(ev)
+                        if self._commit(ev) is not None:
+                            committed_ids.append(token_id)
+                    if committed_ids and self.observer is not None:
+                        try:
+                            self.observer.on_tokens(committed_ids, observed_ns, burst_index)
+                        except Exception:
+                            pass
                     burst_index += 1
                     continue
                 if isinstance(message, DoneMessage):

@@ -24,6 +24,7 @@ FAKE_WORKER_ARGV: tuple[str, ...] = ("-B", "-m", FAKE_WORKER_MODULE)
 FAKE_TEST_MODES: tuple[str, ...] = (
     "normal",
     "barrier",
+    "barrier_pre",
     "grouped",
     "split",
     "ready_stall",

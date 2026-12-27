@@ -48,12 +48,15 @@ class LocalRuntime:
     lab_url: str
     capability: str
     schema_digest: str | None
+    chat_token: str | None = None
+    chat_binding: dict[str, Any] | None = None
 
 
 def load_runtime(runtime_dir: Path | None = None) -> LocalRuntime:
     directory = Path(runtime_dir) if runtime_dir is not None else default_runtime_dir()
     endpoint_path = directory / "endpoint.json"
     capability_path = directory / "operator-capability"
+    chat_token_path = directory / "chat-token"
     if not endpoint_path.is_file() or not capability_path.is_file():
         raise ServiceError(
             503,
@@ -71,6 +74,10 @@ def load_runtime(runtime_dir: Path | None = None) -> LocalRuntime:
         _requires_private_mode(capability_path)
         data = strict_json_loads(endpoint_path.read_text(encoding="utf-8"))
         capability = capability_path.read_text(encoding="utf-8").strip()
+        chat_token = None
+        if chat_token_path.is_file():
+            _requires_private_mode(chat_token_path)
+            chat_token = chat_token_path.read_text(encoding="utf-8").strip() or None
     except ServiceError:
         raise
     except Exception as exc:
@@ -97,6 +104,8 @@ def load_runtime(runtime_dir: Path | None = None) -> LocalRuntime:
         lab_url=lab_url,
         capability=capability,
         schema_digest=data.get("schema_digest") if isinstance(data.get("schema_digest"), str) else None,
+        chat_token=chat_token,
+        chat_binding=data.get("chat_binding") if isinstance(data.get("chat_binding"), dict) else None,
     )
 
 
@@ -131,6 +140,8 @@ class DiagnosticsClient:
         path, body, query = _http_path_and_body(op, args)
         url = runtime.base_url + path
         headers = {"X-Q4SM-Diag-Capability": runtime.capability}
+        if op.name == "chat_start" and runtime.chat_token:
+            headers["X-Q4SM-Chat-Authorization"] = f"Bearer {runtime.chat_token}"
         content: bytes | None = None
         if op.method == "POST":
             headers["Content-Type"] = "application/json"
@@ -222,6 +233,15 @@ class DiagnosticsClient:
 
     def result_read(self, run_id: str) -> Any:
         return self.call("result_read", {"run_id": run_id})
+
+    def chat_arm(self, request: dict[str, Any]) -> m.ChatArmResponse:
+        return self.call("chat_arm", request)
+
+    def chat_start(self, request: dict[str, Any]) -> m.ChatStartResponse:
+        return self.call("chat_start", request)
+
+    def chat_read(self, run_id: str, **kwargs: Any) -> m.ChatRunReadResponse:
+        return self.call("chat_read", {"run_id": run_id, **kwargs})
 
 
 def capability_without_service(runtime_dir: Path | None = None) -> m.Capabilities:

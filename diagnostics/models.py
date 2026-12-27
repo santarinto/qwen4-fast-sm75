@@ -725,3 +725,152 @@ class ErrorDetail(StrictModel):
 
 class ErrorResponse(StrictModel):
     error: ErrorDetail
+
+
+# ---------------------------------------------------------------------------
+# Q4SM-166 bound fixture chat invocation
+# ---------------------------------------------------------------------------
+
+CHAT_PROFILE_ID = "offline_fake_chat_cpu_v1"
+CHAT_PROFILE_GENERATION = "chat-fixture-gen-1"
+CHAT_CAPTURE_PRESET = "chat_two_token_v1"
+CHAT_MODEL_ID = "qwen4-35b-a3b"
+CHAT_INPUT_IDS = [101, 102, 103]
+CHAT_OUTPUT_IDS = [201, 202]
+CHAT_MAX_INPUT_IDS = 16
+CHAT_MAX_OUTPUT_IDS = 8
+CHAT_MAX_TEXT_CHARS = 4096
+CHAT_DEADLINE_MS = 30_000
+CHAT_ARM_TTL_MS = 30_000
+CHAT_QUEUE_CAPACITY = 64
+
+ArmHandle = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{24,128}$")]
+ChatCompletionId = Annotated[str, StringConstraints(pattern=r"^chatcmpl-[A-Za-z0-9._-]{1,80}$")]
+ChatDeliveryStatus = Literal["pending", "streaming", "complete", "incomplete", "cancelled", "failed"]
+
+
+class ChatMessage(StrictModel):
+    role: Literal["user"] = "user"
+    content: str = Field(min_length=1, max_length=CHAT_MAX_TEXT_CHARS)
+
+
+class ChatStreamOptions(StrictModel):
+    include_usage: bool = False
+
+
+class ChatPayload(StrictModel):
+    model: str = Field(min_length=1, max_length=128)
+    messages: list[ChatMessage] = Field(min_length=1, max_length=1)
+    max_tokens: int | None = Field(default=None, ge=1, le=CHAT_MAX_OUTPUT_IDS)
+    stream: bool = True
+    stream_options: ChatStreamOptions | None = None
+    reasoning_effort: str | None = Field(default=None, max_length=32)
+    temperature: float | None = None
+    top_p: float | None = None
+    top_k: int | None = Field(default=None, ge=0, le=1024)
+    seed: int | None = None
+    mode: str | None = Field(default=None, max_length=32)
+
+
+class ChatCaptureLimits(StrictModel):
+    max_input_ids: int = CHAT_MAX_INPUT_IDS
+    max_output_ids: int = CHAT_MAX_OUTPUT_IDS
+    max_text_turns: Literal[1] = 1
+    deadline_ms: int = CHAT_DEADLINE_MS
+    arm_ttl_ms: int = CHAT_ARM_TTL_MS
+
+
+class ChatArmRequest(StrictModel):
+    request_id: RequestId
+    profile_id: str = Field(min_length=1, max_length=128)
+    profile_generation: str = Field(min_length=1, max_length=128)
+    capture_preset: str = Field(min_length=1, max_length=128)
+    payload_sha256: Sha256
+
+
+class ChatArmResponse(StrictModel):
+    request_id: RequestId
+    arm_handle: ArmHandle
+    profile_id: str
+    profile_generation: str
+    profile_sha256: Sha256
+    capture_preset: str
+    payload_sha256: Sha256
+    model_id: str
+    limits: ChatCaptureLimits
+    expires_in_ms: int = Field(ge=1, le=CHAT_ARM_TTL_MS)
+
+
+class ChatEffectiveOptions(StrictModel):
+    max_tokens: int = Field(ge=1, le=CHAT_MAX_OUTPUT_IDS)
+    max_output_ids: int = CHAT_MAX_OUTPUT_IDS
+    max_input_ids: int = CHAT_MAX_INPUT_IDS
+    deadline_ms: int = CHAT_DEADLINE_MS
+    decode_mode: Literal["nospec"] = "nospec"
+    reasoning_effort: str | None = None
+    greedy: Literal[True] = True
+
+
+class ChatStartRequest(ChatPayload):
+    request_id: RequestId
+    arm_handle: ArmHandle
+
+
+class ChatBinding(StrictModel):
+    schema_version: Literal["diag.v1"] = SCHEMA_VERSION
+    run_id: RunId
+    request_id: RequestId
+    chat_completion_id: ChatCompletionId
+    profile_id: str
+    profile_generation: str
+    profile_sha256: Sha256
+    capture_preset: str
+    model_id: str
+    payload_sha256: Sha256
+    history_digest_sha256: Sha256
+    worker_generation: int = Field(ge=1)
+    invocation_ordinal: int = Field(ge=1)
+    worker_incarnation: str = Field(min_length=1, max_length=128)
+    effective_options: ChatEffectiveOptions
+    binding_adapter: Literal["http_chat", "typed_start"]
+    created_at: str
+
+
+class ChatStartResponse(StrictModel):
+    binding: ChatBinding
+    run: RunRef
+
+
+class ChatReplyDelta(StrictModel):
+    seq: PosIntStr
+    channel: Literal["content", "reasoning"] = "content"
+    text: str = Field(min_length=1, max_length=CHAT_MAX_TEXT_CHARS)
+    token_ids: list[int] = Field(default_factory=list, max_length=CHAT_MAX_OUTPUT_IDS)
+    observed_ns: NonNegIntStr | None = None
+    burst_index: int | None = Field(default=None, ge=0)
+
+
+class ChatRunReadRequest(StrictModel):
+    run_id: RunId
+    after: NonNegIntStr = "0"
+    limit: int = Field(default=64, ge=1, le=64)
+
+
+class ChatRunReadResponse(StrictModel):
+    schema_version: Literal["diag.v1"] = SCHEMA_VERSION
+    run_id: RunId
+    binding: ChatBinding
+    state: RunState
+    terminal: bool
+    result_ready: bool
+    generation_terminal: bool
+    generation_state: TerminalState | None = None
+    delivery_status: ChatDeliveryStatus
+    delivery_complete: bool
+    delivery_reason: str | None = None
+    finish_reason: str | None = None
+    reply_started: bool
+    reply_finished: bool
+    deltas: list[ChatReplyDelta] = Field(default_factory=list)
+    next_cursor: NonNegIntStr
+    complete: bool

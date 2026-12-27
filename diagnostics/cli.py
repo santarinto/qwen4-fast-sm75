@@ -6,6 +6,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from . import models as m
+from .chat import chat_payload_sha256
 from .client import DiagnosticsClient
 from .errors import ServiceError
 from .jsonutil import canonical_json_dumps
@@ -37,6 +39,29 @@ def _limits_from_args(args: argparse.Namespace) -> dict[str, Any]:
         if value is not None:
             limits[key] = value
     return limits
+
+
+def _chat_payload_from_args(args: argparse.Namespace) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "model": getattr(args, "model", m.CHAT_MODEL_ID),
+        "messages": [{"role": "user", "content": args.text}],
+        "stream": True,
+    }
+    if getattr(args, "max_tokens", None) is not None:
+        payload["max_tokens"] = args.max_tokens
+    if getattr(args, "reasoning_effort", None) is not None:
+        payload["reasoning_effort"] = args.reasoning_effort
+    if getattr(args, "include_usage", False):
+        payload["stream_options"] = {"include_usage": True}
+    return payload
+
+
+def _add_chat_payload_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--model", default=m.CHAT_MODEL_ID)
+    parser.add_argument("--text", default="Hello from Q4SM-166 CLI")
+    parser.add_argument("--max-tokens", type=int, default=None)
+    parser.add_argument("--reasoning-effort", default="high")
+    parser.add_argument("--include-usage", action="store_true")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -88,6 +113,24 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_result = sub.add_parser("result", help="read terminal result or not_ready")
     p_result.add_argument("run_id")
+
+    p_chat_arm = sub.add_parser("chat-arm", help="request one short-lived one-use chat arm")
+    p_chat_arm.add_argument("--request-id", required=True)
+    p_chat_arm.add_argument("--profile-id", default=m.CHAT_PROFILE_ID)
+    p_chat_arm.add_argument("--profile-generation", default=m.CHAT_PROFILE_GENERATION)
+    p_chat_arm.add_argument("--capture-preset", default=m.CHAT_CAPTURE_PRESET)
+    p_chat_arm.add_argument("--payload-sha256", default=None)
+    _add_chat_payload_arguments(p_chat_arm)
+
+    p_chat_start = sub.add_parser("chat-start", help="start one bound chat run (requires chat credential)")
+    p_chat_start.add_argument("--request-id", required=True)
+    p_chat_start.add_argument("--arm-handle", required=True)
+    _add_chat_payload_arguments(p_chat_start)
+
+    p_chat_read = sub.add_parser("chat-read", help="read principal-scoped chat binding and reply deltas")
+    p_chat_read.add_argument("run_id")
+    p_chat_read.add_argument("--after", default="0")
+    p_chat_read.add_argument("--limit", type=int, default=64)
     return parser
 
 
@@ -164,6 +207,26 @@ def main(argv: list[str] | None = None) -> int:
                     cursor = page.next_cursor
         elif args.command == "result":
             _emit(client.result_read(args.run_id))
+        elif args.command == "chat-arm":
+            payload_sha = args.payload_sha256
+            if payload_sha is None:
+                payload_sha = chat_payload_sha256(m.ChatPayload.model_validate(_chat_payload_from_args(args)))
+            _emit(
+                client.chat_arm(
+                    {
+                        "request_id": args.request_id,
+                        "profile_id": args.profile_id,
+                        "profile_generation": args.profile_generation,
+                        "capture_preset": args.capture_preset,
+                        "payload_sha256": payload_sha,
+                    }
+                )
+            )
+        elif args.command == "chat-start":
+            payload = _chat_payload_from_args(args)
+            _emit(client.chat_start({**payload, "request_id": args.request_id, "arm_handle": args.arm_handle}))
+        elif args.command == "chat-read":
+            _emit(client.chat_read(args.run_id, after=args.after, limit=args.limit))
         else:
             parser.error("unknown command")
         return 0

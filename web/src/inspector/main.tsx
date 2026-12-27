@@ -25,7 +25,10 @@ export function mountInspector(
 
   const listeners = new Set<() => void>();
   const abortHandlers = new Set<() => void>();
+  const focusListeners = new Set<(target: import('./mount').InspectorFocusTarget) => void>();
   let active = false;
+  let focusNonce = 0;
+  let focusTarget: import('./mount').InspectorFocusTarget | null = null;
 
   const emit = () => {
     for (const listener of listeners) listener();
@@ -68,6 +71,25 @@ export function mountInspector(
     registerAbort(handler: () => void) {
       abortHandlers.add(handler);
       return () => abortHandlers.delete(handler);
+    },
+    inspectRun(runId: string, meta?: { chatId?: string; requestId?: string }) {
+      focusNonce += 1;
+      focusTarget = {
+        runId,
+        chatId: meta?.chatId,
+        requestId: meta?.requestId,
+        nonce: focusNonce,
+      };
+      for (const listener of focusListeners) listener(focusTarget);
+      emit();
+    },
+    subscribeFocus(listener: (target: import('./mount').InspectorFocusTarget) => void) {
+      focusListeners.add(listener);
+      if (focusTarget) listener(focusTarget);
+      return () => focusListeners.delete(listener);
+    },
+    getFocusTarget() {
+      return focusTarget;
     },
   };
 

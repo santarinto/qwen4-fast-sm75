@@ -144,6 +144,7 @@ class JournalStore:
                 CREATE TABLE IF NOT EXISTS runs (
                     run_id TEXT PRIMARY KEY,
                     request_id TEXT NOT NULL,
+                    principal TEXT NOT NULL DEFAULT 'operator',
                     body_sha256 TEXT NOT NULL,
                     state TEXT NOT NULL,
                     descriptor_json TEXT NOT NULL,
@@ -180,19 +181,57 @@ class JournalStore:
                     run_id TEXT NOT NULL,
                     PRIMARY KEY (principal, operation, request_id)
                 );
+                CREATE TABLE IF NOT EXISTS chat_bindings (
+                    run_id TEXT PRIMARY KEY,
+                    principal TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    chat_completion_id TEXT NOT NULL,
+                    profile_id TEXT NOT NULL,
+                    profile_generation TEXT NOT NULL,
+                    profile_sha256 TEXT NOT NULL,
+                    capture_preset TEXT NOT NULL,
+                    model_id TEXT NOT NULL,
+                    payload_sha256 TEXT NOT NULL,
+                    history_digest_sha256 TEXT NOT NULL,
+                    worker_generation INTEGER NOT NULL,
+                    invocation_ordinal INTEGER NOT NULL,
+                    worker_incarnation TEXT NOT NULL,
+                    effective_options_json TEXT NOT NULL,
+                    binding_adapter TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    delivery_status TEXT NOT NULL,
+                    delivery_reason TEXT,
+                    finish_reason TEXT,
+                    delivery_complete INTEGER NOT NULL DEFAULT 0,
+                    reply_started INTEGER NOT NULL DEFAULT 0,
+                    reply_finished INTEGER NOT NULL DEFAULT 0,
+                    next_delta_seq INTEGER NOT NULL DEFAULT 0,
+                    FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS chat_deltas (
+                    run_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    delta_json TEXT NOT NULL,
+                    bytes INTEGER NOT NULL,
+                    PRIMARY KEY (run_id, seq),
+                    FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+                );
                 """
             )
             cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
             if "deadline_epoch" not in cols:
                 self._conn.execute("ALTER TABLE runs ADD COLUMN deadline_epoch REAL NOT NULL DEFAULT 0")
+            if "principal" not in cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN principal TEXT NOT NULL DEFAULT 'operator'")
             self._conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('next_run_counter', '1')")
+            self._conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('next_worker_generation', '1')")
 
     # ------------------------------------------------------------------
     # Internal row helpers (caller holds the lock)
     # ------------------------------------------------------------------
-    def _run_row(self, run_id: str) -> sqlite3.Row:
+    def _run_row(self, run_id: str, principal: str | None = None) -> sqlite3.Row:
         row = self._conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
-        if row is None:
+        if row is None or (principal is not None and row["principal"] != principal):
             raise ServiceError(404, "run_not_found", f"Run {run_id} does not exist")
         return row
 
@@ -448,6 +487,12 @@ class JournalStore:
                         outputs=json.loads(row["outputs_json"]),
                         limits=limits,
                     )
+                    self._conn.execute(
+                        "UPDATE chat_bindings SET delivery_status = 'incomplete', delivery_reason = 'service_restart', "
+                        "delivery_complete = 0, reply_finished = 1 "
+                        "WHERE run_id = ? AND delivery_status IN ('pending', 'streaming')",
+                        (row["run_id"],),
+                    )
                     interrupted.append(row["run_id"])
                 self._conn.execute("COMMIT")
             except Exception:
@@ -565,14 +610,15 @@ class JournalStore:
                 self._conn.execute(
                     """
                     INSERT INTO runs(
-                        run_id, request_id, body_sha256, state, descriptor_json, limits_json,
+                        run_id, request_id, principal, body_sha256, state, descriptor_json, limits_json,
                         created_at, deadline_epoch, terminal_at, terminal_seq, terminal_reason, next_seq, high_seq,
                         low_seq, journal_bytes, outputs_json, loss_json, stats_json, result_json
-                    ) VALUES(?, ?, ?, 'accepted', ?, ?, ?, ?, NULL, NULL, NULL, 0, 0, 1, 0, '[]', ?, ?, NULL)
+                    ) VALUES(?, ?, ?, ?, 'accepted', ?, ?, ?, ?, NULL, NULL, NULL, 0, 0, 1, 0, '[]', ?, ?, NULL)
                     """,
                     (
                         run_id,
                         request.request_id,
+                        principal,
                         body_sha256,
                         canonical_json_dumps(descriptor_with_id.model_dump(mode="json")),
                         canonical_json_dumps(limits.model_dump(mode="json")),
@@ -619,8 +665,414 @@ class JournalStore:
 
     def _delete_run_tx(self, run_id: str) -> None:
         self._conn.execute("DELETE FROM idempotency WHERE run_id = ?", (run_id,))
+        self._conn.execute("DELETE FROM chat_deltas WHERE run_id = ?", (run_id,))
+        self._conn.execute("DELETE FROM chat_bindings WHERE run_id = ?", (run_id,))
         self._conn.execute("DELETE FROM events WHERE run_id = ?", (run_id,))
         self._conn.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
+
+    def create_chat_run(
+        self,
+        request: m.RunStartRequest,
+        descriptor: m.RunDescriptor,
+        body_sha256: str,
+        *,
+        principal: str,
+        chat_completion_id: str,
+        profile_id: str,
+        profile_generation: str,
+        profile_sha256: str,
+        capture_preset: str,
+        model_id: str,
+        payload_sha256: str,
+        history_digest_sha256: str,
+        effective_options: dict[str, Any],
+        binding_adapter: str,
+    ) -> tuple[m.ChatBinding, m.RunRef, bool]:
+        """Atomically create one bound chat run + accepted event + binding."""
+        limits = request.limits
+        with self._lock:
+            self._raise_if_quarantined()
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._conn.execute(
+                    "SELECT body_sha256, run_id FROM idempotency WHERE principal = ? AND operation = 'chat_start' AND request_id = ?",
+                    (principal, request.request_id),
+                ).fetchone()
+                if existing is not None:
+                    if existing["body_sha256"] != body_sha256:
+                        raise ServiceError(
+                            409,
+                            "idempotency_conflict",
+                            "request_id was already used with a different chat_start body",
+                            request_id=request.request_id,
+                            details={"request_id": request.request_id, "run_id": existing["run_id"]},
+                        )
+                    row = self._run_row(existing["run_id"], principal)
+                    binding = self._chat_binding_model_locked(existing["run_id"])
+                    ref = m.RunRef(
+                        run_id=row["run_id"],
+                        request_id=row["request_id"],
+                        state=row["state"],
+                        body_sha256=row["body_sha256"],
+                    )
+                    self._conn.execute("COMMIT")
+                    return binding, ref, False
+
+                from .adapters.iq_stdio import events as iq_events
+
+                iq_events.preflight_iq_limits(request, limits, self.service_limits)
+                active = self._conn.execute(
+                    "SELECT run_id, state FROM runs WHERE terminal_seq IS NULL ORDER BY created_at ASC"
+                ).fetchall()
+                if len(active) >= self.service_limits.max_active_runs:
+                    raise ServiceError(
+                        409,
+                        "busy",
+                        "one active run is already owned; zero queue configured",
+                        request_id=request.request_id,
+                        details={"active_run_id": active[0]["run_id"], "max_active_runs": self.service_limits.max_active_runs},
+                    )
+                now = time.time()
+                retention_s = self.service_limits.terminal_retention_ms / 1000.0
+                terminal_rows = self._conn.execute(
+                    "SELECT run_id, terminal_at, journal_bytes FROM runs WHERE terminal_seq IS NOT NULL"
+                ).fetchall()
+                for trow in terminal_rows:
+                    if trow["terminal_at"]:
+                        try:
+                            ts = datetime.fromisoformat(trow["terminal_at"]).timestamp()
+                        except ValueError:
+                            ts = now
+                        if now - ts > retention_s:
+                            self._delete_run_tx(trow["run_id"])
+                retained_count = self._conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+                total_bytes = self._conn.execute("SELECT COALESCE(SUM(journal_bytes), 0) FROM runs").fetchone()[0]
+                if retained_count >= self.service_limits.max_retained_runs:
+                    raise ServiceError(
+                        429,
+                        "capacity_exhausted",
+                        f"retained run capacity is full ({self.service_limits.max_retained_runs} runs)",
+                        request_id=request.request_id,
+                        details={"retained_runs": retained_count, "max_retained_runs": self.service_limits.max_retained_runs},
+                    )
+                if total_bytes >= self.service_limits.max_total_bytes:
+                    raise ServiceError(
+                        429,
+                        "capacity_exhausted",
+                        "total journal byte capacity is full",
+                        request_id=request.request_id,
+                        details={"total_bytes": total_bytes, "max_total_bytes": self.service_limits.max_total_bytes},
+                    )
+                counter = int(self._conn.execute("SELECT value FROM meta WHERE key = 'next_run_counter'").fetchone()["value"])
+                self._conn.execute("UPDATE meta SET value = ? WHERE key = 'next_run_counter'", (str(counter + 1),))
+                run_id = f"run_{counter:012x}"
+                worker_generation = int(
+                    self._conn.execute("SELECT value FROM meta WHERE key = 'next_worker_generation'").fetchone()["value"]
+                )
+                self._conn.execute(
+                    "UPDATE meta SET value = ? WHERE key = 'next_worker_generation'",
+                    (str(worker_generation + 1),),
+                )
+                descriptor_with_id = descriptor.model_copy(
+                    update={"run_id": run_id, "start_request_id": request.request_id, "limits": limits}
+                )
+                created_at = _utc_now()
+                deadline_epoch = time.time() + limits.deadline_ms / 1000.0
+                stats = _default_stats(limits)
+                loss = _default_loss()
+                self._conn.execute(
+                    """
+                    INSERT INTO runs(
+                        run_id, request_id, principal, body_sha256, state, descriptor_json, limits_json,
+                        created_at, deadline_epoch, terminal_at, terminal_seq, terminal_reason, next_seq, high_seq,
+                        low_seq, journal_bytes, outputs_json, loss_json, stats_json, result_json
+                    ) VALUES(?, ?, ?, ?, 'accepted', ?, ?, ?, ?, NULL, NULL, NULL, 0, 0, 1, 0, '[]', ?, ?, NULL)
+                    """,
+                    (
+                        run_id,
+                        request.request_id,
+                        principal,
+                        body_sha256,
+                        canonical_json_dumps(descriptor_with_id.model_dump(mode="json")),
+                        canonical_json_dumps(limits.model_dump(mode="json")),
+                        created_at,
+                        deadline_epoch,
+                        canonical_json_dumps(loss),
+                        canonical_json_dumps(stats),
+                    ),
+                )
+                self._conn.execute(
+                    "INSERT INTO idempotency(principal, operation, request_id, body_sha256, run_id) VALUES(?, 'chat_start', ?, ?, ?)",
+                    (principal, request.request_id, body_sha256, run_id),
+                )
+                row = self._run_row(run_id)
+                accepted = iq_events.accepted_event(run_id, request.request_id, time.monotonic_ns())
+                _, new_row = self._insert_event_tx(
+                    row,
+                    accepted,
+                    loss=loss,
+                    stats=stats,
+                    outputs=[],
+                    limits=limits,
+                )
+                worker_incarnation = f"fake-iq-cpu-{worker_generation}"
+                self._conn.execute(
+                    """
+                    INSERT INTO chat_bindings(
+                        run_id, principal, request_id, chat_completion_id, profile_id, profile_generation,
+                        profile_sha256, capture_preset, model_id, payload_sha256, history_digest_sha256,
+                        worker_generation, invocation_ordinal, worker_incarnation, effective_options_json,
+                        binding_adapter, created_at, delivery_status, delivery_reason, finish_reason,
+                        delivery_complete, reply_started, reply_finished, next_delta_seq
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 'pending', NULL, NULL, 0, 0, 0, 0)
+                    """,
+                    (
+                        run_id,
+                        principal,
+                        request.request_id,
+                        chat_completion_id,
+                        profile_id,
+                        profile_generation,
+                        profile_sha256,
+                        capture_preset,
+                        model_id,
+                        payload_sha256,
+                        history_digest_sha256,
+                        worker_generation,
+                        worker_incarnation,
+                        canonical_json_dumps(effective_options),
+                        binding_adapter,
+                        created_at,
+                    ),
+                )
+                binding = self._chat_binding_model_locked(run_id)
+                self._conn.execute("COMMIT")
+                ref = m.RunRef(
+                    run_id=run_id,
+                    request_id=request.request_id,
+                    state=new_row["state"],
+                    body_sha256=body_sha256,
+                )
+            except Exception:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            self._cond.notify_all()
+            return binding, ref, True
+
+    def _chat_binding_row(self, run_id: str) -> sqlite3.Row:
+        row = self._conn.execute(
+            "SELECT b.*, r.principal AS run_principal FROM chat_bindings b JOIN runs r ON r.run_id = b.run_id WHERE b.run_id = ?",
+            (run_id,),
+        ).fetchone()
+        if row is None:
+            raise ServiceError(404, "run_not_found", f"Run {run_id} does not exist")
+        return row
+
+    def _chat_binding_model_locked(self, run_id: str) -> m.ChatBinding:
+        row = self._chat_binding_row(run_id)
+        return m.ChatBinding(
+            run_id=row["run_id"],
+            request_id=row["request_id"],
+            chat_completion_id=row["chat_completion_id"],
+            profile_id=row["profile_id"],
+            profile_generation=row["profile_generation"],
+            profile_sha256=row["profile_sha256"],
+            capture_preset=row["capture_preset"],
+            model_id=row["model_id"],
+            payload_sha256=row["payload_sha256"],
+            history_digest_sha256=row["history_digest_sha256"],
+            worker_generation=int(row["worker_generation"]),
+            invocation_ordinal=int(row["invocation_ordinal"]),
+            worker_incarnation=row["worker_incarnation"],
+            effective_options=m.ChatEffectiveOptions.model_validate(json.loads(row["effective_options_json"])),
+            binding_adapter=row["binding_adapter"],
+            created_at=row["created_at"],
+        )
+
+    def get_chat_binding(self, run_id: str, principal: str | None = None) -> m.ChatBinding:
+        with self._lock:
+            row = self._chat_binding_row(run_id)
+            if principal is not None and row["run_principal"] != principal:
+                raise ServiceError(404, "run_not_found", f"Run {run_id} does not exist")
+            return self._chat_binding_model_locked(run_id)
+
+    def get_chat_binding_principal(self, run_id: str) -> str:
+        with self._lock:
+            return self._chat_binding_row(run_id)["run_principal"]
+
+    def get_chat_delivery(self, run_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._chat_binding_row(run_id)
+            return {
+                "delivery_status": row["delivery_status"],
+                "delivery_reason": row["delivery_reason"],
+                "finish_reason": row["finish_reason"],
+                "delivery_complete": bool(row["delivery_complete"]),
+                "reply_started": bool(row["reply_started"]),
+                "reply_finished": bool(row["reply_finished"]),
+                "next_delta_seq": int(row["next_delta_seq"]),
+            }
+
+    def update_chat_delivery(
+        self,
+        run_id: str,
+        status: str,
+        *,
+        delivery_reason: str | None = None,
+        finish_reason: str | None = None,
+        delivery_complete: bool | None = None,
+        reply_started: bool | None = None,
+        reply_finished: bool | None = None,
+    ) -> None:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._chat_binding_row(run_id)
+                current = row["delivery_status"]
+                if current == "complete" and status != "complete":
+                    self._conn.execute("COMMIT")
+                    return
+                if current in ("failed", "cancelled", "incomplete") and status in ("pending", "streaming", "complete"):
+                    self._conn.execute("COMMIT")
+                    return
+                sets = ["delivery_status = ?"]
+                params: list[Any] = [status]
+                if delivery_reason is not None:
+                    sets.append("delivery_reason = ?")
+                    params.append(delivery_reason[:256])
+                if finish_reason is not None:
+                    sets.append("finish_reason = ?")
+                    params.append(finish_reason[:64])
+                if delivery_complete is not None:
+                    sets.append("delivery_complete = ?")
+                    params.append(1 if delivery_complete else 0)
+                if reply_started is not None:
+                    sets.append("reply_started = ?")
+                    params.append(1 if reply_started else 0)
+                if reply_finished is not None:
+                    sets.append("reply_finished = ?")
+                    params.append(1 if reply_finished else 0)
+                params.append(run_id)
+                self._conn.execute(f"UPDATE chat_bindings SET {', '.join(sets)} WHERE run_id = ?", params)
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def complete_chat_delivery(self, run_id: str, finish_reason: str) -> None:
+        with self._lock:
+            row = self._chat_binding_row(run_id)
+            if row["delivery_status"] in ("incomplete", "failed", "cancelled"):
+                return
+            self.update_chat_delivery(
+                run_id,
+                "complete",
+                finish_reason=finish_reason,
+                delivery_complete=True,
+                reply_finished=True,
+            )
+            self._cond.notify_all()
+
+    def append_chat_delta(
+        self,
+        run_id: str,
+        *,
+        channel: str,
+        text: str,
+        token_ids: list[int],
+        observed_ns: str | None = None,
+        burst_index: int | None = None,
+    ) -> m.ChatReplyDelta:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._chat_binding_row(run_id)
+                next_seq = int(row["next_delta_seq"]) + 1
+                delta = m.ChatReplyDelta(
+                    seq=str(next_seq),
+                    channel=channel,
+                    text=text,
+                    token_ids=list(token_ids),
+                    observed_ns=observed_ns,
+                    burst_index=burst_index,
+                )
+                encoded = canonical_json_bytes(delta.model_dump(mode="json"))
+                self._conn.execute(
+                    "INSERT INTO chat_deltas(run_id, seq, delta_json, bytes) VALUES(?, ?, ?, ?)",
+                    (run_id, next_seq, encoded.decode("utf-8"), len(encoded)),
+                )
+                self._conn.execute(
+                    "UPDATE chat_bindings SET next_delta_seq = ?, reply_started = 1 WHERE run_id = ?",
+                    (next_seq, run_id),
+                )
+                self._conn.execute("COMMIT")
+                return delta
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def list_chat_deltas(self, run_id: str, *, after: int, limit: int) -> tuple[list[m.ChatReplyDelta], str, int]:
+        with self._lock:
+            row = self._chat_binding_row(run_id)
+            total = int(row["next_delta_seq"])
+            rows = self._conn.execute(
+                "SELECT seq, delta_json FROM chat_deltas WHERE run_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+                (run_id, after, limit),
+            ).fetchall()
+            deltas = [m.ChatReplyDelta.model_validate(json.loads(r["delta_json"])) for r in rows]
+            next_cursor = str(int(rows[-1]["seq"])) if rows else str(after)
+            return deltas, next_cursor, total
+
+    def mark_unfinished_chat_delivery_incomplete(self, reason: str) -> None:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    "UPDATE chat_bindings SET delivery_status = 'incomplete', delivery_reason = ?, "
+                    "delivery_complete = 0, reply_finished = 1 WHERE delivery_status IN ('pending', 'streaming')",
+                    (reason[:256],),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def mark_chat_delivery_incomplete(self, run_id: str, reason: str) -> None:
+        """Edge-observed delivery failure may downgrade a previously complete server write."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._chat_binding_row(run_id)
+                sets = [
+                    "delivery_status = 'incomplete'",
+                    "delivery_reason = ?",
+                    "delivery_complete = 0",
+                    "reply_finished = 1",
+                ]
+                params: list[Any] = [reason[:256]]
+                if row["finish_reason"] is None:
+                    result_row = self._run_row(run_id)
+                    finish = None
+                    if result_row["terminal_seq"] is not None and result_row["state"] == "succeeded":
+                        finish = "stop"
+                    if finish is not None:
+                        sets.append("finish_reason = ?")
+                        params.append(finish)
+                params.append(run_id)
+                self._conn.execute(f"UPDATE chat_bindings SET {', '.join(sets)} WHERE run_id = ?", params)
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def chat_delivery_for_snapshot(self, run_id: str) -> dict[str, Any] | None:
+        try:
+            return self.get_chat_delivery(run_id)
+        except ServiceError:
+            return None
 
     def append_event(self, run_id: str, event: m.AnyEvent) -> m.AnyEvent | None:
         """Commit one queued event with cancellation/deadline arbitration under the journal lock.
@@ -691,6 +1143,41 @@ class JournalStore:
             self._cond.notify_all()
             return updated
 
+    def cancel_unstarted_chat_run(self, run_id: str, reason: str) -> None:
+        """Terminate an accepted chat reservation that never launched a worker."""
+        from .adapters.iq_stdio import events as iq_events
+
+        with self._lock:
+            self._raise_if_quarantined()
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._run_row(run_id)
+                if row["terminal_seq"] is not None:
+                    self._conn.execute("COMMIT")
+                    return
+                event = iq_events.terminal_event(
+                    run_id,
+                    row["request_id"],
+                    state="cancelled",
+                    reason=reason or "cancelled_before_worker",
+                    previous_state=row["state"],
+                    observed_ns=time.monotonic_ns(),
+                )
+                limits = m.RunLimits.model_validate(json.loads(row["limits_json"]))
+                self._insert_event_tx(
+                    row,
+                    event,
+                    loss=self._loss(row),
+                    stats=self._stats(row),
+                    outputs=json.loads(row["outputs_json"]),
+                    limits=limits,
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+            self._cond.notify_all()
+
     def cancel_run(self, request: m.RunCancelRequest, principal: str = "operator") -> tuple[m.RunSnapshot, bool]:
         """Request cancellation. Returns (snapshot, should_signal_worker)."""
         body_sha = hashlib.sha256(
@@ -713,10 +1200,10 @@ class JournalStore:
                             request_id=request.request_id,
                             details={"request_id": request.request_id, "run_id": existing["run_id"]},
                         )
-                    row = self._run_row(existing["run_id"])
+                    row = self._run_row(existing["run_id"], principal)
                     self._conn.execute("COMMIT")
                     return self._snapshot_from_row(row), False
-                row = self._run_row(request.run_id)
+                row = self._run_row(request.run_id, principal)
                 self._conn.execute(
                     "INSERT INTO idempotency(principal, operation, request_id, body_sha256, run_id) VALUES(?, 'run_cancel', ?, ?, ?)",
                     (principal, request.request_id, body_sha, request.run_id),
@@ -838,17 +1325,19 @@ class JournalStore:
     # ------------------------------------------------------------------
     # Reads
     # ------------------------------------------------------------------
-    def get_snapshot(self, run_id: str) -> m.RunSnapshot:
+    def get_snapshot(self, run_id: str, principal: str | None = None) -> m.RunSnapshot:
         with self._lock:
-            return self._snapshot_from_row(self._run_row(run_id))
+            return self._snapshot_from_row(self._run_row(run_id, principal))
 
-    def list_runs(self, request: m.RunsListRequest) -> m.RunPage:
+    def list_runs(self, request: m.RunsListRequest, principal: str | None = None) -> m.RunPage:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT run_id, request_id, state, terminal_seq, created_at, descriptor_json FROM runs ORDER BY created_at ASC, run_id ASC"
+                "SELECT run_id, request_id, principal, state, terminal_seq, created_at, descriptor_json FROM runs ORDER BY created_at ASC, run_id ASC"
             ).fetchall()
             items: list[m.RunSummary] = []
             for row in rows:
+                if principal is not None and row["principal"] != principal:
+                    continue
                 descriptor = json.loads(row["descriptor_json"])
                 summary = m.RunSummary(
                     run_id=row["run_id"],
@@ -871,21 +1360,21 @@ class JournalStore:
             next_cursor = str(next_offset) if next_offset < total else None
             return m.RunPage(items=page_items, total=total, next_cursor=next_cursor)
 
-    def get_result(self, run_id: str) -> m.ResultResponse:
+    def get_result(self, run_id: str, principal: str | None = None) -> m.ResultResponse:
         with self._lock:
-            row = self._run_row(run_id)
+            row = self._run_row(run_id, principal)
             if row["terminal_seq"] is None or row["result_json"] is None:
                 return m.NotReadyResult(run_id=run_id, state=row["state"])
             result = m.RunResult.model_validate(json.loads(row["result_json"]))
             return m.ReadyResult(result=result)
 
-    def _cursor_window_locked(self, run_id: str, after: int) -> CursorWindow:
+    def _cursor_window_locked(self, run_id: str, after: int, principal: str | None = None) -> CursorWindow:
         """Validate low/high-water and read rows under the journal lock.
 
         Both events_read and live SSE refills call this shared reader so a
         retention eviction between refills can never be skipped silently.
         """
-        row = self._run_row(run_id)
+        row = self._run_row(run_id, principal)
         low_seq = int(row["low_seq"])
         high_seq = int(row["high_seq"])
         if after < low_seq - 1:
@@ -931,14 +1420,14 @@ class JournalStore:
             rows=[(int(r["seq"]), r["event_json"], int(r["bytes"])) for r in rows],
         )
 
-    def get_cursor_window(self, run_id: str, after: int) -> CursorWindow:
+    def get_cursor_window(self, run_id: str, after: int, principal: str | None = None) -> CursorWindow:
         """Read one atomic cursor window for live SSE refills."""
         with self._lock:
-            return self._cursor_window_locked(run_id, after)
+            return self._cursor_window_locked(run_id, after, principal)
 
-    def get_events(self, request: m.EventsReadRequest) -> m.EventPage:
+    def get_events(self, request: m.EventsReadRequest, principal: str | None = None) -> m.EventPage:
         with self._lock:
-            window = self._cursor_window_locked(request.run_id, int(request.after))
+            window = self._cursor_window_locked(request.run_id, int(request.after), principal)
             after = int(request.after)
             scanned = after
             items: list[m.AnyEvent] = []
@@ -977,10 +1466,10 @@ class JournalStore:
                 next_cursor=str(scanned),
             )
 
-    def get_event_rows_after(self, run_id: str, after: int) -> list[tuple[int, str, bytes]]:
+    def get_event_rows_after(self, run_id: str, after: int, principal: str | None = None) -> list[tuple[int, str, bytes]]:
         """Compatibility helper; validates the shared cursor window before returning rows."""
         with self._lock:
-            return self._cursor_window_locked(run_id, after).rows
+            return self._cursor_window_locked(run_id, after, principal).rows
 
     def event_bytes_digest(self, run_id: str) -> str:
         """Digest of all retained event canonical bytes in sequence order."""

@@ -15,6 +15,7 @@ from pathlib import Path
 MODES = {
     "normal",
     "barrier",
+    "barrier_pre",
     "grouped",
     "split",
     "ready_stall",
@@ -105,6 +106,7 @@ def read_stdin_line() -> str | None:
 
 
 def main() -> int:
+    global CANCEL
     if MODE not in MODES:
         sys.stderr.write(f"unsupported Q4SM_FAKE_IQ_MODE ({MODE})\n")
         sys.stderr.flush()
@@ -196,8 +198,16 @@ def main() -> int:
             time.sleep(0.01)
             out(f"NE {count} 1.0 2.0 1.000\n".encode("ascii"))
             continue
+        if MODE == "barrier_pre":
+            CANCEL = False
+            cancelled = wait_barrier_or_cancel()
+            if cancelled:
+                out(b"DONE 0 1.0 0.0 1.000\n")
+                continue
+            emit_tokens_separate(count)
+            out(f"DONE {count} 1.0 2.0 1.000\n".encode("ascii"))
+            continue
         if MODE == "barrier":
-            global CANCEL
             CANCEL = False
             emitted = emit_tokens_separate(1)
             cancelled = wait_barrier_or_cancel()

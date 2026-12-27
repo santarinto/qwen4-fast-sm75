@@ -1,6 +1,6 @@
 /* Shared browser session and typed diagnostics v1 client.
  *
- * The seven operation methods map one-to-one to the single Python registry:
+ * Operation methods map one-to-one to the single Python registry:
  *   capabilities() -> diag_v1_capabilities
  *   runsList()     -> diag_v1_runs_list
  *   runStart()     -> diag_v1_run_start
@@ -8,6 +8,9 @@
  *   runCancel()    -> diag_v1_run_cancel
  *   eventsRead()   -> diag_v1_events_read
  *   resultRead()   -> diag_v1_result_read
+ *   chatArm()      -> diag_v1_chat_arm
+ *   chatStart()    -> diag_v1_chat_start
+ *   chatRead()     -> diag_v1_chat_read
  * No storage, chat credentials, operator capability, absolute destination,
  * proxy or automatic mutation retry lives here.  The CSRF token returned by
  * the session exchange stays in React/client memory only.
@@ -15,6 +18,12 @@
 import type {
   CancelRequestBody,
   Capabilities,
+  ChatArmRequest,
+  ChatArmResponse,
+  ChatRunReadRequest,
+  ChatRunReadResponse,
+  ChatStartRequest,
+  ChatStartResponse,
   ErrorResponse,
   EventPage,
   EventsReadRequest,
@@ -294,6 +303,31 @@ export class DiagnosticClient {
   resultRead(runId: string, options: RequestOptions = {}): Promise<ResultResponse> {
     return this.request<ResultResponse>(
       `/diag/v1/runs/${encodeURIComponent(runId)}/result`,
+      'GET',
+      undefined,
+      options,
+    );
+  }
+
+  chatArm(body: ChatArmRequest, options: RequestOptions = {}): Promise<ChatArmResponse> {
+    return this.request<ChatArmResponse>('/diag/v1/chat/arms', 'POST', body, options);
+  }
+
+  chatStart(body: ChatStartRequest, options: RequestOptions = {}): Promise<ChatStartResponse> {
+    return this.request<ChatStartResponse>('/diag/v1/chat/runs', 'POST', body, options);
+  }
+
+  chatRead(
+    runId: string,
+    args: Partial<Omit<ChatRunReadRequest, 'run_id'>> = {},
+    options: RequestOptions = {},
+  ): Promise<ChatRunReadResponse> {
+    const params: string[] = [];
+    if (args.after !== undefined) params.push(`after=${encodeURIComponent(args.after)}`);
+    if (args.limit !== undefined) params.push(`limit=${encodeURIComponent(String(args.limit))}`);
+    const suffix = params.length ? `?${params.join('&')}` : '';
+    return this.request<ChatRunReadResponse>(
+      `/diag/v1/chat/runs/${encodeURIComponent(runId)}${suffix}`,
       'GET',
       undefined,
       options,

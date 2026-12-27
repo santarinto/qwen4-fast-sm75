@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   Capabilities,
+  ChatRunReadResponse,
   EventPage,
   MissingField,
   ResultResponse,
@@ -102,6 +103,10 @@ export interface DiagnosticsPanelProps {
   /** Optional immediate abort hook invoked when the Inspector mount closes. */
   registerAbort?: (handler: () => void) => () => void;
   variant?: 'lab' | 'inspector';
+  /** Exact bound run selected by a shell Inspect action (immutable attempt target). */
+  focusRunId?: string | null;
+  focusNonce?: number;
+  focusMeta?: { chatId?: string; requestId?: string } | null;
 }
 
 let uiCounter = 0;
@@ -166,6 +171,9 @@ export default function DiagnosticsPanel({
   isActive,
   registerAbort,
   variant = 'lab',
+  focusRunId = null,
+  focusNonce = 0,
+  focusMeta = null,
 }: DiagnosticsPanelProps) {
   const [sessionReady, setSessionReady] = useState(false);
   const [bootInFlight, setBootInFlight] = useState(false);
@@ -186,6 +194,8 @@ export default function DiagnosticsPanel({
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [catchingUp, setCatchingUp] = useState(false);
+  const [chatRead, setChatRead] = useState<ChatRunReadResponse | null>(null);
+  const [chatReadError, setChatReadError] = useState<string | null>(null);
 
   const activeRef = useRef(active);
   activeRef.current = active;
@@ -200,6 +210,7 @@ export default function DiagnosticsPanel({
   const mountGenRef = useRef(0);
   const bootAbortRef = useRef<AbortController | null>(null);
   const bootGenRef = useRef(0);
+  const focusNonceRef = useRef(-1);
   const liveControllersRef = useRef<Set<AbortController>>(new Set());
   const runsQueueRef = useRef<{ gen: number; tail: Promise<void> }>({
     gen: 0,
@@ -412,7 +423,16 @@ export default function DiagnosticsPanel({
     setActionError(null);
     setFollow(true);
     setCatchingUp(false);
+    setChatRead(null);
+    setChatReadError(null);
   }, []);
+
+  useEffect(() => {
+    if (!active || !sessionReady || !focusRunId) return;
+    if (focusNonceRef.current === focusNonce && selectedRef.current === focusRunId) return;
+    focusNonceRef.current = focusNonce;
+    selectRun(focusRunId);
+  }, [active, focusRunId, focusNonce, selectRun, sessionReady]);
 
   const mergeEvents = useCallback((incoming: AnyEvent[]) => {
     setEvents((prev) => {
@@ -678,6 +698,66 @@ export default function DiagnosticsPanel({
     trackController,
   ]);
 
+  useEffect(() => {
+    if (!active || !sessionReady || !selectedRunId) {
+      setChatRead(null);
+      setChatReadError(null);
+      return undefined;
+    }
+    const effectGen = mountGenRef.current;
+    let stopped = false;
+    let timer = 0;
+    let inFlight: AbortController | null = null;
+    const runId = selectedRunId;
+    const schedule = (delay: number) => {
+      if (!stopped) timer = window.setTimeout(() => void tick(), delay);
+    };
+    const tick = async () => {
+      if (stopped || inFlight || !isCurrentGen(effectGen) || selectedRef.current !== runId) return;
+      inFlight = trackController();
+      try {
+        const binding = await client.chatRead(runId, { after: '0', limit: 64 }, { signal: inFlight.signal });
+        if (!isCurrentGen(effectGen) || selectedRef.current !== runId || inFlight.signal.aborted) return;
+        setChatRead(binding);
+        setChatReadError(null);
+      } catch (err) {
+        if (isAbortError(err)) return;
+        if (!isCurrentGen(effectGen) || selectedRef.current !== runId) return;
+        if (err instanceof DiagnosticsApiError && err.status === 404) {
+          setChatRead(null);
+          setChatReadError(null);
+        } else if (isAuthError(err)) {
+          handleAuthFailure(err);
+        } else {
+          setChatRead(null);
+          setChatReadError(errorText(err));
+        }
+      } finally {
+        if (inFlight) releaseController(inFlight);
+        inFlight = null;
+        if (!stopped) schedule(400);
+      }
+    };
+    schedule(0);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+      if (inFlight) {
+        inFlight.abort();
+        releaseController(inFlight);
+      }
+    };
+  }, [
+    active,
+    client,
+    handleAuthFailure,
+    isCurrentGen,
+    releaseController,
+    selectedRunId,
+    sessionReady,
+    trackController,
+  ]);
+
   const recordCancelAck = useCallback((runId: string, next: RunSnapshot): void => {
     const candidate: CancelAck = {
       state: next.state,
@@ -858,6 +938,8 @@ export default function DiagnosticsPanel({
     showCatchingUp;
   const iqRun = snapshot?.descriptor.adapter === 'iq_stdio';
   const iqAdapter = capabilities?.adapters.find((adapter) => adapter.adapter.endsWith('iq_stdio'));
+  const coreOperations = capabilities ? capabilities.operations.filter((op) => !op.name.startsWith('chat_')) : [];
+  const chatOperations = capabilities ? capabilities.operations.filter((op) => op.name.startsWith('chat_')) : [];
 
   return (
     <>
@@ -878,6 +960,14 @@ export default function DiagnosticsPanel({
             : 'simulated logical ticks only · no speed claims'}
         </span>
       </div>
+
+      {!selectedRunId && (
+        <div className="lab-missing" data-testid="inspector-empty-reasons">
+          No run selected. Missing evidence reasons: no bound chat reply selected; native layer/device timing is
+          unsupported for the offline fake CPU fixture; GPU/model weights and prompt text are not applicable or stored;
+          no live model, GPU or timing claim is fabricated. Open Runs or use Inspect on a bound assistant message.
+        </div>
+      )}
 
       {bootError && (
         <div className="lab-error" role="alert" data-testid="boot-error">
@@ -974,7 +1064,7 @@ export default function DiagnosticsPanel({
                   </tr>
                 </thead>
                 <tbody>
-                  {capabilities.operations.map((op) => (
+                  {coreOperations.map((op) => (
                     <tr key={op.name}>
                       <td>{op.name}</td>
                       <td className="lab-mono">{op.mcp_name}</td>
@@ -988,6 +1078,37 @@ export default function DiagnosticsPanel({
                 </tbody>
               </table>
             </div>
+            {chatOperations.length > 0 && (
+              <>
+                <h3>Bound chat invocation operations</h3>
+                <div className="lab-table-wrap">
+                  <table className="lab-table" data-testid="chat-operations-table">
+                    <thead>
+                      <tr>
+                        <th>Operation</th>
+                        <th>MCP tool</th>
+                        <th>HTTP</th>
+                        <th>Role</th>
+                        <th>Available</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {chatOperations.map((op) => (
+                        <tr key={op.name}>
+                          <td>{op.name}</td>
+                          <td className="lab-mono">{op.mcp_name}</td>
+                          <td className="lab-mono">
+                            {op.http_method} /diag/v1{op.http_path}
+                          </td>
+                          <td>{op.role}</td>
+                          <td>{op.available ? 'yes (separate chat.invoke credential required to start)' : op.unavailable_reason ?? 'no'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
             <p className="lab-sub">
               Unavailable in this slice: {capabilities.unavailable_features.map((f) => f.feature).join(', ')}.
             </p>
@@ -1228,6 +1349,145 @@ export default function DiagnosticsPanel({
         </section>
       </div>
 
+      <section className="lab-panel" data-testid="chat-binding-panel" aria-labelledby="chat-binding-heading">
+        <h2 id="chat-binding-heading">Bound chat reply &amp; delivery</h2>
+        {chatRead ? (
+          <>
+            <div className="lab-kv">
+              <div className="lab-kv-item">
+                <span className="lab-k">Bound run</span>
+                <span className="lab-v lab-mono" data-testid="chat-binding-run-id">
+                  {chatRead.binding.run_id}
+                </span>
+              </div>
+              <div className="lab-kv-item">
+                <span className="lab-k">Attempt / request ID</span>
+                <span className="lab-v lab-mono" data-testid="chat-binding-request-id">
+                  {chatRead.binding.request_id}
+                </span>
+              </div>
+              <div className="lab-kv-item">
+                <span className="lab-k">Chat completion ID</span>
+                <span className="lab-v lab-mono" data-testid="chat-binding-chat-id">
+                  {chatRead.binding.chat_completion_id}
+                </span>
+              </div>
+              <div className="lab-kv-item">
+                <span className="lab-k">Adapter / profile generation</span>
+                <span className="lab-v">
+                  {chatRead.binding.binding_adapter} · {chatRead.binding.profile_id} ·{' '}
+                  {chatRead.binding.profile_generation} · preset {chatRead.binding.capture_preset}
+                </span>
+              </div>
+              <div className="lab-kv-item">
+                <span className="lab-k">Profile digest</span>
+                <span className="lab-v lab-mono" data-testid="chat-binding-profile-sha">
+                  {chatRead.binding.profile_sha256}
+                </span>
+              </div>
+              <div className="lab-kv-item">
+                <span className="lab-k">Payload digest</span>
+                <span className="lab-v lab-mono">
+                  {chatRead.binding.payload_sha256}
+                </span>
+              </div>
+              <div className="lab-kv-item">
+                <span className="lab-k">Worker generation / invocation / incarnation</span>
+                <span className="lab-v lab-mono">
+                  {chatRead.binding.worker_generation} / {chatRead.binding.invocation_ordinal} /{' '}
+                  {chatRead.binding.worker_incarnation}
+                </span>
+              </div>
+              <div className="lab-kv-item">
+                <span className="lab-k">Effective options</span>
+                <span className="lab-v lab-mono">
+                  max_tokens={chatRead.binding.effective_options.max_tokens} · decode=
+                  {chatRead.binding.effective_options.decode_mode} · greedy=
+                  {String(chatRead.binding.effective_options.greedy)} · deadline_ms=
+                  {chatRead.binding.effective_options.deadline_ms}
+                </span>
+              </div>
+              <div className="lab-kv-item">
+                <span className="lab-k">Generation outcome</span>
+                <span className="lab-v lab-mono" data-testid="chat-generation-state">
+                  {chatRead.generation_state ?? chatRead.state} · terminal={String(chatRead.generation_terminal)}
+                </span>
+              </div>
+              <div className="lab-kv-item">
+                <span className="lab-k">Assistant delivery</span>
+                <span className="lab-v lab-mono" data-testid="chat-delivery-status">
+                  {chatRead.delivery_status} · complete={String(chatRead.delivery_complete)} · finish=
+                  {chatRead.finish_reason ?? '—'}
+                  {chatRead.delivery_reason ? ` · reason=${chatRead.delivery_reason}` : ''}
+                </span>
+              </div>
+              <div className="lab-kv-item">
+                <span className="lab-k">Reply started / finished</span>
+                <span className="lab-v lab-mono">
+                  {String(chatRead.reply_started)} / {String(chatRead.reply_finished)} · cursor{' '}
+                  {chatRead.next_cursor} · complete={String(chatRead.complete)}
+                </span>
+              </div>
+              {focusMeta && (
+                <div className="lab-kv-item">
+                  <span className="lab-k">Inspect target match</span>
+                  <span className="lab-v lab-mono" data-testid="chat-inspect-target-match">
+                    request={String(!focusMeta.requestId || focusMeta.requestId === chatRead.binding.request_id)} ·
+                    chat={String(!focusMeta.chatId || focusMeta.chatId === chatRead.binding.chat_completion_id)}
+                  </span>
+                </div>
+              )}
+            </div>
+            <h3>Reply deltas (bounded cursor replay)</h3>
+            <div className="lab-table-wrap">
+              <table className="lab-table" data-testid="chat-deltas-table">
+                <thead>
+                  <tr>
+                    <th>Seq</th>
+                    <th>Channel</th>
+                    <th>Token IDs</th>
+                    <th>Observed ns</th>
+                    <th>Burst</th>
+                    <th>Text</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(chatRead.deltas ?? []).map((delta) => (
+                    <tr key={delta.seq} data-testid={`chat-delta-${delta.seq}`}>
+                      <td className="lab-mono">{delta.seq}</td>
+                      <td>{delta.channel}</td>
+                      <td className="lab-mono">{(delta.token_ids ?? []).join(', ')}</td>
+                      <td className="lab-mono">{delta.observed_ns ?? '—'}</td>
+                      <td className="lab-mono">{delta.burst_index ?? '—'}</td>
+                      <td>{delta.text}</td>
+                    </tr>
+                  ))}
+                  {(chatRead.deltas ?? []).length === 0 && (
+                    <tr>
+                      <td colSpan={6} className="lab-sub">
+                        No reply deltas persisted yet for this bound run.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+            <p className="lab-missing" data-testid="chat-evidence-limits">
+              Synthetic offline CPU fixture reply only: observed_ns is service monotonic host observation per worker burst,
+              not device/GPU time; layer and device timing are unsupported and no prompt text or credentials are stored.
+            </p>
+          </>
+        ) : (
+          <p className="lab-sub" data-testid="chat-binding-missing">
+            {chatReadError
+              ? `Bound chat read failed: ${chatReadError}`
+              : selectedRunId
+                ? 'No chat binding exists for this selected run. Independent diagnostic runs are read-only and never attach to a chat reply.'
+                : 'No bound chat reply selected. Open Inspect on a bound assistant message or choose a chat run.'}
+          </p>
+        )}
+      </section>
+
       <section className="lab-panel" aria-labelledby="tokens-heading">
         <h2 id="tokens-heading">Bounded token strip</h2>
         <p className="lab-sub">Input IDs come from the run descriptor; output IDs appear only from committed token events.</p>
@@ -1375,8 +1635,9 @@ export default function DiagnosticsPanel({
         and event journal as the CLI and stdio MCP server. Unsupported import/compare/profile/reload controls are not present
         in this slice.{' '}
         <span data-testid="transport-note">
-          Actual transport: bounded cursor reads over same-origin HTTP (runs list 500 ms, selected run 250 ms); SSE exists
-          separately and is not used by this UI. Simulated/fake-child only — never a trace or correlation of the open chat.
+          Actual transport: bounded cursor reads over same-origin HTTP (runs list 500 ms, selected run 250 ms, chat binding
+          400 ms); SSE exists separately and is not used by this UI. Simulated/fake-child only; unbound diagnostics are
+          never a trace or correlation of the open chat — bound runs link only through the immutable attempt binding.
         </span>
       </p>
     </>
